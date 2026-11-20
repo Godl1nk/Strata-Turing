@@ -1173,6 +1173,34 @@ sampler `temperature=1.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0,
     zero runtime regression (`warm_8k` 7,753t: `1,089.3` pp engine / `1,081.9` client, `49.9` dec engine / `50.49`
     client, `0.0 MB` file-tier reads). Full summary in `docs/DUAL_2080TI_Q8_BENCHMARKS.md`.
 
+### Upstream v0.2.17 merge (2026-11-20) — engine 0.1.63
+
+- Merged upstream `origin/main` (`3142b66b9`, v0.2.17, engine 0.1.63); pre-merge backup preserved at branch/tag
+  `backup/pre-0217-20261120` (`8b0e8f1a6`) and rig `/home/ubuntu/models/LLAMA-CPP/Strata-turing-test/source-0216/`.
+- Conflict resolutions:
+  - `engine/src/kernels/cpu/pool.cpp`: moved opt-in `STRATA_POOL_FUSE_QH=1` to `mode_ == 8` so upstream's new
+    default `STRATA_POOL_DEP=1` keeps `mode_ == 7`.
+  - `engine/src/prefill/prefill.cpp`: kept opt-in `STRATA_PF_PEER_OWN=1` + `STRATA_PF_PEER_FIT=1` +
+    `STRATA_PF_PEER_ROUTED=1` alongside upstream's new `peer_i8` / `wmma_l` peer prefill paths.
+  - `engine/src/core/expert_source.cpp`: combined upstream's `peer->direct_mode()` output routing with fork's
+    `peer_staged_expert` / `peer_staged_blob` args.
+  - `engine/src/core/nv_defaults.cpp` + `nv_defaults_test.cpp`: merged upstream `sm_120` + `STRATA_ADAPT_FETCH=2`
+    with fork `sm_75` defaults/tests.
+  - `terminal/serve/test_server.py`: kept both fork `exact_limit` tests and upstream `budget_alias` tests.
+- Validation (passed on rig CUDA `sm_75` `source-0217` + local; HIP/SYCL/Metal not run):
+  - Local: `PYTHONPATH=terminal python -m unittest serve.test_server.ThinkingBudget` (26/26 OK), `git diff --check` clean.
+  - Rig CPU/GPU unit & parity: `nv_defaults_test` (ok), `adapt_history_test` (passed),
+    `native_arithmetic_parity` (4,948,992 finite bitwise checks each with `STRATA_POOL_FUSE_QH=1` and `STRATA_POOL_DEP=1`),
+    `file_expert_source_test --rotation-gpu / --resident-gpu / --peer-gpu` (PASS, 6/6 physical 2-GPU),
+    `native_multi_parity` (0 failures), `gr_parity` (0 failures).
+  - Rig standalone (`strata-0217-opt-v2`, `package_throttle_count` delta = 0): cold start `129.28 s`, `warm`
+    `0.755 s` TTFT / `46.21` tok/s, `long8k` (7,753t) `1,096.2` pp engine (`1,088.7` client) / `44.34` dec tok/s,
+    `agent2k` (2048t) `47.71` tok/s overall (`45.27 s` total, `48.7` thinking, 1,628/1,647 handoff reused in `277 ms`),
+    `0.0 MB` file-tier reads, 659 / 303 MiB free VRAM.
+  - Live `llama-swap` (`Strata-Qwen.sh` → `source-0217/terminal`, `strata-qwen.json` → `source-0217/build/strata-0217-opt-v2`,
+    backups at `*.bak-pre0217`): cold spawn + first reply `128.90 s`, `live_long8k` (7,753t) **`1,096.8` pp engine
+    (`1,089.4` client) / `52.1` dec engine (`52.69` client)**, `0.0 MB` file-tier reads, 653 / 301 MiB free VRAM.
+
 ## 8. Passed locally already (no rig needed)
 
 - 2026-11-11 peer residency: CUDA 13.2, MSVC 14.50, sm_86, Windows, RTX 3070 Laptop 8 GiB. Built the

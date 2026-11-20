@@ -1,6 +1,6 @@
 # Dual RTX 2080 Ti 22 GB (Turing `sm_75`) — Qwen3.8-Flash-Next Q8_0 Benchmarks & Fork Notes
 
-All fork additions are **opt-in** behind environment flags; when unset, the default upstream Strata v0.2.16 (engine `0.1.62`) path is unchanged.
+All fork additions are **opt-in** behind environment flags; when unset, the default upstream Strata v0.2.17 (engine `0.1.63`) path is unchanged.
 
 ## Test Rig
 
@@ -36,18 +36,18 @@ All fork additions are **opt-in** behind environment flags; when unset, the defa
 
 All measurements taken on the dual RTX 2080 Ti 22 GB rig above with Qwen3.8-Flash-Next Q8_0, MTP 4, INT8 K/V (32K resident), 256K max context, and thinking sampler (`xhigh`).
 
-| Metric | Pre-Wave 1/2 Control (v0.2.13) | Wave 1/2 `strata-opt-v2` (v0.2.13) | Current v0.2.16 `strata-0216-opt-v2` (`STRATA_PF_PEER_OWN=1` + `STRATA_UNBUFFERED_LOAD=1`) |
+| Metric | Pre-Wave 1/2 Control (v0.2.13) | Wave 1/2 `strata-opt-v2` (v0.2.13) | Current v0.2.17 `strata-0217-opt-v2` (`STRATA_PF_PEER_OWN=1` + `STRATA_UNBUFFERED_LOAD=1`) |
 | --- | --- | --- | --- |
 | **Experts in VRAM (GPU 0 + GPU 1)** | 6,907 (2,742 + 4,165) | 6,907 (2,742 + 4,165) | **6,917** (2,747 + 4,170) |
-| **Free VRAM after load (GPU 0 / GPU 1)** | ~645 / ~205 MiB | 645 / 205 MiB | **653–659 / 301–304 MiB** |
+| **Free VRAM after load (GPU 0 / GPU 1)** | ~645 / ~205 MiB | 645 / 205 MiB | **659 / 303 MiB** |
 | **Cold start (RAM complement: pin + copy)** | ~183 s (`78 s` pin + `105 s` mmap) | ~183 s (`78 s` pin + `105 s` mmap) | **84 s** (`28 s` pin + `56 s` `O_DIRECT` AIO) |
-| **Cold start (end-to-end to first reply)** | ~219–222 s | ~219–222 s | **133.2 s** (−40%) |
-| **`warm` TTFT / decode** | 7.34 s / 29.7 tok/s | 0.83–0.89 s / 36.7–49.0 tok/s | **0.831 s / 48.5–51.15 tok/s** |
-| **`agent2k` (2048t) decode / answer** | 42.2 tok/s | 45.7–47.0 / 49.1 tok/s | **46.59 / 49.3 tok/s** (1,628/1,647 handoff reused in 280 ms) |
-| **`long8k` (~7.8K tok, 1 chunk) prefill** | 1,092.3 tok/s | 1,075.7–1,078.7 tok/s | **1,086.7–1,089.3 tok/s** engine (**1,076.7–1,081.9** client) |
-| **`long8k` decode** | 40.3 tok/s | 47.4–48.3 tok/s | **42.4–49.9 tok/s** engine (**50.49** client) |
-| **`long16k` (15,751 tok, 2 chunks)** | — | — | **1,120.9 pp engine (1,116.9 client) / 47.20 dec tok/s** |
-| **Decode `GPU-reach wait` / `peer submit` / `adapt join`** | 14.5–16.4 / 1.4–2.2 / 0.8–1.0 ms | 13.9–15.4 / 0.01 / 0.00–0.03 ms | **14.4–15.6 / 0.01–0.02 / 0.00–0.02 ms** |
+| **Cold start (end-to-end first reply)** | ~219–222 s | ~219–222 s | **128.9 s** (−41%) |
+| **`warm` TTFT / decode** | 7.34 s / 29.7 tok/s | 0.83–0.89 s / 36.7–49.0 tok/s | **0.755 s / 46.2–51.2 tok/s** |
+| **`agent2k` (2048t) decode / wall** | 42.2 tok/s (50.9 s) | 45.7–47.0 tok/s (46.0 s) | **47.71 tok/s** (**45.27 s**; 48.7 thinking, 1,628/1,647 handoff reused in 277 ms) |
+| **`long8k` (~7.8K tok, 1 chunk) prefill** | 1,092.3 tok/s | 1,075.7–1,078.7 tok/s | **1,096.8 tok/s** engine (**1,089.4** client) |
+| **`long8k` decode** | 40.3 tok/s | 47.4–48.3 tok/s | **44.1–52.1 tok/s** engine (**52.69** client) |
+| **`long16k` (15,751 tok, 2 chunks)** | — | — | **1,120.9 pp engine (1,116.9 client) / 47.20 dec tok/s** (measured on v0.2.16) |
+| **Decode `GPU-reach wait` / `peer submit` / `adapt join`** | 14.5–16.4 / 1.4–2.2 / 0.8–1.0 ms | 13.9–15.4 / 0.01 / 0.00–0.03 ms | **14.9–15.9 / 0.01–0.02 / 0.00–0.01 ms** |
 | **Expert file-tier reads (warm/long)** | 0.0 MB | 0.0 MB | **0.0 MB** |
 
 ### Why `STRATA_PF_PEER_OWN=1` Mattered on v0.2.16
@@ -63,11 +63,11 @@ Without `STRATA_PF_PEER_OWN=1`, v0.2.16 (`STRATA_PF_OWN_ONLY`) declined peer pre
 ## Verification & Parity Tests
 
 ### Passed (Linux CUDA `sm_75` on dual RTX 2080 Ti + local Python)
-- `PYTHONPATH=terminal python -m unittest serve.test_server.ThinkingBudget` — **22/22 OK**
+- `PYTHONPATH=terminal python -m unittest serve.test_server.ThinkingBudget` — **26/26 OK**
 - `git diff --check` — clean
 - `./build/nv_defaults_test` — **ok**
 - `./build/adapt_history_test` — **passed**
-- `STRATA_Q8_CPU_PAIR=1 STRATA_POOL_FUSE_QH=1 ./build/native_arithmetic_parity` — **4,948,992 finite bitwise comparisons passed**
+- `STRATA_Q8_CPU_PAIR=1 STRATA_POOL_FUSE_QH=1 ./build/native_arithmetic_parity` & `STRATA_POOL_FUSE_QH=0` (`STRATA_POOL_DEP=1`) — **4,948,992 finite bitwise comparisons passed** each
 - `./build/file_expert_source_test --rotation-gpu` — **PASS**
 - `./build/file_expert_source_test --resident-gpu` — **PASS**
 - `./build/file_expert_source_test --peer-gpu` — **PASS** (6/6 physical 2-GPU exchange & residency cases)

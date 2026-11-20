@@ -1,6 +1,6 @@
-> **Fork Highlights — Dual RTX 2080 Ti 22 GB (`sm_75`) · Qwen3.8-Flash-Next Q8_0 (v0.2.16 / engine `0.1.62`)**
+> **Fork Highlights — Dual RTX 2080 Ti 22 GB (`sm_75`) · Qwen3.8-Flash-Next Q8_0 (v0.2.17 / engine `0.1.63`)**
 >
-> All changes in this fork are **opt-in** via environment variables (default upstream Strata v0.2.16 path stays unchanged when unset). Full benchmarks, parity tests, flags, and sanitized config: **[docs/DUAL_2080TI_Q8_BENCHMARKS.md](docs/DUAL_2080TI_Q8_BENCHMARKS.md)** · Full experiment log: **[TO_TEST.md](TO_TEST.md)**.
+> All changes in this fork are **opt-in** via environment variables (default upstream Strata v0.2.17 path stays unchanged when unset). Full benchmarks, parity tests, flags, and sanitized config: **[docs/DUAL_2080TI_Q8_BENCHMARKS.md](docs/DUAL_2080TI_Q8_BENCHMARKS.md)** · Full experiment log: **[TO_TEST.md](TO_TEST.md)**.
 
 ### Rig Setup & Workload
 - **Hardware:** 2× RTX 2080 Ti 22 GB (symmetric PCIe Gen3 x16 + NVLink `NV2` P2P), 1× Xeon E5-2696 v3 (18C/36T, AVX2/FMA), Huananzhi X99-TF, 128 GB quad-channel DDR3-1866, Kingston NV1 500 GB NVMe, CachyOS Linux, CUDA 13.4 (`sm_75`).
@@ -8,22 +8,22 @@
 
 ### Measured Results (Same Rig & Quality Settings)
 
-| Metric | Pre-Wave 1/2 (v0.2.13) | This Fork (v0.2.16 + opt-in flags) |
+| Metric | Pre-Wave 1/2 (v0.2.13) | This Fork (v0.2.17 + opt-in flags) |
 | --- | --- | --- |
-| **Cold startup (end-to-end to first reply)** | ~219–222 s (`183 s` RAM pin+copy) | **133.2 s** (−40%; `84 s` RAM pin+`O_DIRECT` AIO) |
+| **Cold startup (ready / first reply)** | ~219–222 s (`183 s` RAM pin+copy) | **128.9 s first reply** (−41%; `84 s` RAM pin+`O_DIRECT` AIO) |
 | **Experts resident in VRAM (GPU 0 + GPU 1)** | 6,907 (2,742 + 4,165) | **6,917** (2,747 + 4,170; **653 / 301 MiB** free) |
-| **`warm` TTFT / decode** | 7.34 s / 29.7 tok/s | **0.831 s / 48.5–51.15 tok/s** |
-| **`agent2k` (2048t) decode / answer** | 42.2 tok/s | **46.6 / 49.3 tok/s** (1,628/1,647 handoff reused in 280 ms) |
-| **`long8k` (~7.8K tok) prefill / decode** | 1,092.3 / 40.3 tok/s | **1,089.3 pp engine (1,081.9 client) / 49.9 dec tok/s** |
+| **`warm` TTFT / decode** | 7.34 s / 29.7 tok/s | **0.755 s / 46.2–51.2 tok/s** |
+| **`agent2k` (2048t) decode / wall** | 42.2 tok/s (50.9 s) | **47.7 tok/s** (**45.3 s**; 48.7 thinking, 1,628/1,647 handoff reused in 277 ms) |
+| **`long8k` (~7.8K tok) prefill / decode** | 1,092.3 / 40.3 tok/s | **1,096.8 pp engine (1,089.4 client) / 52.1 dec engine (52.7 client)** |
 | **`long16k` (15,751 tok) prefill / decode** | — | **1,120.9 pp engine (1,116.9 client) / 47.2 dec tok/s** |
 | **Expert file-tier reads (warm / long)** | 0.0 MB | **0.0 MB** (100% resident across VRAM + 90.23 GiB pinned RAM) |
 
 ### What Changed (Opt-In)
-- **v0.2.16 fused peer prefill (`STRATA_PF_PEER_OWN=1`):** Restores dual-GPU NVLink peer prefill after upstream v0.2.16 removed `llama.cpp` MMQ (`STRATA_PF_OWN_ONLY`), running GPU 1 directly on Strata's own fused native int8 prompt kernels alongside GPU 0 (`165 → 1,089–1,121 tok/s` prefill, 0 MB NVMe reads, +95 MiB extra free VRAM on GPU 1).
+- **Fused peer prefill on MMQ-free builds (`STRATA_PF_PEER_OWN=1`):** Runs GPU 1 directly on Strata's own fused native int8 prompt kernels alongside GPU 0 (`165 → 1,096–1,121 tok/s` prefill, 0 MB NVMe reads, +95 MiB extra free VRAM on GPU 1).
 - **Zero-file-read dual-GPU residency & placement:** `STRATA_PEER_RESIDENT=1`, `STRATA_PEER_HOT_FIT=1`, `STRATA_PF_PEER_FIT=1`, `STRATA_PF_PEER_ROUTED=1`.
 - **Async decode & zero-copy swap overlap:** `STRATA_EXCHANGE_ROTATE=1` (soft-commit rotation avoids 25–28 GB host memcpy), `STRATA_ADAPT_ASYNC_D2H=1`, `STRATA_PEER_ASYNC=1` (`peer submit` `1.4–2.2 → 0.01 ms/win`, `adapt join` `0.8–1.0 → 0.00–0.02 ms/win`), `STRATA_ADAPT_RANK_PRIOR=4`, `STRATA_ADAPT_LONG_DECAY=0.98`.
 - **Turing CUDA & AVX2 CPU optimizations:** `STRATA_EXPERT_Q8_V2=1`, `STRATA_PA_V2T=1`, `STRATA_PRECAPTURE_MAX_T=6`, `STRATA_COMBINE_DIRECT=1`, `STRATA_TSUM=1`, `STRATA_GR_Q8_PFS=1`, `STRATA_GR_Q32_G=2`, `STRATA_FUSE_HEAD_GR=1`, `STRATA_Q8_CPU_PAIR=1`, `STRATA_POOL_FUSE_QH=1`, plus `STRATA_UNBUFFERED_LOAD=1` for fast `O_DIRECT` AIO cold starts.
-- **Verification:** Passed on CUDA `sm_75` + local Python (`ThinkingBudget` 22/22, `nv_defaults_test`, `adapt_history_test`, `native_arithmetic_parity` 4.95M bitwise checks, `file_expert_source_test --rotation-gpu / --resident-gpu / --peer-gpu`, `native_multi_parity`, `gr_parity`, live end-to-end serving). HIP/SYCL/Metal builds were not run.
+- **Verification:** Passed on CUDA `sm_75` + local Python (`ThinkingBudget` 26/26, `nv_defaults_test`, `adapt_history_test`, `native_arithmetic_parity` 4.95M bitwise checks on both `STRATA_POOL_FUSE_QH=1` and `STRATA_POOL_DEP=1`, `file_expert_source_test --rotation-gpu / --resident-gpu / --peer-gpu`, `native_multi_parity`, `gr_parity`, live end-to-end serving). HIP/SYCL/Metal builds were not run.
 
 ---
 
