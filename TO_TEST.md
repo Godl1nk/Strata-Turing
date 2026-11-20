@@ -1167,6 +1167,11 @@ sampler `temperature=1.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0,
     `Strata-Qwen.sh.bak-pre0216`, `strata-qwen.json.bak-pre0216`). Live authenticated verification on
     `Qwen3.8-Flash-Next-Q8`: `warm_followup` 47.27 tok/s, `live_long8k` (7,753t) 1,088.4 pp engine / 1,080.0 client,
     0.0 MB expert file reads, 653 MiB free GPU 0 / 301 MiB free GPU 1.
+  - Cold startup optimization (`STRATA_UNBUFFERED_LOAD=1`, Linux kernel AIO + `O_DIRECT`): cut 90.23 GiB RAM
+    complement from 183 s (`78 s` `cudaHostAlloc` + `105 s` mmap copy) to **84 s** (`28 s` `cudaHostAlloc` + `56 s`
+    `O_DIRECT` AIO), reducing end-to-end cold start through `llama-swap` from **219–222 s → 133.2 s** (−40%) with
+    zero runtime regression (`warm_8k` 7,753t: `1,089.3` pp engine / `1,081.9` client, `49.9` dec engine / `50.49`
+    client, `0.0 MB` file-tier reads). Full summary in `docs/DUAL_2080TI_Q8_BENCHMARKS.md`.
 
 ## 8. Passed locally already (no rig needed)
 
