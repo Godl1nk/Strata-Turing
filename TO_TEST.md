@@ -1134,6 +1134,40 @@ sampler `temperature=1.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0,
   47.4 dec tok/s, 645 MiB free on GPU 0 and 205 MiB free on GPU 1, 27.3 GB host memcpy avoided by rotation,
   0 file-tier expert reads.
 
+### Upstream v0.2.16 merge (2026-11-20) — engine 0.1.62 + `STRATA_PF_PEER_OWN=1`
+
+- Merged upstream `origin/main` (`58ee32277`, v0.2.16, engine 0.1.62, new `engine/` + `terminal/` + `app/`
+  layout) while preserving all custom Codex + Wave 1/2 opt-in flags. Pre-upstream backup preserved at branch/tag
+  `backup/pre-upstream-20261120` (`bc1cd73ed`) and rig `/home/ubuntu/models/LLAMA-CPP/Strata-turing-test/source/`.
+- Conflict/compat fix 1: updated `native_quant_h_blockable` / `native_quant_h_range` in
+  `engine/src/kernels/cpu/native_expert.cpp` for upstream `STRATA_OWN_CPU_QUANT=1` (`f.d_act == 8`,
+  `traits(f.d_act).from_float(...)`).
+- Conflict/compat fix 2 (`STRATA_PF_PEER_OWN=1`, opt-in in `engine/src/prefill/prefill.cpp`): upstream v0.2.16
+  removed `llama.cpp` MMQ (`STRATA_PF_OWN_ONLY`), which caused `Prefill::set_peer_buffers` to decline peer
+  prefill. With `STRATA_PEER_RESIDENT=1`, that left GPU 1's 4,170 experts on mmap fallback during prefill
+  (14–35 GB NVMe reads per prompt; `sql` TTFT 36.2 s, `long8k` 165 tok/s). Added opt-in `STRATA_PF_PEER_OWN=1`
+  running GPU 1's compact peer groups on Strata's own fused native int8 kernels (`fused::quantize_act_native` +
+  `group_bounds` + `experts_native`, ring-bounded streamed groups, no MMQ gather buffers) while GPU 0 runs
+  `fz_staged` concurrently. Default path (`STRATA_PF_PEER_OWN` unset) is unchanged.
+- Validation (passed on rig CUDA `sm_75`, dual RTX 2080 Ti 22 GB + local; HIP/SYCL/Metal builds not run):
+  - Local: `PYTHONPATH=terminal python -m unittest serve.test_server.ThinkingBudget` (22/22 OK), `git diff --check` clean.
+  - Rig CPU/GPU unit & parity (`source-0216`): `nv_defaults_test` (ok), `adapt_history_test` (passed),
+    `STRATA_Q8_CPU_PAIR=1 STRATA_POOL_FUSE_QH=1 native_arithmetic_parity` (4,948,992 finite bitwise checks),
+    `file_expert_source_test --rotation-gpu / --resident-gpu / --peer-gpu` (PASS, 6/6 physical 2-GPU),
+    `native_multi_parity` (0 failures), `STRATA_TSUM=1 STRATA_GR_Q8_PFS=1 STRATA_GR_Q32_G=2 gr_parity` (0 failures).
+  - Rig standalone benchmark (`strata-0216-opt-v2`, `STRATA_PF_PEER_OWN=1`, `STRATA_PF_PEER_RING=16`, Q8_0, MTP 4,
+    INT8 K/V 32K resident, 256K ctx, thinking sampler):
+    - `warm`: TTFT 0.831 s, 51.15 tok/s client (48.5 engine)
+    - `agent2k` (ring 8 run): 46.59 tok/s overall, 49.3 tok/s answer (1,628/1,647 reused in 280 ms)
+    - `long8k` (7,753t, 1 chunk): 1,076.7 pp client / 1,086.7 pp engine (7.14 s), 42.37 dec tok/s, 0.0 MB expert file reads
+    - `long16k` (15,751t, 2 chunks): 1,116.9 pp client / 1,120.9 pp engine (14.05 s), 47.20 dec tok/s
+    - GPU memory: 6,917 experts in VRAM (2,747 GPU 0 + 4,170 GPU 1), 659 MiB free GPU 0 / 303 MiB free GPU 1.
+  - Deployed to live `llama-swap` (`Strata-Qwen.sh` → `source-0216/terminal`, `strata-qwen.json` →
+    `source-0216/build/strata-0216-opt-v2` + `STRATA_PF_PEER_OWN=1` + `STRATA_PF_PEER_RING=16`; backups at
+    `Strata-Qwen.sh.bak-pre0216`, `strata-qwen.json.bak-pre0216`). Live authenticated verification on
+    `Qwen3.8-Flash-Next-Q8`: `warm_followup` 47.27 tok/s, `live_long8k` (7,753t) 1,088.4 pp engine / 1,080.0 client,
+    0.0 MB expert file reads, 653 MiB free GPU 0 / 301 MiB free GPU 1.
+
 ## 8. Passed locally already (no rig needed)
 
 - 2026-11-11 peer residency: CUDA 13.2, MSVC 14.50, sm_86, Windows, RTX 3070 Laptop 8 GiB. Built the

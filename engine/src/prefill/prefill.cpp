@@ -1291,6 +1291,9 @@ struct PeerPrefill {
     // card at 8192-token chunks, and no row cap (every peer-held expert's rows go to the peer).
     // STRATA_PF_PEER_COMPACT=0: the layer-sized buffers (the A/B).
     bool compact = true;
+    // STRATA_PF_PEER_OWN=1 (opt-in, STRATA_PF_OWN_ONLY): run the peer's compact groups on Strata's own fused
+    // native int8 kernels (fused::quantize_act_native + group_bounds + experts_native) without MMQ gather buffers.
+    bool own_fused = false;
     int64_t G = 0;
     void *Xq_g = nullptr, *Hq_g = nullptr;
     float *GU_g = nullptr, *H_g = nullptr, *Dm_b[2] = {};
@@ -3227,6 +3230,14 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
     return false;
 }
 
+static bool pf_peer_own() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PF_PEER_OWN");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
 bool Prefill::set_peer_buffers(core::PeerExperts* peer, int64_t cap_rows, int ring_limit,
                                bool& retry_without_stream, std::string& err) {
     retry_without_stream = false;
@@ -3236,9 +3247,40 @@ bool Prefill::set_peer_buffers(core::PeerExperts* peer, int64_t cap_rows, int ri
     // (STRATA_PF_PEER_HOST=0: refuse as before, the prompt path then stays on the primary)
     const bool host_route_ok = [] { const char* v = std::getenv("STRATA_PF_PEER_HOST"); return v == nullptr || std::atoi(v) != 0; }();
     if (!peer->p2p() && !host_route_ok) { err = "prefill peer: the two GPUs cannot access each other (no P2P)"; return false; }
+    bool use_own_fused = false;
 #if defined(STRATA_PF_OWN_ONLY)
-    err = "prefill peer: needs the MMQ prompt path (this engine was built without it)";
-    return false;
+    if (!pf_peer_own()) {
+        err = "prefill peer: needs the MMQ prompt path (this engine was built without it)";
+        return false;
+    }
+    const auto& lay_own = strata::kernels::cpu::expert_layout();
+    if (!lay_own.native || lay_own.fmt.empty()) {
+        err = "prefill peer: STRATA_PF_PEER_OWN=1 requires a native expert pack";
+        return false;
+    }
+    if (strata::kernels::cpu::hadamard_spec().any()) {
+        std::fprintf(stderr, "strata: prefill peer: not used for a Hadamard-folded (APR) pack\n");
+        m.pp.reset();
+        return true;
+    }
+    {
+        int prev_chk = 0;
+        cudaGetDevice(&prev_chk);
+        cudaSetDevice(peer->device());
+        bool all_ok = true;
+        for (const auto& f : lay_own.fmt) {
+            if (f.tail_off || !fused::native_supported(f.gu_type, f.d_type)) {
+                all_ok = false;
+                break;
+            }
+        }
+        cudaSetDevice(prev_chk);
+        if (!all_ok) {
+            err = "prefill peer: STRATA_PF_PEER_OWN=1 requires fused native support on every layer of the peer GPU";
+            return false;
+        }
+    }
+    use_own_fused = true;
 #endif
     if (!mmq_plan().any) { err = "prefill peer: needs the MMQ prompt path"; return false; }
     {   // NVFP4: the peer's MMQ products have no per-expert scales (grp_tail, row_sd); its decode rows do
@@ -3254,6 +3296,7 @@ bool Prefill::set_peer_buffers(core::PeerExperts* peer, int64_t cap_rows, int ri
     auto pp = std::make_unique<PeerPrefill>();
     pp->peer = peer;
     pp->p2p = peer->p2p();
+    pp->own_fused = use_own_fused;
     pp->T_max = m.T_max;
     pp->cap_rows = std::max<int64_t>(1, std::min<int64_t>(cap_rows, m.T_max * K));
     const int64_t R = pp->cap_rows;
@@ -3292,16 +3335,22 @@ bool Prefill::set_peer_buffers(core::PeerExperts* peer, int64_t cap_rows, int ri
     pp->mixed = (float*) take((size_t) m.T_max * N * 4);
     {
         const char* v = std::getenv("STRATA_PF_PEER_COMPACT");
-        pp->compact = (v == nullptr || std::atoi(v) != 0) || !pp->p2p;   // the layer-sized path copies over P2P only
+        pp->compact = pp->own_fused || (v == nullptr || std::atoi(v) != 0) || !pp->p2p;   // own_fused & host route always use compact
     }
     if (pp->compact) {
         pp->cap_rows = m.T_max * K;   // no row cap: only the row tables grow with it
         pp->G = m.T_max;              // one expert never has more rows than the chunk has tokens
         const int64_t Gr = pp->G;
-        pp->Xq_g = take(mmq::q8_bytes(Gr, N));
-        pp->Hq_g = take(mmq::q8_bytes(Gr, kFF));
-        pp->GU_g = (float*) take((size_t) Gr * kFF2 * 4);
-        pp->H_g = (float*) take((size_t) Gr * kFF * 4);
+        if (pp->own_fused) {
+            pp->Xq_g = take(fused::act_bytes(m.T_max, N));
+            pp->GU_g = (float*) take(fused::group_bytes(Gr, MMQ_GROUP));
+            pp->H_g = (float*) take(fused::act_bytes(Gr, kFF));
+        } else {
+            pp->Xq_g = take(mmq::q8_bytes(Gr, N));
+            pp->Hq_g = take(mmq::q8_bytes(Gr, kFF));
+            pp->GU_g = (float*) take((size_t) Gr * kFF2 * 4);
+            pp->H_g = (float*) take((size_t) Gr * kFF * 4);
+        }
         pp->Dm_b[0] = (float*) take((size_t) Gr * N * 4);
         pp->Dm_b[1] = (float*) take((size_t) Gr * N * 4);
         for (int b = 0; b < 2 && ok; ++b) ok = cudaEventCreateWithFlags(&pp->ev_dm[b], cudaEventDisableTiming) == cudaSuccess;
@@ -3310,7 +3359,7 @@ bool Prefill::set_peer_buffers(core::PeerExperts* peer, int64_t cap_rows, int ri
         int ring = 48;
         if (const char* pr = std::getenv("STRATA_PF_PEER_RING"); pr != nullptr) ring = std::atoi(pr);
         if (ring_limit >= 0) ring = std::min(ring, ring_limit);
-        if (ring > 0 && pp->ps_frac > 0.0 && !mp.fallback && m.T_max >= stream_all_min()) {
+        if (ring > 0 && pp->ps_frac > 0.0 && (pp->own_fused || !mp.fallback) && m.T_max >= stream_all_min()) {
             pp->RP = ring;
             pp->pstage.assign((size_t) pp->RP, nullptr);
             pp->pcopied.assign((size_t) pp->RP, nullptr);
@@ -3353,18 +3402,27 @@ bool Prefill::set_peer_buffers(core::PeerExperts* peer, int64_t cap_rows, int ri
         pp->pair = (int32_t*) take((size_t) Rt * 4);
     }
     pp->src = (int32_t*) take((size_t) Rt * 4);
-    const uint64_t ident_rows = mmq::mmq_ids_table_rows((uint64_t) Rt, (uint64_t) m.T_max);   // + the stream-k fixup's over-read
-    if (ident_rows == 0) ok = false;
-    pp->ident = (int32_t*) take((size_t) ident_rows * 4);
-    pp->bounds = (int32_t*) take((size_t) (2 * (NE + NE / MMQ_GROUP + 2)) * 4);
-    pp->grp_gu = (uint8_t*) take(MMQ_GROUP * mp.gu_max + MMQ_TAIL);
-    pp->grp_d = (uint8_t*) take(MMQ_GROUP * mp.d_max + MMQ_TAIL);
-    if (ok) {
-        pp->ctx = std::make_unique<mmq::Context>();
-        pp->run_ctx = pp->ctx.get();
-        mmq::iota(pp->ident, (int64_t) ident_rows, pp->s);
-        peer_had_signs(*pp);   // APR: on the peer's device
-        ok = cudaStreamSynchronize(pp->s) == cudaSuccess;
+    if (pp->own_fused) {
+        // own_fused splits streamed experts into ring-bounded groups (up to NE groups worst case) and needs no MMQ gather buffers.
+        pp->bounds = (int32_t*) take((size_t) (NE + 1 + NE * (MMQ_GROUP + 1)) * 4);
+        if (ok) {
+            peer_had_signs(*pp);
+            ok = cudaStreamSynchronize(pp->s) == cudaSuccess;
+        }
+    } else {
+        const uint64_t ident_rows = mmq::mmq_ids_table_rows((uint64_t) Rt, (uint64_t) m.T_max);   // + the stream-k fixup's over-read
+        if (ident_rows == 0) ok = false;
+        pp->ident = (int32_t*) take((size_t) ident_rows * 4);
+        pp->bounds = (int32_t*) take((size_t) (2 * (NE + NE / MMQ_GROUP + 2)) * 4);
+        pp->grp_gu = (uint8_t*) take(MMQ_GROUP * mp.gu_max + MMQ_TAIL);
+        pp->grp_d = (uint8_t*) take(MMQ_GROUP * mp.d_max + MMQ_TAIL);
+        if (ok) {
+            pp->ctx = std::make_unique<mmq::Context>();
+            pp->run_ctx = pp->ctx.get();
+            mmq::iota(pp->ident, (int64_t) ident_rows, pp->s);
+            peer_had_signs(*pp);   // APR: on the peer's device
+            ok = cudaStreamSynchronize(pp->s) == cudaSuccess;
+        }
     }
     if (ok && !pp->p2p) {   // the host route's mapped buffers, sized for the largest chunk
         auto host = [&](auto*& ptr, size_t& cap, size_t n) {
@@ -3408,7 +3466,8 @@ bool Prefill::set_peer_buffers(core::PeerExperts* peer, int64_t cap_rows, int ri
         return false;
     }
     std::fprintf(stderr, "strata prefill: peer GPU %d computes its experts' rows of each prompt chunk (up to %lld rows per "
-                         "layer%s%s); %zu MiB left free on it\n", pp->dev, (long long) pp->cap_rows,
+                         "layer%s%s%s); %zu MiB left free on it\n", pp->dev, (long long) pp->cap_rows,
+                 pp->own_fused ? ", own fused int8 kernels" : "",
                  pp->p2p ? "" : (pp->sums ? (pp->f16 ? ", no P2P: through mapped host memory in FP16, one weighted sum per token back"
                                                      : ", no P2P: through mapped host memory, one weighted sum per token back")
                                           : ", no P2P: through mapped host memory"),
@@ -5486,10 +5545,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const int mmq_gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42;
                     const int mmq_dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
                     // --peer-device with MMQ: MMQ only, whether or not the peer took the prompt path (set_peer can decline), as
-                    // fused_ring() sized the ring and the buffers for it.  Without MMQ the share is always declined: the
-                    // kernels the walk picks without the flag, in MMQ's buffer layout (own_only_line.hpp peer_keeps_mmq)
-                    const bool no_peer = !strata::prefill::peer_keeps_mmq(core::peer_portable(), kPfOwnOnlyBuild);
+                    // fused_ring() sized the ring and the buffers for it.  Without MMQ the share is declined unless
+                    // STRATA_PF_PEER_OWN=1 enabled own_fused on the peer, in which case this layer takes the host-grouped
+                    // walk so the peer computes its share concurrently while the primary runs its share on fz_staged.
                     const bool fused_only = mmq_plan().any && mmq_plan().fo[(size_t) l];
+                    const bool peer_own_l = m.pp && m.pp->own_fused && fused_only && lay.native && !had_gu && !had_d &&
+                                            fused::native_supported(mmq_gt, mmq_dt);
+                    const bool no_peer = !strata::prefill::peer_keeps_mmq(core::peer_portable(), kPfOwnOnlyBuild) && !peer_own_l;
                     // a Hadamard-folded layer (APR / Gyro) on the fused kernels: only the trellis pairs (CUDA, STRATA_PF_FUSED_TQ=1: native_supported
                     // answers for them only with it), block 128: the gate/up input rotated into m.Xr as the MMQ path does, the down input
                     // rotated inside experts_native (fused::set_down_rotation); every other folded layer keeps MMQ
@@ -5771,7 +5833,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // it has not issued yet; the walk below gives every unrouted entry back without reading it)
                         if (rs_on) rs_gate.publish(l, m.cnt.data());
                         if (peer_routed) peer_routes.publish(l, m.cnt.data());
-                        const bool pre_mmq = mmq_plan().any && mmq_plan().layer[(size_t) l];
+                        const bool pre_mmq = (mmq_plan().any && mmq_plan().layer[(size_t) l]) || peer_own_l;
                         // STRATA_PF_PEER_CPU: an expert the peer computes below (streamed to it, or held by it) is not
                         // the CPU's to take, nor one the primary would stream
                         auto peer_takes = [&](int32_t e) -> bool {
@@ -6018,8 +6080,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // src_dev, the groups' relative bounds MMQ's own, H into H, the down rows into Dm at the group's rows (the combine is MMQ's).
                         // The staging is the resident groups' (STAGE_GRP slots held until the group's launch).  Not (in a build with MMQ) with a layer the CPU share took experts of (share_own_rule.hpp), nor with a peer,
                         // STRATA_MMQ_DIRECT / _WS, the WMMA tiles, STRATA_PF_GROUP_SCRATCH, NVFP4 tails, Hadamard-folded or nibble layers.
-                        const bool fz_staged = !stream_all && strata::prefill::staged_entry_layer(use_mmq, fused_only, staged_fo_on()) && lay.native && !fused_l && !wmma_l && !had_gu && !had_d && share_keeps_own_kernels(rows_cpu) &&
-                                               on_peer.empty() && !m.pp && m.group_cap == 0 && (!lay.fmt[(size_t) l].tail_off || fused::native_supported(mmq_gt, mmq_dt)) && ws::mode() == 0 &&   // (an NVFP4 tail: only where the fused kernels take the pair - they apply s_gate / s_up / s_down inside, so the entry needs no row_sd)
+                        const bool fz_staged = ((!stream_all && on_peer.empty() && !m.pp) || peer_own_l) &&
+                                               strata::prefill::staged_entry_layer(use_mmq, fused_only, staged_fo_on()) && lay.native && !fused_l && !wmma_l && !had_gu && !had_d && share_keeps_own_kernels(rows_cpu) &&
+                                               m.group_cap == 0 && (!lay.fmt[(size_t) l].tail_off || fused::native_supported(mmq_gt, mmq_dt)) && ws::mode() == 0 &&   // (an NVFP4 tail: only where the fused kernels take the pair - they apply s_gate / s_up / s_down inside, so the entry needs no row_sd)
                                                !(m.cache && mmq_plan().direct[(size_t) l]) && staged_group_gather() && staged_group_entry_on() &&
                                                MMQ_GROUP <= mmq::kGatherGroupMax && MMQ_GROUP <= fused::kMaxBatch &&
 #if STRATA_EXPERT_NIBBLE_BUILT
@@ -6268,7 +6331,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             if (had_gu) strata::kernels::hadamard_rows_f16(m.Xs, T * K, N, had_block, had_sx, m.cs);
                         }
                         // multi-GPU: the peer's share, enqueued before the primary's own experts so both cards work at once
-                        peer_now = use_mmq && !order_peer.empty();
+                        peer_now = (use_mmq || peer_own_l) && !order_peer.empty();
                         if (peer_now) {
                             PeerPrefill& P = *m.pp;
                             // the host route's copies beside the compute stream: the primary's own experts start at once
@@ -6325,9 +6388,32 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 {
                                     size_t g0 = 0;
                                     int64_t gr = 0;
+                                    size_t pk_scan = ps_on ? P.pseq_start[(size_t) l] : 0;
+                                    const size_t pk_end_l = ps_on ? P.pseq_start[(size_t) l + 1] : 0;
+                                    const size_t max_ps_span = P.RP > 1 ? (size_t) std::max(1, P.RP / 2) : 1;
+                                    bool g_is_ps = false;
+                                    size_t g_ps_first = 0;
                                     for (size_t j = 0; j < n; ++j) {
-                                        const int64_t c = m.cnt[(size_t) order_peer[j]];
-                                        if (j > g0 && (j - g0 == (size_t) MMQ_GROUP || gr + c > P.G)) { P.groups.push_back({g0, j}); g0 = j; gr = 0; }
+                                        const int32_t e = order_peer[j];
+                                        const int64_t c = m.cnt[(size_t) e];
+                                        const bool is_ps = P.own_fused && on_peer[(size_t) e] == 2;
+                                        size_t e_pk = 0;
+                                        if (is_ps) {
+                                            while (pk_scan < pk_end_l && P.pseq[pk_scan].e < e) ++pk_scan;
+                                            e_pk = pk_scan;
+                                        }
+                                        const bool split = j > g0 && (j - g0 == (size_t) MMQ_GROUP || gr + c > P.G ||
+                                            (P.own_fused && (is_ps != g_is_ps || (is_ps && (e_pk - g_ps_first) >= max_ps_span))));
+                                        if (split) {
+                                            P.groups.push_back({g0, j});
+                                            g0 = j;
+                                            gr = 0;
+                                            g_is_ps = is_ps;
+                                            g_ps_first = e_pk;
+                                        } else if (j == g0) {
+                                            g_is_ps = is_ps;
+                                            g_ps_first = e_pk;
+                                        }
                                         gr += c;
                                     }
                                     if (n > g0) P.groups.push_back({g0, n});
@@ -6388,64 +6474,112 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 }
                                 pe.mark(kPeMoeGemm, ps);
                                 const auto& f = lay.fmt[(size_t) l];
+                                fused::NativeGeom p_geom{};
+                                if (P.own_fused) {
+                                    p_geom = fused::NativeGeom{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
+                                    fused::quantize_act_native(P.mixed, T, N, P.Xq_g, ps);
+                                }
                                 for (size_t g2 = 0; g2 < ng; ++g2) {
                                     const size_t j0 = P.groups[g2].first, j1 = P.groups[g2].second;
                                     const int ngx = (int) (j1 - j0);
-                                    int64_t maxr = 0;
-                                    for (size_t j = j0; j < j1; ++j) {
-                                        const int32_t e = order_peer[j];
-                                        maxr = std::max<int64_t>(maxr, m.cnt[(size_t) e]);
-                                        const uint8_t* bd = nullptr;
-                                        int psl = -1;
-                                        if (on_peer[(size_t) e] == 2) {   // from the peer's ring
-                                            p_release_to(l, e, ps);
-                                            if (P.pk >= P.pseq_start[(size_t) l + 1] || P.pseq[P.pk].e != e) {
-                                                err = "prefill: a peer-streamed expert is not next in the peer's ring";
-                                                cudaSetDevice(prevd);
-                                                return false;
-                                            }
-                                            psl = (int) (P.pk % (size_t) P.RP);
-                                            cudaStreamWaitEvent(ps, P.pcopied[(size_t) psl], 0);
-                                            bd = P.pstage[(size_t) psl];
-                                            ++P.ps_experts;
-                                        } else {
-                                            bd = P.peer->slot_ptr(l, e);
+                                    const int64_t r0 = P.bounds_host[j0], nr = P.bounds_host[j1] - r0;
+                                    const int32_t* rel = P.bounds + n + 1 + g2 * (MMQ_GROUP + 1);
+                                    const int b = (int) (g2 & 1);
+                                    if (P.own_fused) {
+                                        const bool ps_group = on_peer[(size_t) order_peer[j0]] == 2;
+                                        size_t pk_start = P.pk;
+                                        if (ps_group) {
+                                            p_release_to(l, order_peer[j0], ps);
+                                            p_issue_until(P.pk + (size_t) P.RP);
+                                            pk_start = P.pk;
                                         }
-                                        const size_t q = j - j0;
-                                        if (lay.native)
-                                            mmq::gather_native(bd, bd + f.up_off, mmq_gub / 2, bd + f.down_off, mmq_db,
-                                                               P.grp_gu + q * mmq_gub, P.grp_d + q * mmq_db, ps);
-                                        else
-                                            mmq::gather_strata_q2(bd, P.grp_gu + q * mmq_gub, P.grp_d + q * mmq_db, ps);
-                                        if (psl >= 0) {   // the slot is free once gathered
-                                            cudaEventRecord(P.pused[(size_t) psl], ps);
-                                            ++P.pk;
+                                        fused::Batch fb;
+                                        fb.e0 = 0;
+                                        fb.e1 = ngx;
+                                        for (size_t j = j0; j < j1; ++j) {
+                                            const int32_t e = order_peer[j];
+                                            if (ps_group) {
+                                                while (P.pk < P.pseq_start[(size_t) l + 1] && P.pseq[P.pk].e < e) ++P.pk;
+                                                if (P.pk >= P.pseq_start[(size_t) l + 1] || P.pseq[P.pk].e != e) {
+                                                    err = "prefill: a peer-streamed expert is not next in the peer's ring";
+                                                    cudaSetDevice(prevd);
+                                                    return false;
+                                                }
+                                                const int psl = (int) (P.pk % (size_t) P.RP);
+                                                cudaStreamWaitEvent(ps, P.pcopied[(size_t) psl], 0);
+                                                fb.blob[j - j0] = P.pstage[(size_t) psl];
+                                                ++P.ps_experts;
+                                                ++P.pk;
+                                            } else {
+                                                fb.blob[j - j0] = P.peer->slot_ptr(l, e);
+                                            }
+                                        }
+                                        if (nr > 0) {
+                                            fused::group_bounds(rel, ngx, P.GU_g, ps);
+                                            if (P.dm_live[b]) cudaStreamWaitEvent(ps, P.ev_dm[b], 0);
+                                            fused::want_dm_f16(false);
+                                            fused::experts_native(fb, p_geom, ngx, nr, P.GU_g, P.Xq_g, P.src + r0, P.H_g, P.Dm_b[b], ps);
+                                        }
+                                        if (ps_group) {
+                                            for (size_t kk = pk_start; kk < P.pk; ++kk)
+                                                cudaEventRecord(P.pused[kk % (size_t) P.RP], ps);
                                             p_issue_until(P.pk + (size_t) P.RP);
                                         }
+                                        if (nr <= 0) continue;
+                                    } else {
+                                        int64_t maxr = 0;
+                                        for (size_t j = j0; j < j1; ++j) {
+                                            const int32_t e = order_peer[j];
+                                            maxr = std::max<int64_t>(maxr, m.cnt[(size_t) e]);
+                                            const uint8_t* bd = nullptr;
+                                            int psl = -1;
+                                            if (on_peer[(size_t) e] == 2) {   // from the peer's ring
+                                                p_release_to(l, e, ps);
+                                                if (P.pk >= P.pseq_start[(size_t) l + 1] || P.pseq[P.pk].e != e) {
+                                                    err = "prefill: a peer-streamed expert is not next in the peer's ring";
+                                                    cudaSetDevice(prevd);
+                                                    return false;
+                                                }
+                                                psl = (int) (P.pk % (size_t) P.RP);
+                                                cudaStreamWaitEvent(ps, P.pcopied[(size_t) psl], 0);
+                                                bd = P.pstage[(size_t) psl];
+                                                ++P.ps_experts;
+                                            } else {
+                                                bd = P.peer->slot_ptr(l, e);
+                                            }
+                                            const size_t q = j - j0;
+                                            if (lay.native)
+                                                mmq::gather_native(bd, bd + f.up_off, mmq_gub / 2, bd + f.down_off, mmq_db,
+                                                                   P.grp_gu + q * mmq_gub, P.grp_d + q * mmq_db, ps);
+                                            else
+                                                mmq::gather_strata_q2(bd, P.grp_gu + q * mmq_gub, P.grp_d + q * mmq_db, ps);
+                                            if (psl >= 0) {   // the slot is free once gathered
+                                                cudaEventRecord(P.pused[(size_t) psl], ps);
+                                                ++P.pk;
+                                                p_issue_until(P.pk + (size_t) P.RP);
+                                            }
+                                        }
+                                        if (nr <= 0) continue;
+                                        cudaMemsetAsync(P.grp_gu + (size_t) ngx * mmq_gub, 0, MMQ_TAIL, ps);
+                                        cudaMemsetAsync(P.grp_d + (size_t) ngx * mmq_db, 0, MMQ_TAIL, ps);
+                                        mmq::quantize(P.mixed, P.src + r0, P.Xq_g, mmq_gt, N, N, nr, ps);
+                                        mmq::Product gu;
+                                        gu.w = P.grp_gu; gu.type = mmq_gt; gu.w_rows = kFF2; gu.w_cols = N; gu.expert_bytes = mmq_gub;
+                                        gu.n = ngx; gu.xq = P.Xq_g; gu.bounds = rel; gu.ids = P.ident;
+                                        gu.total_rows = nr; gu.max_rows = maxr; gu.dst = P.GU_g; gu.ld_dst = kFF2;
+                                        P.run_ctx->run(gu, ps);
+                                        mmq::swiglu(P.GU_g, P.H_g, nr, kFF, !lay.native, ps);
+                                        if (had_d)   // APR: folded down weights take H (s * h), on this card as on the primary
+                                            strata::kernels::hadamard_rows(P.H_g, P.H_g, nr, kFF, had_block, P.had_sh[(size_t) l], ps);
+                                        mmq::quantize(P.H_g, nullptr, P.Hq_g, mmq_dt, kFF, kFF, nr, ps);
+                                        if (P.dm_live[b]) cudaStreamWaitEvent(ps, P.ev_dm[b], 0);   // its last rows have left
+                                        mmq::Product dn;
+                                        dn.w = P.grp_d; dn.type = mmq_dt; dn.w_rows = N; dn.w_cols = kFF; dn.expert_bytes = mmq_db;
+                                        dn.n = ngx; dn.xq = P.Hq_g; dn.bounds = rel;
+                                        dn.ids = P.ident; dn.total_rows = nr; dn.max_rows = maxr; dn.dst = P.Dm_b[b];
+                                        dn.ld_dst = N;
+                                        P.run_ctx->run(dn, ps);
                                     }
-                                    const int64_t r0 = P.bounds_host[j0], nr = P.bounds_host[j1] - r0;
-                                    if (nr <= 0) continue;
-                                    const int32_t* rel = P.bounds + n + 1 + g2 * (MMQ_GROUP + 1);
-                                    cudaMemsetAsync(P.grp_gu + (size_t) ngx * mmq_gub, 0, MMQ_TAIL, ps);
-                                    cudaMemsetAsync(P.grp_d + (size_t) ngx * mmq_db, 0, MMQ_TAIL, ps);
-                                    mmq::quantize(P.mixed, P.src + r0, P.Xq_g, mmq_gt, N, N, nr, ps);
-                                    mmq::Product gu;
-                                    gu.w = P.grp_gu; gu.type = mmq_gt; gu.w_rows = kFF2; gu.w_cols = N; gu.expert_bytes = mmq_gub;
-                                    gu.n = ngx; gu.xq = P.Xq_g; gu.bounds = rel; gu.ids = P.ident;
-                                    gu.total_rows = nr; gu.max_rows = maxr; gu.dst = P.GU_g; gu.ld_dst = kFF2;
-                                    P.run_ctx->run(gu, ps);
-                                    mmq::swiglu(P.GU_g, P.H_g, nr, kFF, !lay.native, ps);
-                                    if (had_d)   // APR: folded down weights take H (s * h), on this card as on the primary
-                                        strata::kernels::hadamard_rows(P.H_g, P.H_g, nr, kFF, had_block, P.had_sh[(size_t) l], ps);
-                                    mmq::quantize(P.H_g, nullptr, P.Hq_g, mmq_dt, kFF, kFF, nr, ps);
-                                    const int b = (int) (g2 & 1);
-                                    if (P.dm_live[b]) cudaStreamWaitEvent(ps, P.ev_dm[b], 0);   // its last rows have left
-                                    mmq::Product dn;
-                                    dn.w = P.grp_d; dn.type = mmq_dt; dn.w_rows = N; dn.w_cols = kFF; dn.expert_bytes = mmq_db;
-                                    dn.n = ngx; dn.xq = P.Hq_g; dn.bounds = rel;
-                                    dn.ids = P.ident; dn.total_rows = nr; dn.max_rows = maxr; dn.dst = P.Dm_b[b];
-                                    dn.ld_dst = N;
-                                    P.run_ctx->run(dn, ps);
                                     if (P.sums && P.gather) {   // into the per-token sums, one launch for the group
                                         const int32_t* a = P.adds + P.adds_at[g2];
                                         const int64_t nt = P.ntok[g2];
@@ -6567,7 +6701,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const char* v = std::getenv("STRATA_PREFILL_GROUP_GATHER");
                             return v == nullptr || std::atoi(v) != 0;
                         }();
-                        const bool group_gather = group_env && stream_all && lay.native && ((use_mmq && MMQ_GROUP <= mmq::kGatherGroupMax) || i8_l);
+                        const bool group_gather = group_env && stream_all && lay.native && (((use_mmq || fz_staged) && MMQ_GROUP <= mmq::kGatherGroupMax) || i8_l);
                         // The staged walk (a short prompt) groups too, resident and staged experts alike: its ring is
                         // then STAGE_GRP slots, two groups, and it stages no further ahead than the open group allows,
                         // so a group's staged slots stay unread-over until its flush (one wait on the last copy, one
@@ -6664,11 +6798,33 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // Resident experts take no slot, so a layer whose experts all sit in the cache launches ceil(n / kMaxBatch) pairs.
                         fused::Batch fz_b;
                         size_t fz_j0 = 0;
+                        size_t fz_open = 0;
                         fused::NativeGeom fz_geom{};
                         if (fz_staged) {
                             const auto& f = lay.fmt[(size_t) l];
                             fz_geom = fused::NativeGeom{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
                         }
+                        auto flush_fz = [&]() {
+                            if (fz_open == 0) return;
+                            if (gg_nslots > 0) {   // the copies land in order: the last one covers the others
+                                pt.mark(kPfWaitCopy, cs);
+                                wait_copied(gg_ents[gg_nslots - 1], (size_t) gg_slots[gg_nslots - 1]);
+                            }
+                            fz_b.e0 = (int) fz_j0;
+                            fz_b.e1 = (int) (fz_j0 + fz_open);
+                            pt.mark(kPfGemmGU, cs);
+                            fused::want_dm_f16(false);
+                            // the layer's tables (group_bounds, before the walk) and rows: the batch's experts are local indices of them
+                            fused::experts_native(fz_b, fz_geom, (int) order.size(), rows_local, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
+                            if (gg_nslots > 0) {   // the batch's staged blobs are read: one event releases their slots
+                                const int rel = gg_slots[gg_nslots - 1];
+                                cudaEventRecord(m.used[rel], m.cs);
+                                for (int i = 0; i < gg_nslots; ++i) m.used_of[gg_slots[i]] = rel;
+                            }
+                            gg_nslots = 0;
+                            fz_j0 += fz_open;
+                            fz_open = 0;
+                        };
                         // STRATA_MMQ_DIRECT=1: a resident expert with guard room in its slot is not gathered - the
                         // group's pointer tables give MMQ each expert's own address (group position q), the others are
                         // gathered at compact positions c = 0..ns-1 of the group buffers, as before (same bytes)
@@ -6679,6 +6835,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // `zero`: the MMQ tail zeroed after the gathered experts (the group's last flush); a direct
                         // group's tail is zeroed by prep_group
                         auto flush = [&](size_t zero) {
+                            if (fz_staged) { flush_fz(); return; }
                             if (i8_l ? !g8.open() : gg.n <= gg.first) return;
                             const auto& f = lay.fmt[(size_t) l];
                             if (gg_nslots > 0) {   // the copies land in order: the last one covers the others
@@ -6764,26 +6921,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                             pt.mark(kPfDequant, cs);
                             if (fz_staged) {   // P4-SMALL: the batch's experts where they are; its two products and SwiGLU at its last expert
-                                fz_b.blob[j - fz_j0] = blob_dev;
+                                fz_b.blob[fz_open++] = blob_dev;
                                 if (slot >= 0) { gg_ents[gg_nslots] = cur_entry; gg_slots[gg_nslots++] = slot; }
-                                if (j + 1 - fz_j0 < (size_t) fused::kMaxBatch && gg_nslots < MMQ_GROUP && j + 1 < order.size()) return true;
-                                if (gg_nslots > 0) {   // the copies land in order: the last one covers the others
-                                    pt.mark(kPfWaitCopy, cs);
-                                    wait_copied(gg_ents[gg_nslots - 1], (size_t) gg_slots[gg_nslots - 1]);
-                                }
-                                fz_b.e0 = (int) fz_j0;
-                                fz_b.e1 = (int) (j + 1);
-                                pt.mark(kPfGemmGU, cs);
-                                fused::want_dm_f16(false);
-                                // the layer's tables (group_bounds, before the walk) and rows: the batch's experts are local indices of them
-                                fused::experts_native(fz_b, fz_geom, (int) order.size(), T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
-                                if (gg_nslots > 0) {   // the batch's staged blobs are read: one event releases their slots
-                                    const int rel = gg_slots[gg_nslots - 1];
-                                    cudaEventRecord(m.used[rel], m.cs);
-                                    for (int i = 0; i < gg_nslots; ++i) m.used_of[gg_slots[i]] = rel;
-                                }
-                                gg_nslots = 0;
-                                fz_j0 = j + 1;
+                                if (fz_open < (size_t) fused::kMaxBatch && gg_nslots < MMQ_GROUP && j + 1 < order.size()) return true;
+                                flush_fz();
                                 return true;
                             }
                             if (i8_l) {   // OWN-I8: the expert joins the int8 kernels' open group; the group's products run in the flush
@@ -7085,6 +7226,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         } else {
                             // the streamed walk: this layer's entries [k, kend) in id order; an entry the routing did not
                             // pick only gives its slot back
+                            if (fz_staged && !order.empty()) fused::group_bounds(m.bounds_dev, (int) order.size(), m.GU, m.cs);
                             size_t k = seq_start[(size_t) l];
                             const size_t kend = seq_start[(size_t) l + 1];
                             auto release_to = [&](int32_t e_stop) {
