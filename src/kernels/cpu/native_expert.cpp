@@ -432,6 +432,15 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
     traits(f.d_act)->from_float(h, dst, f.n_ff);
 }
 
+bool native_quant_h_blockable(const NativeFmt& f) {
+    return f.d_act == (int) GGML_TYPE_Q8_0 && !f.had_d && !act_dump().on && f.n_ff > 0 && (f.n_ff % 32) == 0;
+}
+
+void native_quant_h_range(const NativeFmt& f, const float* h, void* dst, int r0, int r1) {
+    if (r1 <= r0) return;
+    traits(f.d_act)->from_float(h + r0, (uint8_t*) dst + (size_t) (r0 / 32) * 34u, r1 - r0);
+}
+
 int native_gu_mt_min(int gu_type) {
     // #152: from how many tokens the multi-token kernels run (ggml's vec_dot below that).  The default 2 is the
     // measured-fastest rule, but a token's expert rows then round differently alone than in a group, so greedy output
@@ -548,13 +557,20 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
     }
     const int mt_min = native_gu_mt_min(f.gu_type);   // #152
     const bool singleton_iq = Arithmetic == NativeArithmetic::WindowInvariant && mt_min > 1;
-    // Unsloth UD-Q4_K_XL's Q4_K gate/up: the multi-token kernel is bit-exact against ggml's per-token dot (any group
-    // size, no #152 rule).  Opt-in, STRATA_KQ256=1: measured no faster in the engine (a window's expert groups hold
-    // ~1.4 tokens and the weights stay in L1 across ggml's per-token calls; 1.01-1.13x in native_expert_parity).
+    // Q4_K gate/up (UD-Q4_K_XL) and Q8_0 gate/up (the Q8_0 packs; their down rows are below): the multi-token kernel
+    // is bit-exact against ggml's per-token dot (any group size, no #152 rule).  Opt-in, STRATA_KQ256=1: measured no
+    // faster in the engine for Q4_K (a window's expert groups hold ~1.4 tokens and the weights stay in L1 across
+    // ggml's per-token calls; 1.01-1.13x in native_expert_parity).  Q8_0's weight-side decode is smaller, so the
+    // gain there is unmeasured; native_expert_parity times it against ggml's dot.
     static const bool kq = [] { const char* v = std::getenv("STRATA_KQ256"); return cpu_avx2_ok() && v != nullptr && std::atoi(v) != 0; }();
     // KQ matches the ggml AVX2/FMA dot; other builds keep their own singleton arithmetic.
-    if (kq && f.gu_type == 12 && nt >= 2 &&
-        (Arithmetic == NativeArithmetic::Default || (ggml_cpu_has_avx2() && ggml_cpu_has_fma()))) {   // one token: ggml's own dot below (the same bits, less overhead)
+    static const bool q8_pair = [] {
+        const char* v = std::getenv("STRATA_Q8_CPU_PAIR");
+        return v && v[0] == '1' && cpu_avx2_ok() && ggml_cpu_has_avx2() && ggml_cpu_has_fma();
+    }();
+    if (((kq && (f.gu_type == 12 || f.gu_type == 8) && nt >= 2) ||
+         (q8_pair && f.gu_type == 8 && nt >= 1 && nt <= 4)) &&
+        (Arithmetic == NativeArithmetic::Default || (ggml_cpu_has_avx2() && ggml_cpu_has_fma()))) {
         kq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
         return;
     }

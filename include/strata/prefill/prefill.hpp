@@ -319,6 +319,8 @@ public:
     }
 
 private:
+    bool set_peer_buffers(core::PeerExperts* peer, int64_t cap_rows, int ring_limit,
+                          bool& retry_without_stream, std::string& err);
     static uint64_t bytes_needed_impl(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
                                       bool owned_pages, bool src);
     kernels::cpu::ExpertPool* cpu_pool_ = nullptr;   ///< set_cpu_pool

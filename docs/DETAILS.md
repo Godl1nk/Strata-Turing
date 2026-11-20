@@ -1054,7 +1054,7 @@ bits of the answer: a switch that changes rounding can change a greedy answer at
 | Bare `--prefill auto` takes 32768-token chunks (16384 up to 0.2.10) | gfx12, Linux, one card | `STRATA_GFX12_CHUNK=0` (8192) or `=16` (16384), or `STRATA_GFX12_DEFAULTS=0` | An explicit `--prefill N`, `auto:N` or `STRATA_PREFILL_AUTO_MAX` is untouched. A 20K prompt is one chunk instead of 16384 + a tail (R9700, IQ3_S: 20K +12%, 32K +1.3%, 64K +2.6%; UD-Q4_K_XL 20K +26%); first-token KL against 16384 is at most 5e-5. The loan of cache slots is taken only for what a prompt needs; when the RAM left does not cover it the ceiling steps down to 16384, then 8192. |
 | K-quant experts read the prompt on MMQ | gfx12, Linux: UD-Q4/Q5/Q6_K_XL files (Q4_K, Q5_K, Q5_1, Q6_K experts) | `STRATA_MMQ_KQ=0` or `STRATA_GFX12_DEFAULTS=0` | Instead of dequantizing the experts to FP16 for hipBLASLt (R9700, UD-Q4_K_XL: prompt 4K +10%, 8K +14%, 32K +17%). It rounds differently: first-token KL against the FP16 path about 0.03. Models without K-quant experts never read it. |
 | gfx12 prompt staging ring | gfx12, Linux | `STRATA_GFX12_RING=0` or `STRATA_PREFILL_RING=96` | 256 slots below ~6K-token chunks, 192 up to 12K, 96 above (was 96): prompt 4K +16%, 2K +2%, 8K +3% on an R9700; bit-identical. |
-| Per-architecture bitwise sets | sm_86, sm_60, sm_120 | See [below](#rtx-30-series-sm_86-and-tesla-p100-sm_60-bitwise-decode-switches-on-by-default) | |
+| Per-architecture bitwise sets | sm_75, sm_86, sm_60, sm_120 | See [below](#rtx-30-series-sm_86-and-tesla-p100-sm_60-bitwise-decode-switches-on-by-default) | |
 | `STRATA_ADAPT_CALLBACK_WARMUP` | Linux | `=0` | Starts the GPU host-callback thread before the CPU pool pins the host thread. |
 | `STRATA_ADAPT_SIGNAL` | CUDA | `host` / `copy` | The overlap's per-layer "landed" signal is a stream-ordered copy into pinned memory on Linux and a host function on Windows. |
 | `--ple-io direct` | all | `--ple-io ram` or `mmap` | The n-gram table is read unbuffered from the SSD. A startup probe warns when direct reads are slow (under 15K rows/s) but never switches by itself. `STRATA_PLE_AUTO_MMAP=1` brings back the automatic switch to `mmap`. On a rotational disk setup adds `--ple-io ram` when the RAM holds the table. |
@@ -1077,6 +1077,7 @@ them on your own card.
 | `STRATA_STAGE_PIN=1` | GGUF read in place | Page-locks the stage buffers the cache fill copies from. Unset, it stays off: with it on, IQ3_S decode was corrupted after a 4096-token prompt in an earlier release gate. | Keep off until that is fixed. |
 | `STRATA_PCIE_BALANCE=1` | CUDA, one GPU, no `--batch`, no `--pcie-frac` | Each verify layer reads over PCIe the number of its missed experts that balances the two sides. | Helps an RTX A4000 arena (+5.6%), hurts others slightly. |
 | `STRATA_GDN_CHUNKED=1` | CUDA, 128 or more SMs by itself (`=2` forces it); HIP gfx1100-gfx1102, gfx1150, gfx1151 | The DeltaNet recurrence of the prompt in chunks of 32 tokens (CUDA) or 16-token WMMA chunks (HIP). Changes rounding. | 1.8x on the recurrence on an RTX 5090; slower on smaller cards. See [AMD_HIP.md](AMD_HIP.md#opt-in-chunked-prompt-gdn-on-gfx11). |
+| `STRATA_GDN_KEYHEAD=2` | CUDA sm_75 (on sm_80+ the kernel is already the default where its 64 blocks fit) | The prompt's DeltaNet recurrence with the three value heads of a key head in one thread: 2 barriers a token instead of 5, 64 blocks instead of 192. Same bits. On Turing the staged copies are plain loads (no cp.async). `=0` keeps the pipelined kernel everywhere. | 1.28-1.57x on the recurrence on sm_80+ cards; not measured on Turing yet. The idea FlashQLA-SM70-SM75 measured at 2.08x against a naive baseline on a 2080 Ti. |
 | `STRATA_FS_SLOTS=N` | CUDA | Foresight swap space: N VRAM slots per layer refilled with missed and predicted experts. | The smaller cache cost more than the slots returned in every box measured. Left off. |
 | `STRATA_MMQ_DIRECT=1` | CUDA, native packs; needs a build with `-DSTRATA_MMQ_TAB=ON` (off by default because it costs 36-38 MiB of VRAM per GPU) | The prompt's MMQ reads resident experts in their cache slots instead of copying them. Same bits. | Faster "read in" time with every expert resident. |
 | `STRATA_IQ4_W4A8=1` | CUDA sm_80..sm_88 (Ampere) and sm_120 (Blackwell, only where the prompt experts run on MMQ: the fused int8 kernels are its default and are faster), IQ4_XS / IQ4_NL experts (`=2`: the IQ4_NL down products only) | The prompt's IQ4 expert products run on a pipelined int8 tensor-core kernel instead of MMQ: the weights stay 4-bit in registers, a cp.async pipeline feeds the K steps. Same bits as MMQ (`prefill_iq4_w4a8_test`); a product it does not cover (another type or GPU, a launch MMQ would split along K) stays on MMQ. | Faster prompts on IQ4 packs; measurements in the pull request. |
@@ -1111,7 +1112,7 @@ measured. "Exact" means the 10-prompt and 4K/20K identity gate with the switch o
 | `STRATA_EXPDEC=1` ([EXPERTDEC.md](EXPERTDEC.md)) | Gate/up of the window's resident experts with the q8_1 rows in shared memory | Exact |
 | `STRATA_SIDE_MIXER=1/2` | The mixer's input-only work on graph branches | Exact; on by default on sm_86, sm_60 and 12.0 |
 | `STRATA_B6_MMVQ_ROWS=1` | Exact multi-column MMVQ reusing the activation fragment across rows | Exact; on by default on sm_86 and sm_60 |
-| `STRATA_QSA_SPLIT_ATTN=1` | Decode attention split across blocks on the int8 mma path (sm_80+, int8 KV) | Rounding level |
+| `STRATA_QSA_SPLIT_ATTN=1` | Decode attention split across blocks on CUDA (sm_75 or sm_80+, int8 KV) | Rounding level |
 | `STRATA_HC_UPMIX=1` | Hyper-connection up projection and `gr_mix_r` in one kernel (sm_80+) | Exact |
 | `STRATA_PROMPT_ATTN_IMMA` | Int8-KV prompt attention on INT8 tensor cores | Rounding level. On by default since 0.2.7 on NVIDIA Ampere and newer (+1.1% to +1.8% prompt at 8K/16K on an RTX PRO 5000 and 2x RTX A4000); `=0` brings the 0.2.6 kernel back. |
 | `STRATA_GR_V3` | The hyper-connection read split over two kernels | Rounding level. On by default since 0.2.7 on a discrete compute capability 12.0 card (RTX 50, RTX PRO Blackwell) with more than 13 GiB (RTX PRO 5000: +1.2% decode with identical tokens); slower on sm_86, so off there. `=0` / `=1` forces it off / on. |
@@ -1147,17 +1148,32 @@ streamed for a 2K prompt and 4% fewer at 32K (8,192-token chunks); a 1,790-token
 conversation took 18% less time and fresh 2K, 4K and 32K reads ran 20%, 8% and 5% faster (4 pairs), with byte-identical
 replies in a deterministic lane at 1K to 32K.
 
-### RTX 20 (Turing, sm_75) kernels (opt-in)
+### RTX 20 (Turing, sm_75) kernels: on by default
 
 Kernels by rafatxf (#2069-#2072, #2093, #2220-#2222), imanu86 (#2081) and xrip (#1821) for compute capability 7.5 are bitwise
-equal to the ones they replace. Nobody on the team has an sm_75 card to confirm them, so they are off until asked for.
-`STRATA_SM75_PERF=1` turns on every bitwise Turing kernel on a 7.5 card (no other card is affected). Each has its own variable
-that wins in both directions: `STRATA_SM75_IL`, `STRATA_SM75_EXP`, `STRATA_GR_UP75` / `STRATA_GR_DOWN_TG`, `STRATA_SCORES_HALVE`,
-`STRATA_TOPK_SPLIT`, `STRATA_TOPK_SAMPLE`, `STRATA_ATTN_V3`, `STRATA_Q2_WARP`, `STRATA_FUSE_WAIT=2`, `STRATA_QIL`,
-`STRATA_TC_SM75`, `STRATA_PA_V1_PREFETCH`, `STRATA_SCORES_THREAD` (a thread-per-head block scorer; `=1` works on any CUDA card).
+equal to the ones they replace. Their authors measured them on an RTX 2080 Ti and a CMP 50HX. Nobody on the team has an sm_75
+card to confirm them here, so the table stands on those measurements. A CUDA rig whose visible cards are all 7.5 turns them on at
+start (`include/strata/core/nv_defaults.hpp`); `STRATA_SM75_PERF=0` turns the series off and `STRATA_DEFAULTS=026` leaves it out.
+Each has its own variable that wins in both directions: `STRATA_SM75_IL`, `STRATA_SM75_EXP`, `STRATA_GR_UP75` / `STRATA_GR_DOWN_TG`,
+`STRATA_SCORES_HALVE`, `STRATA_TOPK_SPLIT`, `STRATA_TOPK_SAMPLE`, `STRATA_ATTN_V3`, `STRATA_Q2_WARP`, `STRATA_FUSE_WAIT=2`,
+`STRATA_QIL`, `STRATA_TC_SM75`, `STRATA_PA_V1_PREFETCH`, `STRATA_SCORES_THREAD` (a thread-per-head block scorer; `=1` works on any
+CUDA card). The same table also sets `STRATA_EXPDEC=1` (exact; +1.1% decode at 131k on the 2080 Ti) and `STRATA_QSA_ROWS=1`
+(exact; measured on the 2080 Ti); [EXPERTDEC.md](EXPERTDEC.md) and [QSAROWS.md](QSAROWS.md) have those runs.
 Options that change answers stay separate: `STRATA_SELECT_SIMT=1|2`, `STRATA_PA_V2T=1`, `STRATA_PF_FUSED=1 STRATA_PF_FUSED_SM75=1`
 (Q2_0 pack, 7.5 card only), `STRATA_PF_FUSED_Q2N=1` (the native Q2_0 pack's prompt experts on sm_80+, below) and
 `STRATA_BF16_TC=1` with `STRATA_XN_F16`.
+
+On a two-stage layer split of two 18 GiB-or-larger sm_75 cards, `--pipeline-windows 2` and the draft layer on the first card are
+on by default (a schedule, not a bitwise switch; `STRATA_SM75_PIPELINE=0`, `STRATA_PIPELINE_AUTO=0` or `--pipeline-windows 0`
+turns it off). It is not measured on sm_75 yet; [MULTI_GPU.md](MULTI_GPU.md#pipeline-windows) has the option.
+
+`STRATA_SM75_MAX=1` adds the exact switches that are on by default on other NVIDIA tables but have not been measured on sm_75:
+`STRATA_ADAPT_NOWAIT=1` and `STRATA_ADAPT_LAG=2` (the adaptive tier takes its swaps two windows old without waiting; LAG measured
++7.9% on a DDR3 Xeon E5-2673 v3 with a PCIe 3.0 x8 card, #906), `STRATA_ATTN_DAILY=1` (the decode attention on PR #540's kernel),
+`STRATA_SIDE_MIXER=2`, `STRATA_B6_MMVQ_ROWS=1`, `STRATA_GU_SWIGLU=1` (gate/up, SwiGLU and the q8_1 blocks in one launch),
+`STRATA_NO_MMVQ_ROWS2=1` (the dense Q8_0 GEMVs one row per block, automatic on
+sm_86 where it measured +1-4%) and `STRATA_CPU_IQ_ALL_EXACT1=1` (AVX2 CPUs without AVX-512). All are bitwise; the speed on Turing
+is unmeasured, so it is opt-in.
 
 ### The native Q2_0 pack's prompt experts on the fused int8 kernels (`STRATA_PF_FUSED_Q2N=1`, opt-in, sm_80+)
 
@@ -1289,23 +1305,26 @@ off, the output is token for token the stock model's.
 
 ---
 
-## RTX 30 series (sm_86) and Tesla P100 (sm_60): bitwise decode switches on by default
+<a id="rtx-30-series-sm_86-and-tesla-p100-sm_60-bitwise-decode-switches-on-by-default"></a>
+## RTX 20, RTX 30 and Tesla P100: bitwise speed switches on by default
 
 Switches that are bit-exact on every card are on by default per architecture (`include/strata/core/nv_defaults.hpp`, set before
 the engine reads its switches; a switch you set yourself, to anything, is kept). The table is used when every visible card has
-that one compute capability. The identity gate (10 prompts plus exact_pp 4K/20K, fixed flags) is identical with the sets on.
+that one compute capability. The identity gate (10 prompts plus exact_pp 4K/20K, fixed flags) is identical with the sm_86 and
+sm_60 sets on; the sm_75 set stands on its authors' bitwise checks (this tree has no sm_75 card).
 
 | Architecture | On by default | Off switch |
 | --- | --- | --- |
+| sm_75 (RTX 20) | `STRATA_SM75_PERF=1` (the bitwise Turing kernel series), `STRATA_EXPDEC=1`, `STRATA_QSA_ROWS=1` | `STRATA_SM75_PERF=0` (also `STRATA_DEFAULTS=026`) |
 | sm_86 (RTX 3050-3090, RTX A2000-A6000) | `STRATA_ADAPT_NOWAIT=1`, `STRATA_ADAPT_LAG=2`, `STRATA_CPU_IQ_ALL_EXACT1=1`, `STRATA_SIDE_MIXER=2`, `STRATA_ATTN_DAILY=1`, `STRATA_GR_UP75=1`, `STRATA_GU_SWIGLU=1`, `STRATA_QSA_ROWS=1`, `STRATA_B6_MMVQ_ROWS=1` | `STRATA_SM86_PERF=0` |
 | sm_60 (Tesla P100) | `STRATA_ADAPT_NOWAIT=1`, `STRATA_ADAPT_LAG=2`, `STRATA_SIDE_MIXER=2`, `STRATA_FUSE_WAIT=2`, `STRATA_B6_MMVQ_ROWS=1`, `STRATA_FUSE_DECODE=1`, `STRATA_GR_UP75=1` | `STRATA_SM60_PERF=0` |
 | sm_120 (RTX 50 and RTX PRO Blackwell) | `STRATA_SIDE_MIXER=2`, `STRATA_ATTN_DAILY=1`, `STRATA_GR_UP75=1`, `STRATA_GR_DOWN_TG=1`, `STRATA_GU_SWIGLU=1` | `STRATA_SM120_PERF=0` |
 
 `STRATA_ADAPT_OVERLAP=1` does not run beside `STRATA_ADAPT_LAG` / `STRATA_ADAPT_NOWAIT`: set `STRATA_ADAPT_LAG=1
-STRATA_ADAPT_NOWAIT=0` with it. Switches that did not pay or were mixed are left out of every set: `STRATA_EXPDEC`,
-`STRATA_GR_NORM_FAST`, `STRATA_RAM_ADAPT`, `STRATA_KV_HOST_REGISTER`, `STRATA_HOST_CORE`, `STRATA_GR_DOWN_TG` (sm_86),
-`STRATA_DEQUANT_WIDE` beyond its own default. `STRATA_EXCHANGE_ROTATE` never reached READY on the RTX 3060 and
-`STRATA_PCIE_BALANCE` is slower on a single card.
+STRATA_ADAPT_NOWAIT=0` with it. Switches that did not pay or were mixed on the sm_86 and sm_60 cards are not in their tables:
+`STRATA_EXPDEC` (it is in the sm_75 table from its 2080 Ti run), `STRATA_GR_NORM_FAST`, `STRATA_RAM_ADAPT`,
+`STRATA_KV_HOST_REGISTER`, `STRATA_HOST_CORE`, `STRATA_GR_DOWN_TG` (sm_86), `STRATA_DEQUANT_WIDE` beyond its own default.
+`STRATA_EXCHANGE_ROTATE` never reached READY on the RTX 3060 and `STRATA_PCIE_BALANCE` is slower on a single card.
 
 On 12.0 cards (sm_120) these also apply:
 

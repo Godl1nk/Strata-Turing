@@ -92,6 +92,29 @@ estimated 2 GB of its own buffers.
   themselves: `./setup.sh --backend hip --gpus 1,0` ([AMD_HIP.md](AMD_HIP.md)).
   A prompt read on one card and an answer made on another, with the session handed over in RAM, is a different opt-in: [SPLIT_SERVE.md](SPLIT_SERVE.md).
 
+## Experimental peer cache and RAM
+
+The engine's `--peer-device 1` path uses the second card as an expert tier. It cannot be combined with a layer split
+or helper caches. Its prompt path can use P2P; decode exchanges activation and result rows through host memory.
+
+With `--resident-experts`, `STRATA_PEER_RESIDENT=1` leaves the peer's cached experts out of the RAM copy. Evictions save
+their weights back to RAM before the peer overwrites a slot. Both cards finish their transfers before RAM slots are
+reused. The primary's prompt backups are still kept when the RAM budget covers them. This option is off by default.
+
+Each tier reserves up to 96 exchange buffers, limited by its swap setting. Those buffers also consume RAM. A bounded
+RAM copy can still read uncached experts from disk. This is an experimental memory option; speed and end-to-end model
+correctness on dual 2080 Ti cards have not been measured. Compare the same workload with the option unset first.
+
+`STRATA_PF_PEER_FIT=1` lets the prompt path retry peer setup with at most eight expert streaming slots when
+the buffers fail to fit. If that still fails, it retries with only the peer's cached experts.
+
+`STRATA_PF_PEER_ROUTED=1` lets the peer skip transfers it has yet to queue once the layer router shows
+that no prompt token uses the expert. It applies to the peer's streaming ring and leaves already queued copies alone.
+Set `STRATA_PREFILL_ROUTED_STREAM=1` alongside it to also filter copies on the primary card.
+
+`STRATA_PEER_HOT_FIT=1` uses the allocated primary slot count to spread high-ranked experts across
+both cards for uniform Q8_0 packs. It applies to the shared expert cache, not per-layer admission.
+
 ## How the split works
 
 The layers are cut into contiguous ranges, one per card. The first card runs layers 0 to K-1, the next runs K onward, and the
@@ -180,7 +203,10 @@ tokens. The tokens are the serial loop's, up to CPU rounding.
 
 - **Default:** on for AMD RDNA4 (gfx1200 / gfx1201) with `--serve`, the draft layer, and a split of two or more stages when the
   drafter can sit on the first card, otherwise three or more. The log says "is on by default for a layer split of N stages".
-  `--pipeline-windows 0` or `STRATA_PIPELINE_AUTO=0` turns it off. NVIDIA builds keep it opt-in (`--pipeline-windows 2`).
+  `--pipeline-windows 0` or `STRATA_PIPELINE_AUTO=0` turns it off. NVIDIA builds keep it opt-in (`--pipeline-windows 2`), except
+  a two-stage split of two 18 GiB-or-larger sm_75 cards (RTX 2080 Ti 22 GB, Titan RTX): there it is on by default with the draft
+  layer on the first card; `STRATA_SM75_PIPELINE=0` turns that default off (also `--pipeline-windows 0` or
+  `STRATA_PIPELINE_AUTO=0`). Not measured on sm_75 yet; the layer split itself is measured on 2x 2080 Ti 22 GB.
   The Intel Arc engine turns it on for exactly two Arc B-series (Battlemage) cards, with `--serve` and the draft layer (`--spec 2`
   or more): on 2x Arc Pro B65 decode is 17% to 23% faster, and setup writes `--spec 2` for those cards ([INTEL_ARC.md](INTEL_ARC.md)).
   It runs exactly two cards, so one card, Arc A-series cards and three or more cards stay serial.

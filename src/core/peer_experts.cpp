@@ -1,5 +1,6 @@
 // src/core/peer_experts.cpp - see include/strata/core/peer_experts.hpp.
 #include "strata/core/peer_experts.hpp"
+#include "strata/core/resident_exchange.hpp"
 
 #include "strata/core/device.hpp"   // primary_device() (STRATA_PRIMARY_DEVICE)
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -9,6 +10,9 @@
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/kernels/window_limits.hpp"
+#include "strata/platform/aux_cpus.hpp"
+#include "strata/platform/cpu_relax.hpp"
+#include "strata/platform/thread_name.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -95,6 +99,19 @@ bool ck(cudaError_t e, const char* what, std::string& err) {
 PeerExperts::~PeerExperts() { close(); }
 
 void PeerExperts::close() {
+    if (async_thr_.joinable()) {
+        async_stop_.store(true, std::memory_order_release);
+        req_seq_.fetch_add(1, std::memory_order_seq_cst);
+        {
+            std::lock_guard<std::mutex> lk(async_mu_);
+            async_cv_.notify_one();
+        }
+        async_thr_.join();
+    }
+    async_on_ = false;
+    async_stop_.store(false, std::memory_order_relaxed);
+    req_seq_.store(0, std::memory_order_relaxed);
+    done_seq_.store(0, std::memory_order_relaxed);
     if (device_ < 0) return;
     {
         On on(device_);
@@ -106,6 +123,7 @@ void PeerExperts::close() {
         if (d_meta_) cudaFree(d_meta_);
         if (d_q8_) cudaFree(d_q8_);
         if (d_scratch_) cudaFree(d_scratch_);
+        if (d_stage_) cudaFree(d_stage_);
         if (h_x_) cudaFreeHost(h_x_);
         if (h_out_) cudaFreeHost(h_out_);
         if (h_meta_) cudaFreeHost(h_meta_);
@@ -116,13 +134,15 @@ void PeerExperts::close() {
         if (refill_) cudaStreamDestroy(refill_);
     }
     d_x_ = d_out_ = h_x_ = h_out_ = nullptr;
-    d_meta_ = h_meta_ = d_scratch_ = nullptr;
+    d_meta_ = h_meta_ = d_scratch_ = d_stage_ = nullptr;
     d_q8_ = nullptr;
     d_sx_ = d_sh_ = nullptr;
     d_gate_vals_ = nullptr;
     h_gate_ = nullptr;
     stream_ = refill_ = nullptr;
     refill_ev_ = nullptr;
+    resident_src_ = nullptr;
+    exchange_base_ = exchange_count_ = 0;
     device_ = -1;
 }
 
@@ -188,6 +208,9 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
         ck(cudaMalloc((void**) &d_q8_, (size_t) CAP * (H / 32) * 36), "activations", err) &&
         ck(cudaMalloc(&d_scratch_, scratch), "scratch", err);
     if (!alloc_ok) { close(); return false; }
+    const char* stage = std::getenv("STRATA_PEER_STAGE_MISS");
+    if (stage && stage[0] == '1' &&
+        !ck(cudaMalloc(&d_stage_, lay.max_blob), "decode miss staging", err)) { close(); return false; }
     if (strata::kernels::cpu::hadamard_spec().any()) {   // APR: this device's copies of the sign vectors
         d_sx_ = strata::kernels::hadamard_device_signs(strata::kernels::cpu::hadamard_signs((int) H), (int) H);
         d_sh_ = strata::kernels::hadamard_device_signs(strata::kernels::cpu::hadamard_signs((int) ff), (int) ff);
@@ -243,7 +266,58 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
         return false;
     }
     resident_ = (int64_t) pick.size();
+    const char* aenv = std::getenv("STRATA_PEER_ASYNC");
+    if (aenv != nullptr && aenv[0] == '1') {
+        async_req_.ids.resize((size_t) CAP);
+        async_req_.kind.resize((size_t) CAP);
+        async_stop_.store(false, std::memory_order_relaxed);
+        req_seq_.store(0, std::memory_order_relaxed);
+        done_seq_.store(0, std::memory_order_relaxed);
+        async_sleeping_.store(0, std::memory_order_relaxed);
+        async_on_ = true;
+        async_thr_ = std::thread([this] { async_worker_loop(); });
+        std::fprintf(stderr, "strata: peer GPU %d: async submit thread ON (STRATA_PEER_ASYNC=1)\n", device_);
+    }
     return true;
+}
+
+void PeerExperts::async_worker_loop() {
+    strata::platform::name_this_thread("strata-peer");
+    strata::aux_cpus::pin_current_thread();
+    (void) cudaSetDevice(device_);
+    uint64_t seen = 0;
+    for (;;) {
+        const auto t_park = std::chrono::steady_clock::now();
+        uint32_t spins = 0;
+        while (req_seq_.load(std::memory_order_acquire) == seen) {
+            if (async_stop_.load(std::memory_order_relaxed)) return;
+            strata_cpu_pause();
+            if ((++spins & 1023u) != 0) continue;
+            if (std::chrono::steady_clock::now() - t_park < std::chrono::milliseconds(50)) continue;
+            std::unique_lock<std::mutex> lk(async_mu_);
+            async_sleeping_.store(1, std::memory_order_seq_cst);
+            async_cv_.wait(lk, [&] {
+                return req_seq_.load(std::memory_order_seq_cst) != seen || async_stop_.load(std::memory_order_relaxed);
+            });
+            async_sleeping_.store(0, std::memory_order_relaxed);
+        }
+        if (async_stop_.load(std::memory_order_acquire)) return;
+        seen = req_seq_.load(std::memory_order_acquire);
+        async_err_.clear();
+        bool ok = launch_on_device(async_req_.layer, async_req_.x, async_req_.ids.data(), async_req_.n_tok,
+                                   async_req_.k, async_req_.kind.data(), async_err_, async_req_.out,
+                                   async_req_.staged_expert, async_req_.staged_blob, async_req_.direct, false);
+        if (ok && launched_rows_ > 0) {
+            ++launches;
+            cudaError_t e;
+            while ((e = cudaStreamQuery(stream_)) == cudaErrorNotReady) {
+                strata_cpu_pause();
+            }
+            if (!ck(e, "finish", async_err_)) ok = false;
+        }
+        async_ok_ = ok;
+        done_seq_.store(seen, std::memory_order_release);
+    }
 }
 
 bool PeerExperts::direct_mode() {
@@ -251,15 +325,9 @@ bool PeerExperts::direct_mode() {
     return v;
 }
 
-bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k,
-                         const int32_t* kind, std::string& err, float* out) {
-    const bool direct = direct_mode() && out != nullptr;
-    struct Timer {
-        double& acc;
-        std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
-        ~Timer() { acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); }
-    } timer{ms_launch};
-    launched_direct_ = false;
+bool PeerExperts::launch_on_device(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k,
+                                   const int32_t* kind, std::string& err, float* out, int32_t staged_expert,
+                                   const uint8_t* staged_blob, bool direct, bool switch_device) {
     launched_rows_ = 0;
     row_of_.clear();
     const int64_t n = n_tok * k;
@@ -274,8 +342,10 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
             if (kind[j] == 2 && ids[j] == ids[i]) { seen = true; break; }
         if (seen) continue;
         const int32_t slot = res_[(size_t) (layer * n_expert_ + ids[i])];
-        if (slot < 0) { err = "peer experts: an entry was planned for the peer but is not resident"; return false; }
-        m.ptr[groups] = (unsigned long long) cache_.device_slot(slot);
+        const void* weight = slot >= 0 ? cache_.device_slot(slot)
+                             : (ids[i] == staged_expert && staged_blob ? d_stage_ : nullptr);
+        if (weight == nullptr) { err = "peer experts: an entry was planned for the peer but has no weights"; return false; }
+        m.ptr[groups] = (unsigned long long) weight;
         m.start[groups] = rows;
         for (int64_t j = i; j < n; ++j)
             if (kind[j] == 2 && ids[j] == ids[i]) {
@@ -296,13 +366,25 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
     launched_rows_ = rows;
     // direct: x is the verifier's pinned (portable) doorbell row block - copied from where it is
     if (!direct) std::memcpy(h_x_, x, (size_t) (n_tok * H) * sizeof(float));
-    On on(device_);
+    int prev_dev = device_;
+    if (switch_device) {
+        cudaGetDevice(&prev_dev);
+        if (prev_dev != device_) cudaSetDevice(device_);
+    }
+    struct Restore {
+        int prev, dev;
+        bool sw;
+        ~Restore() { if (sw && prev != dev) cudaSetDevice(prev); }
+    } restore{prev_dev, device_, switch_device};
     const cudaStream_t s = stream_;
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    if (staged_blob &&
+        !ck(cudaMemcpyAsync(d_stage_, staged_blob, lay.blob_bytes(layer), cudaMemcpyHostToDevice, s), "staged expert", err))
+        return false;
     if (!ck(cudaMemcpyAsync(d_x_, direct ? x : h_x_, (size_t) (n_tok * H) * sizeof(float), cudaMemcpyHostToDevice, s), "input", err) ||
         !ck(cudaMemcpyAsync(d_meta_, h_meta_, sizeof(Meta), cudaMemcpyHostToDevice, s), "plan", err))
         return false;
     Meta* dm = (Meta*) d_meta_;
-    const auto& lay = strata::kernels::cpu::expert_layout();
     if (lay.native) {
         const auto& f = lay.fmt[(size_t) layer];
         // APR: Hadamard-folded gate/up take H (s * x); d_x_ is this device's private copy, rotated in place
@@ -327,8 +409,65 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
               "results", err);
 }
 
+bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k,
+                         const int32_t* kind, std::string& err, float* out, int32_t staged_expert, const uint8_t* staged_blob) {
+    const bool direct = direct_mode() && out != nullptr;
+    struct Timer {
+        double& acc;
+        std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+        ~Timer() { acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); }
+    } timer{ms_launch};
+    launched_direct_ = false;
+    if (async_on_) {
+        const int64_t n = n_tok * k;
+        if (n > CAP) { err = "peer experts: window too large"; return false; }
+        bool any = false;
+        for (int64_t i = 0; i < n; ++i)
+            if (kind[i] == 2) { any = true; break; }
+        if (!any) { launched_rows_ = 0; return true; }
+        async_req_.layer = layer;
+        async_req_.n_tok = n_tok;
+        async_req_.k = k;
+        async_req_.x = x;
+        async_req_.out = out;
+        async_req_.staged_expert = staged_expert;
+        async_req_.staged_blob = staged_blob;
+        async_req_.direct = direct;
+        std::memcpy(async_req_.ids.data(), ids, (size_t) n * sizeof(int32_t));
+        std::memcpy(async_req_.kind.data(), kind, (size_t) n * sizeof(int32_t));
+        launched_direct_ = direct;
+        launched_rows_ = 1;
+        req_seq_.fetch_add(1, std::memory_order_seq_cst);
+        if (async_sleeping_.load(std::memory_order_seq_cst) != 0) {
+            std::lock_guard<std::mutex> lk(async_mu_);
+            async_cv_.notify_one();
+        }
+        return true;
+    }
+    return launch_on_device(layer, x, ids, n_tok, k, kind, err, out, staged_expert, staged_blob, direct, true);
+}
+
 bool PeerExperts::finish(float* out, std::string& err) {
     if (launched_rows_ == 0) return true;
+    if (async_on_) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const uint64_t want = req_seq_.load(std::memory_order_relaxed);
+        while (done_seq_.load(std::memory_order_acquire) < want) {
+            strata_cpu_pause();
+        }
+        ms_wait += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (!async_ok_) {
+            err = async_err_;
+            launched_rows_ = 0;
+            return false;
+        }
+        if (!launched_direct_) {
+            for (size_t r = 0; r < row_of_.size(); ++r)
+                std::memcpy(out + (size_t) row_of_[r] * H, h_out_ + r * H, (size_t) H * sizeof(float));
+        }
+        launched_rows_ = 0;
+        return true;
+    }
     ++launches;
     const auto t0 = std::chrono::steady_clock::now();
     {
@@ -347,7 +486,8 @@ bool PeerExperts::finish(float* out, std::string& err) {
     return true;
 }
 
-bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, std::string& err) {
+bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, std::string& err, const float* prior,
+                        bool async_d2h) {
     if (!pending_.empty() || max_swaps <= 0) return true;
     const auto& lay = strata::kernels::cpu::expert_layout();
     struct Swap { float gain; int32_t layer, in, out; };
@@ -359,9 +499,11 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
         const float* u = usage + l * n_expert_;
         const int32_t* r0 = res0 + l * n_expert_;
         const int32_t* r1 = res_.data() + l * n_expert_;
+        const float* p = prior ? prior + l * n_expert_ : nullptr;
         for (int32_t e = 0; e < (int32_t) n_expert_; ++e) {
-            if (r1[e] >= 0) vict.emplace_back(u[e], e);
-            else if (r0[e] < 0 && u[e] >= 2.0f) cand.emplace_back(u[e], e);
+            const float score = p ? u[e] + p[e] : u[e];
+            if (r1[e] >= 0) vict.emplace_back(score, e);
+            else if (r0[e] < 0 && u[e] >= 2.0f) cand.emplace_back(score, e);
         }
         if (cand.empty() || vict.empty()) continue;
         std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
@@ -385,6 +527,14 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
         *gate_last_ = -1;
     }
     On on(device_);
+    const bool stream_d2h = async_d2h && gated && resident_src_ != nullptr && resident_src_->complement_ready();
+    if (!stream_d2h && resident_src_ != nullptr &&
+        !resident_stage_swaps(*resident_src_, res_, n_expert_, swaps,
+                              [&](int64_t) { return ResidentSwapHome{&cache_, refill_, device_}; },
+                              exchange_count_, exchange_base_)) {
+        err = "peer experts: could not stage the resident exchanges";
+        return false;
+    }
     int32_t issued_layer = -1;   // the layer whose copies are on the stream and not yet ticked
     auto tick = [&](int32_t layer) -> bool {
         if ((h_gate_ != nullptr
@@ -400,15 +550,32 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
         gate_landed_->store((int32_t) n_layers_, std::memory_order_release);
         return false;
     };
+    int64_t staged_n = 0;
     for (const Swap& s : swaps) {
         const size_t in = (size_t) (s.layer * n_expert_ + s.in), out = (size_t) (s.layer * n_expert_ + s.out);
         const int32_t slot = res_[out];
         const uint8_t* b = src_->blob(s.layer, s.in);
         if (slot < 0 || b == nullptr) continue;
-        if (gated && issued_layer >= 0 && issued_layer != s.layer) tick(issued_layer);
+        if (stream_d2h && resident_src_->has_resident(s.layer, s.in) && !resident_src_->has_resident(s.layer, s.out)) {
+            const int64_t q = exchange_base_ + staged_n;
+            if (q >= resident_src_->exchange_capacity() || (exchange_count_ >= 0 && staged_n >= exchange_count_)) continue;
+            if (gated && issued_layer >= 0 && issued_layer != s.layer) tick(issued_layer);
+            strata::core::nibble::guard_raw(s.layer, "the peer adaptive tier's async copy back");
+            if (!ck(cudaMemcpyAsync(resident_src_->exchange_buffer(q, s.layer), cache_.device_slot(slot),
+                                    (size_t) lay.blob_bytes(s.layer), cudaMemcpyDeviceToHost, refill_), "copy back", err))
+                return false;
+            if (!resident_src_->stage_exchange(s.layer, s.in, s.out, q)) {
+                err = "peer experts: stage_exchange refused async swap";
+                return false;
+            }
+            ++staged_n;
+        } else if (gated && issued_layer >= 0 && issued_layer != s.layer) {
+            tick(issued_layer);
+        }
         if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) lay.blob_bytes(s.layer), cudaMemcpyHostToDevice,
                                 refill_), "refill", err))
             return false;
+        src_->note_async_read(b, (void*) refill_);
         if (gated) {
             (*gate_has_)[(size_t) s.layer] = 1;
             *gate_last_ = std::max(*gate_last_, s.layer);
@@ -461,8 +628,7 @@ void PeerExperts::apply_pending(bool wait) {
     if (pending_.empty()) return;
     {
         On on(device_);
-        if (wait) cudaEventSynchronize(refill_ev_);
-        else if (cudaEventQuery(refill_ev_) != cudaSuccess) return;
+        if ((wait ? cudaEventSynchronize(refill_ev_) : cudaEventQuery(refill_ev_)) != cudaSuccess) return;
     }
     for (const auto& [i, slot] : pending_) res_[(size_t) i] = slot;
     pending_.clear();

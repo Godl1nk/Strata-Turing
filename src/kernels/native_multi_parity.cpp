@@ -184,6 +184,74 @@ int main(int argc, char**) {
         bad += cfg_bad;
     }
 
+    // STRATA_COMBINE_DIRECT: native_moe_combine_multi_mapped (mapped host misses + VRAM hits)
+    {
+        int map_bad = 0, cases = 0;
+        for (int n = 1; n <= 8; ++n) {
+            constexpr int K = 10;
+            const size_t nrows = (size_t) n * K;
+            std::vector<float> h_miss(nrows * N), h_hits(nrows * N), w(nrows), sh((size_t) n * N);
+            for (auto& v : h_miss) v = gauss(rng);
+            for (auto& v : h_hits) v = gauss(rng);
+            h_hits[0] = -0.0f;   // verify 0.0f + (-0.0f) matches moe_hit_add bitwise
+            for (auto& v : w) v = (float) (rng() % 1000) / 1000.0f;
+            for (auto& v : sh) v = gauss(rng);
+            std::vector<int32_t> dst;
+            std::vector<uint8_t> is_hit(nrows, 0);
+            for (size_t r = 0; r < nrows; ++r) {
+                if ((rng() & 1u) != 0) {
+                    dst.push_back((int32_t) r);
+                    is_hit[r] = 1;
+                    // poison miss row to prove hit rows never read mapped host memory
+                    for (int col = 0; col < N; ++col) h_miss[r * N + col] = 9999.0f;
+                } else {
+                    for (int col = 0; col < N; ++col) h_hits[r * N + col] = -9999.0f;
+                }
+            }
+            const int32_t cnt = (int32_t) dst.size();
+            float* hm = nullptr;
+            void* dm_void = nullptr;
+            check(cudaHostAlloc((void**) &hm, nrows * N * sizeof(float), cudaHostAllocMapped), "hm");
+            std::memcpy(hm, h_miss.data(), nrows * N * sizeof(float));
+            check(cudaHostGetDevicePointer(&dm_void, hm, 0), "dm");
+            float* d_hits = up(h_hits);
+            float* d_w = up(w);
+            float* d_s = up(sh);
+            int32_t* d_dst = nullptr;
+            int32_t* d_cnt = nullptr;
+            if (!dst.empty()) d_dst = up(dst);
+            check(cudaMalloc(&d_cnt, sizeof(int32_t)), "cnt");
+            check(cudaMemcpy(d_cnt, &cnt, sizeof(int32_t), cudaMemcpyHostToDevice), "cnt cp");
+            float* d_o = nullptr;
+            check(cudaMalloc(&d_o, (size_t) n * N * 4), "o");
+            native_moe_combine_multi_mapped((const float*) dm_void, d_hits, d_dst ? d_dst : d_cnt, d_cnt, d_w, d_s, d_o, N, K, n, st);
+            check(cudaDeviceSynchronize(), "sync");
+            const auto got = down(d_o, (size_t) n * N);
+            std::vector<float> want((size_t) n * N);
+            for (int t = 0; t < n; ++t)
+                for (int col = 0; col < N; ++col) {
+                    auto part = [&](int e) {
+                        const size_t r = (size_t) t * K + (size_t) e;
+                        return is_hit[r] ? (0.0f + h_hits[r * N + col]) : h_miss[r * N + col];
+                    };
+                    float s = part(0) * w[(size_t) t * K];
+                    for (int e = 1; e < K; ++e) s = std::fmaf(part(e), w[(size_t) t * K + e], s);
+                    s += sh[(size_t) t * N + col];
+                    want[(size_t) t * N + col] = s;
+                }
+            ++cases;
+            if (std::memcmp(got.data(), want.data(), got.size() * 4) != 0) {
+                std::printf("    *** native_moe_combine_multi_mapped n=%d differs from host replay ***\n", n);
+                ++map_bad;
+            }
+            cudaFreeHost(hm); cudaFree(d_hits); cudaFree(d_w); cudaFree(d_s);
+            if (d_dst) cudaFree(d_dst);
+            cudaFree(d_cnt); cudaFree(d_o);
+        }
+        std::printf("  %-52s %s (%d cases)\n", "combine mapped (direct)", map_bad ? "*** NO ***" : "bitwise", cases);
+        bad += map_bad;
+    }
+
     std::printf("\nnative_multi: %d failures\n", bad);
     if (bad) return 1;
     std::printf("native_multi_parity OK\n");

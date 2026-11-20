@@ -1196,6 +1196,26 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             const int e = (int) i / parts_b_, part = (int) i % parts_b_;
             const int r0 = H * part / parts_b_, r1 = H * (part + 1) / parts_b_;
             s2_expert_down_rows(jobs_[e].blob, split_[(size_t) e].a2, jobs_[e].out, r0, r1);
+        } else if (mode_ == 7) {
+            // STRATA_POOL_FUSE_QH=1: gate/up rows split on 32-element Q8_0 block boundaries, quantizing each slice in L1
+            const int blk_per = (int) (nfmt_->n_ff / 32);
+            const int64_t g0 = mrows_ * (int64_t) i / mtasks_, g1 = mrows_ * (int64_t) (i + 1) / mtasks_;
+            for (int64_t g = g0; g < g1;) {
+                const int e = (int) (g / blk_per), b0 = (int) (g % blk_per);
+                const int b1 = (int) std::min<int64_t>(blk_per, b0 + (g1 - g));
+                const int r0 = b0 * 32, r1 = b1 * 32;
+                SplitBufMulti& sb = split_multi_[(size_t) e];
+                const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
+                float* ff[MAXT];
+                for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
+                if (narithmetic_ == NativeArithmetic::WindowInvariant)
+                    native_gu_rows_invariant(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
+                else
+                    native_gu_rows(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
+                for (int t = 0; t < mjobs_[e].nt; ++t)
+                    native_quant_h_range(*nfmt, sb.ff[t], sb.hq[t], r0, r1);
+                g += b1 - b0;
+            }
         } else if (mode_ >= 5) {
             // plan v0.3 P6: native layers, 5 = gate/up rows, 6 = down rows (the layer's own n_ff / n_embd: Flash-Next's
             // FF / H, or another family's smaller expert)
@@ -1364,6 +1384,10 @@ void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
 
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, NativeArithmetic arithmetic) {
     if (n <= 0) return;
+    static const bool fuse_qh = [] {
+        const char* v = std::getenv("STRATA_POOL_FUSE_QH");
+        return v != nullptr && v[0] == '1';
+    }();
     const auto t0 = std::chrono::steady_clock::now();
     // more distinct experts than buffers: run them in batches
     for (int b0 = 0; b0 < n; b0 += kMaxSplitMulti) {
@@ -1371,15 +1395,24 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         mjobs_ = jobs + b0;
         nfmt_ = &f;
         narithmetic_ = arithmetic;
-        mrows_ = (int64_t) nb * f.n_ff;
-        mtasks_ = numa_n_ > 0 ? numa_plan_phase((int) f.n_ff, nb) : phase_tasks(mrows_);
+        const bool do_fuse = fuse_qh && numa_n_ == 0 && !q2_native_kernels(f.d_type) && native_quant_h_blockable(f);
         const auto a = std::chrono::steady_clock::now();
-        run_phase(5, mtasks_);
+        if (do_fuse) {
+            mrows_ = (int64_t) nb * (f.n_ff / 32);
+            mtasks_ = (int) (std::min)(mrows_, (int64_t) phase_tasks((int64_t) nb * f.n_ff));
+            run_phase(7, mtasks_);
+        } else {
+            mrows_ = (int64_t) nb * f.n_ff;
+            mtasks_ = numa_n_ > 0 ? numa_plan_phase((int) f.n_ff, nb) : phase_tasks(mrows_);
+            run_phase(5, mtasks_);
+        }
         const auto b = std::chrono::steady_clock::now();
-        for (int e = 0; e < nb; ++e)
-            for (int t = 0; t < mjobs_[e].nt; ++t)
-                if (q2_native_kernels(f.d_type)) act_quant_any(split_multi_[(size_t) e].ff[t], FF, split_multi_[(size_t) e].a2[t]);
-                else native_quant_h(f, split_multi_[(size_t) e].ff[t], split_multi_[(size_t) e].hq[t]);
+        if (!do_fuse) {
+            for (int e = 0; e < nb; ++e)
+                for (int t = 0; t < mjobs_[e].nt; ++t)
+                    if (q2_native_kernels(f.d_type)) act_quant_any(split_multi_[(size_t) e].ff[t], FF, split_multi_[(size_t) e].a2[t]);
+                    else native_quant_h(f, split_multi_[(size_t) e].ff[t], split_multi_[(size_t) e].hq[t]);
+        }
         const auto c = std::chrono::steady_clock::now();
         mrows_ = (int64_t) nb * f.n_embd;
         mtasks_ = numa_n_ > 0 ? numa_plan_phase((int) f.n_embd, nb) : phase_tasks(mrows_);

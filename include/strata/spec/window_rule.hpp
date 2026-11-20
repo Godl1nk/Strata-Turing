@@ -10,8 +10,29 @@
 #include <cmath>
 #include <cstdlib>
 #include <algorithm>
+#include <cstdint>
 
 namespace strata::spec {
+
+// Distinct CPU expert misses per routed row expose a change in cache locality.
+// Smooth the fraction and switch back at a lower threshold to avoid toggling
+// every time adjacent verification windows have different widths.
+class HostExpertPressure {
+public:
+    bool observe(int64_t misses, int64_t routed) {
+        if (routed <= 0 || misses < 0 || misses > routed) return high_;
+        const double sample = (double) misses / (double) routed;
+        average_ = samples_ == 0 ? sample : average_ + (sample - average_) / 8.0;
+        if (samples_ < 8) ++samples_;
+        if (samples_ == 8) high_ = average_ >= (high_ ? 0.19 : 0.26);
+        return high_;
+    }
+
+private:
+    double average_ = 0.0;
+    int samples_ = 0;
+    bool high_ = false;
+};
 
 struct WindowRuleIn {
     bool use_mtp = false;        ///< the MTP layer is loaded (a fallback beside DFlash2 counts)

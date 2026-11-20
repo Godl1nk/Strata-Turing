@@ -1,5 +1,7 @@
 #include "strata/core/expert_source.hpp"
 #include "strata/core/foresight_swap.hpp"
+#include "strata/core/peer_experts.hpp"
+#include "strata/core/resident_exchange.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 
@@ -1036,6 +1038,136 @@ void test_replace_resident(bool pin) {
     std::cout << "replace_resident: pinned=" << pin << " exact_bytes=PASS\n";
 }
 
+// Two independently adapting caches share one RAM complement. A single GPU exercises the same staging helper
+// on two streams; --peer-gpu also exercises PeerExperts on a real second card. No model download is needed.
+void test_peer_resident_source(bool rotate, bool pin, bool bounded, bool physical_peer) {
+    using namespace strata::core;
+    using namespace strata::kernels::cpu;
+#if defined(_WIN32)
+    _putenv_s("STRATA_EXCHANGE_ROTATE", rotate ? "1" : "0");
+#else
+    setenv("STRATA_EXCHANGE_ROTATE", rotate ? "1" : "0", 1);
+#endif
+    TempDirectory dir;
+    std::string err;
+    constexpr int n = 8;
+    require(expert_layout_load(dir.path.string(), 1, n, err), err);
+    const size_t bytes = (size_t) BLOB;
+    std::vector<std::vector<uint8_t>> truth(n, std::vector<uint8_t>(bytes));
+    {
+        std::ofstream out(dir.path / "experts.bin", std::ios::binary);
+        for (int e = 0; e < n; ++e) {
+            for (size_t i = 0; i < bytes; ++i) truth[e][i] = (uint8_t) ((i * 131u + e * 37u) ^ (i >> 8));
+            out.write((const char*) truth[e].data(), (std::streamsize) bytes);
+        }
+        require((bool) out, "peer fixture write failed");
+    }
+    FileExpertSource src;
+    ExpertCache primary, secondary;
+    PeerExperts peer;
+    require(src.open(dir.path.string(), 1, n, err), err);
+    require(primary.open(2, 1, n, BLOB, err), err);
+    for (int e : {0, 1}) {
+        const int slot = primary.admit(0, e);
+        require(slot >= 0 && primary.fill_slot_blocking(slot, truth[e].data(), err), err);
+    }
+    const std::vector<std::pair<int32_t, int32_t>> rank{{0,0},{0,1},{0,2},{0,3},{0,4},{0,5},{0,6},{0,7}};
+    if (physical_peer) require(peer.open(1, rank, primary, src, 1, n, 128, 2, err), err);
+    else {
+        require(secondary.open(2, 1, n, BLOB, err), err);
+        for (int e : {2, 3}) {
+            const int slot = secondary.admit(0, e);
+            require(slot >= 0 && secondary.fill_slot_blocking(slot, truth[e].data(), err), err);
+        }
+    }
+    src.stage_lend_regions({{{0,1}}});
+    require(src.pin_cache_complement(primary, err, pin, {{0,2},{0,3}}, -1, 0,
+                                     bounded ? 2 * bytes : 0, &rank), err);
+    require(src.resident_bytes() == (bounded ? 2 : 5) * bytes, "peer cache duplicated in RAM");
+    require(src.has_resident(0, 1) == !bounded, "primary prompt backup lost");
+    require(!src.has_resident(0, 2) && !src.has_resident(0, 3), "peer was not excluded");
+    require(src.reserve_exchanges(2, err), err);
+    if (physical_peer) peer.set_resident_source(src, 1, 1);
+    cudaStream_t streams[2]{};
+    for (auto& stream : streams)
+        require(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess, "stream creation failed");
+    struct Swap { int32_t layer, in, out; };
+    std::vector<int32_t> r0(n, -1), r1(n, -1);
+    r0[0] = r1[2] = 0; r0[1] = r1[3] = 1;
+    int primary_in = 4, primary_out = 0, peer_in = 5, peer_out = 2;
+    std::vector<uint8_t> actual(bytes);
+    for (int round = 0; round < 8; ++round) {
+        const bool both = round % 2 == 0;
+        if (both) {
+            std::vector<Swap> swaps{{0, primary_in, primary_out}};
+            require(resident_stage_swaps(src, r0, n, swaps,
+                        [&](int64_t) { return ResidentSwapHome{&primary, streams[0], 0}; }, 1), "primary staging failed");
+            require(swaps.size() == 1, "primary swap dropped");
+            require(cudaMemcpyAsync(primary.device_slot(0), src.blob(0, primary_in), bytes,
+                                    cudaMemcpyHostToDevice, streams[0]) == cudaSuccess, "primary refill failed");
+        }
+        if (physical_peer) {
+            std::vector<int32_t> occupied = r0;
+            if (both) occupied[primary_in] = 0; // primary outgoing remains excluded until the shared commit
+            float usage[n]{};
+            usage[3] = 1.0f; // Keep the second peer slot out of the zero-usage victim tie.
+            usage[peer_in] = 10.0f;
+            require(peer.adapt(usage, occupied.data(), 2, err), err);
+            require(peer.has_pending(), "peer did not swap");
+            require(!peer.has(0, peer_out), "peer eviction not published");
+        } else {
+            std::vector<Swap> swaps{{0, peer_in, peer_out}};
+            if (!bounded) swaps.push_back({0, 6, 3}); // exceeds this tier's one-buffer reservation
+            require(resident_stage_swaps(src, r1, n, swaps,
+                        [&](int64_t) { return ResidentSwapHome{&secondary, streams[1], 0}; }, 1, 1), "peer staging failed");
+            require(swaps.size() == 1, "peer exchange range was not bounded");
+            require(cudaMemcpyAsync(secondary.device_slot(0), src.blob(0, peer_in), bytes,
+                                    cudaMemcpyHostToDevice, streams[1]) == cudaSuccess, "peer refill failed");
+        }
+        // Both old experts are still readable while the two refills read the incoming RAM places.
+        for (int e : {primary_out, peer_out})
+            require(src.copy_blob(0, e, actual.data()) && actual == truth[e], "staged eviction bytes wrong");
+        if (pin) {
+            require(src.soft_commit_exchanges(), "overlap aliases unavailable");
+            if (both) {
+                require(src.pinned(0, primary_out) && src.device_alias(0, primary_out) != nullptr,
+                        "soft-committed primary eviction missing device alias");
+            }
+            require(src.pinned(0, peer_out) && src.device_alias(0, peer_out) != nullptr,
+                    "soft-committed peer eviction missing device alias");
+        }
+        for (auto stream : streams) require(cudaStreamSynchronize(stream) == cudaSuccess, "refill sync failed");
+        if (physical_peer) {
+            peer.flip_pending(); // overlap mode must still retain the pending event until apply_pending
+            require(peer.has_pending(), "early flip lost the completion fence");
+            peer.apply_pending(true);
+            require(!peer.has_pending() && peer.has(0, peer_in), "peer completion not published");
+        }
+        require(src.commit_exchanges() == (both ? 2 : 1), "shared or peer-only commit count wrong");
+        if (both) {
+            require(primary.verify_slot(0, truth[primary_in].data(), err), err);
+            require(!src.has_resident(0, primary_in) && src.has_resident(0, primary_out), "primary ownership wrong");
+            r0[primary_out] = -1; r0[primary_in] = 0;
+            std::swap(primary_in, primary_out);
+        }
+        {
+            const OnDevice on(physical_peer ? 1 : 0);
+            const uint8_t* p = physical_peer ? peer.slot_ptr(0, peer_in) : secondary.device_slot(0);
+            require(cudaMemcpy(actual.data(), p, bytes, cudaMemcpyDeviceToHost) == cudaSuccess && actual == truth[peer_in],
+                    "peer GPU weights corrupted");
+        }
+        require(!src.has_resident(0, peer_in) && src.has_resident(0, peer_out), "peer ownership wrong");
+        require(src.copy_blob(0, peer_out, actual.data()) && actual == truth[peer_out], "peer RAM weights corrupted");
+        require(src.has_resident(0, 1) == !bounded, "primary loan changed during peer eviction");
+        require(src.copy_blob(0, 7, actual.data()) && actual == truth[7], "cold expert fallback changed");
+        r1[peer_out] = -1; r1[peer_in] = 0;
+        std::swap(peer_in, peer_out);
+    }
+    for (auto stream : streams) cudaStreamDestroy(stream);
+    std::cout << "peer resident: rotate=" << rotate << " pin=" << pin << " bounded=" << bounded
+              << " physical_peer=" << physical_peer << " exact_bytes=PASS\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1064,6 +1196,19 @@ int main(int argc, char** argv) {
             test_foresight_exchange(true);
             test_replace_resident(true);
             test_replace_resident(false);
+        }
+        if (argc == 2 && (std::string(argv[1]) == "--resident-gpu" || std::string(argv[1]) == "--peer-gpu")) {
+            const bool physical_peer = std::string(argv[1]) == "--peer-gpu";
+            int count = 0;
+            if (cudaGetDeviceCount(&count) != cudaSuccess || count < (physical_peer ? 2 : 1)) {
+                std::cout << "peer resident: SKIPPED (requires " << (physical_peer ? "two GPUs" : "one GPU") << ")\n";
+                return 77;
+            }
+            for (bool bounded : {false, true}) {
+                test_peer_resident_source(false, true, bounded, physical_peer);
+                test_peer_resident_source(true, true, bounded, physical_peer);
+                test_peer_resident_source(true, false, bounded, physical_peer);
+            }
         }
         std::cout << "file_expert_source_test: PASS\n";
         return 0;

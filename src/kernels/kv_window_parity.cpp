@@ -312,6 +312,42 @@ bool run(int fmt, bool graphs) {
                 name, graphs ? "graph" : "direct", windows, attended, (unsigned long long) c.lookups, (unsigned long long) c.misses,
                 resident, (int) c.overflow, host_bad, slot_bad);
     if (c.overflow || c.misses == 0 || c.misses >= c.lookups) fail(name, "the stream counters are off", (long long) c.misses, (long long) c.lookups);
+    if (fmt == k::kKvInt8 && !graphs) {
+        // A union wider than the cache must leave excess pages absent, even when every page is initially cold.
+        const int64_t requested = n_slots + 1;
+        const int64_t n_q = (requested + cap - 1) / cap;
+        std::vector<int32_t> selected(n_q * cap), widths(n_q * k::kStepCount);
+        for (int64_t b = 0; b < requested; ++b) selected[b] = (int32_t) (b * s.page_size);
+        for (int64_t q = 0; q < n_q; ++q)
+            widths[q * k::kStepCount + k::kStepWidth] = (int32_t) std::min(cap, requested - q * cap);
+        int32_t canary = -777;
+        ck(cudaMemcpyAsync(m.miss_block + n_slots, &canary, sizeof(canary), cudaMemcpyHostToDevice, cs), "miss list canary");
+        k::kv_stream_reset(m, cs);
+        ck(cudaMemcpyAsync(ids, selected.data(), selected.size() * sizeof(int32_t), cudaMemcpyHostToDevice, cs), "wide selection");
+        ck(cudaMemcpyAsync(steps, widths.data(), widths.size() * sizeof(int32_t), cudaMemcpyHostToDevice, cs), "wide widths");
+        k::kv_stream_resolve(m, slots.attn(m.page_table), host.p, fmt, ids, steps, n_q, cap, s, cs);
+        ck(cudaStreamSynchronize(cs), "wide resolve");
+        const auto wide = k::kv_stream_counters(m);
+        std::vector<int32_t> table(requested);
+        ck(cudaMemcpy(table.data(), m.page_table, table.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "wide table");
+        ck(cudaMemcpy(&canary, m.miss_block + n_slots, sizeof(canary), cudaMemcpyDeviceToHost), "check miss list canary");
+        if (canary != -777) fail(name, "oversized selection wrote past the miss list");
+        if (!wide.overflow || wide.misses != (uint64_t) n_slots || std::count(table.begin(), table.end(), -1) != 1 ||
+            std::any_of(table.begin(), table.end(), [&](int32_t sl) { return sl < -1 || sl >= n_slots; })) {
+            fail(name, "oversized selection left an inconsistent page table");
+        } else {
+            const auto missing = std::find(table.begin(), table.end(), -1) - table.begin();
+            selected[0] = (int32_t) (missing * s.page_size);
+            widths[k::kStepWidth] = 1;
+            ck(cudaMemcpyAsync(ids, selected.data(), sizeof(int32_t), cudaMemcpyHostToDevice, cs), "retry selection");
+            ck(cudaMemcpyAsync(steps, widths.data(), k::kStepCount * sizeof(int32_t), cudaMemcpyHostToDevice, cs), "retry width");
+            k::kv_stream_resolve(m, slots.attn(m.page_table), host.p, fmt, ids, steps, 1, cap, s, cs);
+            ck(cudaStreamSynchronize(cs), "retry resolve");
+            int32_t slot = -1;
+            ck(cudaMemcpy(&slot, m.page_table + missing, sizeof(slot), cudaMemcpyDeviceToHost), "retry table");
+            if (slot < 0 || slot >= n_slots) fail(name, "an omitted page could not be loaded on retry", missing, slot);
+        }
+    }
     for (int n = 1; n <= kMaxWin; ++n) {
         if (g_app[n]) (void) cudaGraphExecDestroy(g_app[n]);
         if (g_att[n]) (void) cudaGraphExecDestroy(g_att[n]);

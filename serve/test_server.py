@@ -4342,6 +4342,41 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(code, 200, b)
         self.assertEqual(b["choices"][0]["message"]["reasoning_content"], ThinkingEngine.THOUGHT[:10] + wrap)
 
+    def test_exact_limit_completes_the_budget_pass_before_wrapping(self):
+        self.engine.exact_limit = True
+        generate = self.engine.generate
+        passes = []
+
+        def record(ids, max_new, sampling, cancel):
+            yield from generate(ids, max_new, sampling, cancel)
+            passes.append(max_new)
+
+        self.engine.generate = record
+        self.test_the_budget_wraps_up_the_thinking()
+        self.assertEqual(passes, [20])
+
+    def test_exact_limit_continues_a_partial_thinking_close_tag(self):
+        self.engine.exact_limit = True
+        passes = []
+        stream = self.tok.encode("Reasoning.</think>\n\nAnswer.") + self.tok.encode("<|im_end|>", parse_special=True)
+        first_prompt = None
+
+        def generate(ids, max_new, sampling, cancel):
+            nonlocal first_prompt
+            if first_prompt is None:
+                first_prompt = list(ids)
+            offset = len(ids) - len(first_prompt)
+            self.assertEqual(ids, first_prompt + stream[:offset])
+            passes.append(max_new)
+            yield from stream[offset:offset + max_new]
+
+        self.engine.generate = generate
+        code, body = self.openai(reasoning_budget_tokens=14)
+        self.assertEqual(code, 200, body)
+        msg = body["choices"][0]["message"]
+        self.assertEqual((msg["reasoning_content"], msg["content"]), ("Reasoning.", "Answer."))
+        self.assertEqual(passes, [14, 386])
+
     def test_a_stop_string_is_found_in_the_answer_after_the_wrap_up(self):
         """#454: the continuation after the thinking budget is cut at a stop string too."""
         code, b = self.openai(reasoning_budget_tokens=20, stop=["answer is"])

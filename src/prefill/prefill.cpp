@@ -2581,8 +2581,30 @@ bool Prefill::bind_stage_helper(int64_t T) {
 }
 
 bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& err) {
+    impl_->pp.reset();
+    bool retry_without_stream = false;
+    if (set_peer_buffers(peer, cap_rows, -1, retry_without_stream, err)) return true;
+    const char* fit = std::getenv("STRATA_PF_PEER_FIT");
+    if (!retry_without_stream || fit == nullptr || std::strcmp(fit, "1") != 0) return false;
+
+    // Try the small prefill ring first, then keep only resident work if even that allocation fails.
+    for (int limit : {STAGE, 0}) {
+        (void) cudaGetLastError();
+        err.clear();
+        if (set_peer_buffers(peer, cap_rows, limit, retry_without_stream, err)) {
+            std::fprintf(stderr, "strata prefill: peer buffers fit with a streaming ring limit of %d slots\n", limit);
+            return true;
+        }
+        if (!retry_without_stream) break;
+    }
+    return false;
+}
+
+bool Prefill::set_peer_buffers(core::PeerExperts* peer, int64_t cap_rows, int ring_limit,
+                               bool& retry_without_stream, std::string& err) {
+    retry_without_stream = false;
     Impl& m = *impl_;
-    if (peer == nullptr || !peer->valid()) { m.pp.reset(); return true; }
+    if (peer == nullptr || !peer->valid()) return true;
     // Without P2P the activations and the result rows take the mapped host route of the layer split's helper
     // (STRATA_PF_PEER_HOST=0: refuse as before, the prompt path then stays on the primary)
     const bool host_route_ok = [] { const char* v = std::getenv("STRATA_PF_PEER_HOST"); return v == nullptr || std::atoi(v) != 0; }();
@@ -2654,9 +2676,11 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
         for (int b = 0; b < 2 && ok; ++b) ok = cudaEventCreateWithFlags(&pp->ev_dm[b], cudaEventDisableTiming) == cudaSuccess;
         const char* fs = std::getenv("STRATA_PF_PEER_STREAM");
         pp->ps_frac = fs ? std::atof(fs) : 0.35;   // measured: 0.25-0.5 all ~1950-1970 at 32K, 0.35 best
-        if (pp->ps_frac > 0.0 && !mp.fallback && m.T_max >= stream_all_min()) {
-            pp->RP = 48;
-            if (const char* pr = std::getenv("STRATA_PF_PEER_RING"); pr != nullptr) pp->RP = std::atoi(pr);
+        int ring = 48;
+        if (const char* pr = std::getenv("STRATA_PF_PEER_RING"); pr != nullptr) ring = std::atoi(pr);
+        if (ring_limit >= 0) ring = std::min(ring, ring_limit);
+        if (ring > 0 && pp->ps_frac > 0.0 && !mp.fallback && m.T_max >= stream_all_min()) {
+            pp->RP = ring;
             pp->pstage.assign((size_t) pp->RP, nullptr);
             pp->pcopied.assign((size_t) pp->RP, nullptr);
             pp->pused.assign((size_t) pp->RP, nullptr);
@@ -2747,7 +2771,11 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
     size_t fb = 0, tb = 0;
     cudaMemGetInfo(&fb, &tb);
     cudaSetDevice(prev);
-    if (!ok) { err = "prefill peer: the peer's buffers do not fit (raise --peer-reserve-mib or lower --peer-prefill-rows)"; return false; }
+    if (!ok) {
+        retry_without_stream = pp->RP > 0;
+        err = "prefill peer: the peer's buffers do not fit (raise --peer-reserve-mib or lower --peer-prefill-rows)";
+        return false;
+    }
     std::fprintf(stderr, "strata prefill: peer GPU %d computes its experts' rows of each prompt chunk (up to %lld rows per "
                          "layer%s%s); %zu MiB left free on it\n", pp->dev, (long long) pp->cap_rows,
                  pp->p2p ? "" : (pp->sums ? (pp->f16 ? ", no P2P: through mapped host memory in FP16, one weighted sum per token back"
@@ -3718,12 +3746,23 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
         const bool ps_on = stream_all && m.pp && m.pp->ps_frac > 0.0;
         if (m.pp && !ps_on) m.pp->ps_flag.clear();
+        const bool peer_routed = ps_on &&
+            routed_stream::enabled_from(std::getenv("STRATA_PF_PEER_ROUTED"));
+        routed_stream::RouteGate peer_routes;
+        if (peer_routed) peer_routes.reset(g.n_layers, (int32_t) m.g->n_expert);
+        size_t peer_copies_dropped = 0;
         // multi-GPU: the peer's ring - issue its copies up to `limit` / give entries back (the peer device is current)
         auto p_issue_until = [&](size_t limit) {
             PeerPrefill& P = *m.pp;
             limit = std::min(limit, P.pseq.size());
             while (P.p_issued < limit) {
                 const PeerPrefill::PsEntry& en = P.pseq[P.p_issued];
+                // Keep the ring index and release walk intact. An unrouted entry has no gather or copy-event wait.
+                if (peer_routed && peer_routes.unrouted(en.l, en.e)) {
+                    ++peer_copies_dropped;
+                    ++P.p_issued;
+                    continue;
+                }
                 const size_t sl = P.p_issued % (size_t) P.RP;
                 if (P.plive[sl]) cudaStreamWaitEvent(P.s_cp, P.pused[sl], 0);
                 cudaMemcpyAsync(P.pstage[sl], en.blob, (size_t) strata::kernels::cpu::expert_layout().blob_bytes(en.l),
@@ -3847,15 +3886,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // STRATA_PREFILL_ROUTED_STREAM=1 (opt-in, routed_stream.hpp): the issuer keeps at most a few copies queued
         // ahead of the link (STRATA_PREFILL_ROUTED_STREAM_DEPTH, default 16), each layer's routing is published once
         // its router has run (host grouping below), and an entry not yet issued that no token of the chunk routes to
-        // is dropped.  Routed entries are copied as below, into the same slots: the same bits.  The threaded issuer
-        // on one GPU only (no peer prompt ring), and not with STRATA_PREFILL_COPY_EVENT_EVERY > 1 or
+        // is dropped. Routed entries use the same slots. The peer ring may coexist when its own routed
+        // streaming is enabled. The threaded issuer does not combine this with STRATA_PREFILL_COPY_EVENT_EVERY > 1 or
         // STRATA_PREFILL_COPY_WAIT_DEDUPE=1, whose copy records the routed walk does not write (routed_stream::eligible);
         // unset, nothing here runs and the loop below is the walk.  Declared
         // before the issuer thread, so they outlive it on every return (IssuerJoin joins it first).
         static const bool rs_env = routed_stream::enabled_from(std::getenv("STRATA_PREFILL_ROUTED_STREAM"));
         static const int rs_depth = routed_stream::depth_from(std::getenv("STRATA_PREFILL_ROUTED_STREAM_DEPTH"));
+        const bool unfiltered_peer = m.pp != nullptr && !peer_routed;
         const bool rs_on = rs_env && routed_stream::eligible(
-            stream_all, issuer_on, m.pp != nullptr, copy_event_every, copy_wait_dedupe);
+            stream_all, issuer_on, unfiltered_peer, copy_event_every, copy_wait_dedupe);
         routed_stream::RouteGate rs_gate;
         size_t rs_dropped = 0;
         if (rs_on) {
@@ -3869,7 +3909,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             if (static bool said_off = false; !said_off) {
                 said_off = true;
                 std::fprintf(stderr, "strata: STRATA_PREFILL_ROUTED_STREAM=1 is not used: %s\n",
-                             routed_stream::held_off(issuer_on, m.pp != nullptr, copy_event_every, copy_wait_dedupe));
+                             routed_stream::held_off(issuer_on, unfiltered_peer, copy_event_every, copy_wait_dedupe));
             }
         }
         std::atomic<size_t> a_issued{0}, a_consumed{0};
@@ -4996,6 +5036,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // STRATA_PREFILL_ROUTED_STREAM: this layer's routing to the issuer (it drops the unrouted entries
                         // it has not issued yet; the walk below gives every unrouted entry back without reading it)
                         if (rs_on) rs_gate.publish(l, m.cnt.data());
+                        if (peer_routed) peer_routes.publish(l, m.cnt.data());
                         const bool pre_mmq = mmq_plan().any && mmq_plan().layer[(size_t) l];
                         // STRATA_PF_PEER_CPU: an expert the peer computes below (streamed to it, or held by it) is not
                         // the CPU's to take, nor one the primary would stream
@@ -6244,6 +6285,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             }
         }
         if (!ple_land()) return false;   // a stage that ends before layer 1: the rows land anyway, the next gather starts
+        if (peer_routed && pt.on)
+            std::fprintf(stderr, "strata prefill: peer routed streaming skipped %zu of %zu planned copies\n",
+                         peer_copies_dropped, m.pp->pseq.size());
         if (issuer.joinable()) {
             issuer.join();
             stats_.ms_experts_host += iss_ms;

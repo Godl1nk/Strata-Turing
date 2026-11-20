@@ -771,9 +771,10 @@ __global__ void __launch_bounds__(CB * RG) gdn_rec_cols_pipe_fast_kernel(float* 
 // one of a token orders every read of rkv before the next token's writes, the next token's first one every read of ro
 // before the writes after it.  64 blocks instead of 192.  Per value head and column the same arithmetic in the same
 // order: the same bits (src/prefill/gdn_rec_parity.cu checks them and times the variants: 1.41x on a 4080 Super).
-// sm_80+ cards that hold its 64 blocks at once (gdn_keyhead_ok); STRATA_GDN_KEYHEAD=0: gdn_rec_cols_pipe_kernel.
+// sm_80+ cards that hold its 64 blocks at once (gdn_keyhead_ok), sm_75 with STRATA_GDN_KEYHEAD=2 (opt-in, plain
+// copies, not measured on Turing yet); STRATA_GDN_KEYHEAD=0: gdn_rec_cols_pipe_kernel.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-#define STRATA_GDN_CP_ASYNC 0   // Turing builds: plain copies (never launched there, see gdn_keyhead_ok)
+#define STRATA_GDN_CP_ASYNC 0   // Turing builds: plain copies (launched there only with STRATA_GDN_KEYHEAD=2)
 #else
 #define STRATA_GDN_CP_ASYNC 1
 #endif
@@ -901,17 +902,21 @@ __global__ void __launch_bounds__(CB * RG) gdn_rec_kh_kernel(float* __restrict__
 // With the engine's grids on fewer SMs (gdn_rec_parity --bench), on a 4080 SUPER / a 3090: 1.40-1.42x / 1.28-1.29x at
 // 64 SMs and more, 1.02-1.04x / 1.03-1.06x at 48 to 63 (two blocks against four: a draw, slower on neither),
 // 1.28-1.31x / 1.28-1.30x at 39 to 47, 1.53-1.57x / 1.54-1.55x at 32 to 38.  Per call, from the current device (a
-// layer split can mix cards).
+// layer split can mix cards).  STRATA_GDN_KEYHEAD=2 (opt-in) drops the sm_80+ requirement: on sm_75 the staged copies
+// are plain loads and stores (no cp.async), everything else identical.  The occupancy requirement stays: a second
+// wave of blocks doubles the time.  Not measured on Turing yet; gdn_rec_parity runs the same kernel there.
 bool gdn_keyhead_ok() {
-    static const bool off = [] { const char* v = std::getenv("STRATA_GDN_KEYHEAD"); return v != nullptr && std::atoi(v) == 0; }();
-    if (off) return false;
+    static const int mode = [] { const char* v = std::getenv("STRATA_GDN_KEYHEAD"); return v == nullptr ? 1 : std::atoi(v); }();
+    if (mode == 0) return false;
     static int known[64] = {};   // per device: 0 not asked yet, 1 yes, 2 no
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
     if (known[dev] == 0) {
-        int major = 0, sms = 0, per_sm = 0;
+        int major = 0, minor = 0, sms = 0, per_sm = 0;
         const bool yes = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && major >= 8 &&
+                         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+                         (major >= 8 || (mode == 2 && major == 7 &&
+                          cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && minor == 5)) &&
                          cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, gdn_rec_kh_kernel, CB * RG, 0) ==
                              cudaSuccess &&
                          (int64_t) per_sm * sms >= (int64_t) HK * NCB;
@@ -3115,7 +3120,7 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
                 if (gdn_keyhead_ok()) {
                     gdn_rec_kh_kernel<<<HK * NCB, dim3(CB, RG), 0, cs>>>(state, h, gate, beta, y, T);
                     sel = kGdnKeyHead;
-                } else why = "keyhead kernel not eligible here (needs sm_80+ with all 64 blocks resident, or STRATA_GDN_KEYHEAD=0 is set)";
+                } else why = "keyhead kernel not eligible here (needs sm_80+ with all 64 blocks resident, sm_75 with STRATA_GDN_KEYHEAD=2, or STRATA_GDN_KEYHEAD=0 is set)";
             } else if (force == kGdnPipe) {
                 gdn_rec_cols_pipe_kernel<<<HV * NCB, dim3(CB, RG), 0, cs>>>(state, h, gate, beta, y, T);
                 sel = kGdnPipe;

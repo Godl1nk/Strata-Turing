@@ -20,6 +20,7 @@
 #include <immintrin.h>
 
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 namespace strata::kernels::cpu {
@@ -170,24 +171,38 @@ void q5_1_dot(const block_q5_1* x, int nb, const void* const* act, float* res) {
 }
 
 // ---- Q8_0 x Q8_0 (ggml_vec_dot_q8_0_q8_0, __AVX2__; mul_sum_i8_pairs_float without AVX-VNNI-INT8)
-template <int NT>
-void q8_0_dot(const block_q8_0* x, int nb, const void* const* act, float* res) {
-    __m256 acc[NT];
-    for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
+template <int NT, bool Pair = false>
+void q8_0_dot(const block_q8_0* x, int nb, const void* const* act, float* res,
+              const block_q8_0* up = nullptr, float* up_res = nullptr) {
+    __m256 acc[NT]{}, up_acc[NT]{};
     for (int ib = 0; ib < nb; ++ib) {
         const float xd = h2f(x[ib].d);
         const __m256i qx = _mm256_loadu_si256((const __m256i*) x[ib].qs);
         const __m256i ax = _mm256_sign_epi8(qx, qx);
+        float ud = 0.0f;
+        __m256i qu{}, au{};
+        if constexpr (Pair) {
+            ud = h2f(up[ib].d);
+            qu = _mm256_loadu_si256((const __m256i*) up[ib].qs);
+            au = _mm256_sign_epi8(qu, qu);
+        }
         for (int t = 0; t < NT; ++t) {
             const block_q8_0* y = (const block_q8_0*) act[t] + ib;
-            const __m256 d = _mm256_set1_ps(xd * h2f(y->d));
+            const float yd = h2f(y->d);
+            const __m256 d = _mm256_set1_ps(xd * yd);
             const __m256i qy = _mm256_loadu_si256((const __m256i*) y->qs);
             const __m256i sy = _mm256_sign_epi8(qy, qx);
             const __m256 q = mul_sum_us8_pairs_float(ax, sy);
             acc[t] = _mm256_fmadd_ps(d, q, acc[t]);
+            if constexpr (Pair) {
+                const __m256 uq = mul_sum_us8_pairs_float(au, _mm256_sign_epi8(qy, qu));
+                up_acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(ud * yd), uq, up_acc[t]);
+            }
         }
     }
     for (int t = 0; t < NT; ++t) res[t] = hsum_float_8(acc[t]);
+    if constexpr (Pair)
+        for (int t = 0; t < NT; ++t) up_res[t] = hsum_float_8(up_acc[t]);
 }
 
 void q5_1_dot_nt(const block_q5_1* x, int nb, const void* const* act, int nt, float* res) {
@@ -274,6 +289,26 @@ void bf16_rows_dot(const uint16_t* w, int rows, int cols, const float* x, float*
 
 void kq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                    float* const* ff, int r0, int r1) {
+    static const bool pair = [] {
+        const char* v = std::getenv("STRATA_Q8_CPU_PAIR");
+        return v && v[0] == '1';
+    }();
+    if (pair && type == 8 && nt >= 1 && nt <= 4) {
+        const int nb = n / QK8_0;
+        for (int r = r0; r < r1; ++r) {
+            const auto* gate = (const block_q8_0*) (blob + (size_t) r * gu_row);
+            const auto* up = (const block_q8_0*) (blob + up_off + (size_t) r * gu_row);
+            float g[4], u[4];
+            switch (nt) {
+                case 1: q8_0_dot<1, true>(gate, nb, act, g, up, u); break;
+                case 2: q8_0_dot<2, true>(gate, nb, act, g, up, u); break;
+                case 3: q8_0_dot<3, true>(gate, nb, act, g, up, u); break;
+                case 4: q8_0_dot<4, true>(gate, nb, act, g, up, u); break;
+            }
+            for (int t = 0; t < nt; ++t) ff[t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
+        }
+        return;
+    }
     for (int t0 = 0; t0 < nt; t0 += MAXT) {
         const int m = nt - t0 < MAXT ? nt - t0 : MAXT;
         float g[MAXT], u[MAXT];

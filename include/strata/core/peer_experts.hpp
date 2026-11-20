@@ -21,8 +21,11 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -64,14 +67,24 @@ public:
     /// multi-GPU: with `out` (pinned, portable host rows) the peer writes its rows straight into
     /// out[entry] with a scatter kernel (no D2H copy + host memcpy in finish); STRATA_PEER_DIRECT=0: the old way.
     bool launch(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k, const int32_t* kind,
-                std::string& err, float* out = nullptr);
+                std::string& err, float* out = nullptr, int32_t staged_expert = -1, const uint8_t* staged_blob = nullptr);
+    bool can_stage() const { return d_stage_ != nullptr; }
     /// Waits for the launched share and writes its rows into `out` (row i = entry i, n_embd floats).
     bool finish(float* out, std::string& err);
 
     /// Adaptive tier: swap up to `max_swaps` experts routed at least twice that neither the primary (`res0`, slot
     /// or -1) nor the peer holds into the peer's least-used slots.  Copies run on the peer's refill stream; a
     /// swapped-in expert becomes resident at `apply_pending`.  Call only between verify windows.
-    bool adapt(const float* usage, const int32_t* res0, int max_swaps, std::string& err);
+    bool adapt(const float* usage, const int32_t* res0, int max_swaps, std::string& err, const float* prior = nullptr,
+               bool async_d2h = false);
+    /// Opt-in RAM complement: preserve evicted peer blobs in the shared source. The caller reserves a disjoint
+    /// exchange range for this tier and commits only after BOTH tiers' pending copies have landed.
+    void set_resident_source(FileExpertSource& src, int64_t exchange_base, int64_t exchange_count) {
+        resident_src_ = &src;
+        exchange_base_ = exchange_base;
+        exchange_count_ = exchange_count;
+    }
+    bool resident_complement() const { return resident_src_ != nullptr; }
     void apply_pending(bool wait);
     /// STRATA_ADAPT_OVERLAP=1 with a peer: adapt() then issues its copies in layer order and raises `*landed` to each
     /// layer as that layer's copies land (host functions on the refill stream), marking `(*has)[layer]` and `*last`
@@ -106,6 +119,8 @@ private:
     int64_t n_layers_ = 0, n_expert_ = 0;
     ExpertCache cache_;
     ExpertSource* src_ = nullptr;
+    FileExpertSource* resident_src_ = nullptr;
+    int64_t exchange_base_ = 0, exchange_count_ = 0;
     std::vector<int32_t> res_;                        ///< [n_layers * n_expert] -> peer slot or -1
     std::vector<std::pair<int32_t, int32_t>> pending_;   ///< (residency index, slot) once the copies land
     struct Tick { std::atomic<int32_t>* counter; int32_t layer; };
@@ -123,11 +138,38 @@ private:
     void* h_meta_ = nullptr; void* d_meta_ = nullptr; // groups: ptr | start | dst | tok | count
     uint8_t* d_q8_ = nullptr;
     void* d_scratch_ = nullptr;
+    void* d_stage_ = nullptr;                       ///< one pinned-RAM miss, reused after finish()
     const float* d_sx_ = nullptr;                     // APR: device sign vectors (x: H, h: FF); nullptr = identity
     const float* d_sh_ = nullptr;
     std::vector<int32_t> row_of_;                     ///< compact row -> original entry
     int64_t launched_rows_ = 0;
     bool launched_direct_ = false;
+    // STRATA_PEER_ASYNC=1: dedicated device-1 thread so host launch overhead overlaps CPU experts
+    bool launch_on_device(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k,
+                          const int32_t* kind, std::string& err, float* out, int32_t staged_expert,
+                          const uint8_t* staged_blob, bool direct, bool switch_device);
+    void async_worker_loop();
+    struct AsyncReq {
+        int64_t layer = 0, n_tok = 0, k = 0;
+        const float* x = nullptr;
+        float* out = nullptr;
+        int32_t staged_expert = -1;
+        const uint8_t* staged_blob = nullptr;
+        bool direct = false;
+        std::vector<int32_t> ids;
+        std::vector<int32_t> kind;
+    };
+    bool async_on_ = false;
+    std::thread async_thr_;
+    std::atomic<bool> async_stop_{false};
+    std::atomic<uint64_t> req_seq_{0};
+    std::atomic<uint64_t> done_seq_{0};
+    std::atomic<uint32_t> async_sleeping_{0};
+    std::mutex async_mu_;
+    std::condition_variable async_cv_;
+    AsyncReq async_req_;
+    bool async_ok_ = true;
+    std::string async_err_;
 };
 
 }  // namespace strata::core

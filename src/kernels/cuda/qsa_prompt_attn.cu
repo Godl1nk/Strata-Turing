@@ -541,6 +541,7 @@ __device__ __forceinline__ void cp_async_wait1() {
 #endif
 }
 
+template <bool SPLIT = false>
 __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                                  const int32_t* __restrict__ ids,
                                                                  const int32_t* __restrict__ steps, int n_kv_heads,
@@ -558,12 +559,30 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
     const int qi = blockIdx.x, kvh = blockIdx.y;
     const int n_head = n_kv_heads * G;
     q += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
-    attn += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
+    float* partial_stats = nullptr;
+    if constexpr (SPLIT) {
+        attn += ((size_t) qi * gridDim.z + blockIdx.z) * n_head * (HD + 2);
+        partial_stats = attn + (size_t) n_head * HD + kvh * G * 2;
+    } else {
+        attn += (size_t) qi * n_head * HD;
+    }
+    attn += (size_t) kvh * G * HD;
     ids += (size_t) qi * cap;
     const int n = __ldg(steps + (size_t) qi * kStepCount + kStepWidth);
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int gid = lane >> 2, tig = lane & 3;
     const int dim0 = warp * 64;
+    const int n_chunks = (n + CH2 - 1) / CH2;
+    const int per = SPLIT ? (n_chunks + gridDim.z - 1) / gridDim.z : n_chunks;
+    const int ci0 = SPLIT ? blockIdx.z * per : 0;
+    const int ci1 = SPLIT ? min(n_chunks, ci0 + per) : n_chunks;
+    if constexpr (SPLIT) {
+        if (ci0 >= ci1) {
+            for (int i = t; i < G * HD; i += THREADS) attn[i] = 0.0f;
+            if (t < G) { partial_stats[2 * t] = -INFINITY; partial_stats[2 * t + 1] = 0.0f; }
+            return;
+        }
+    }
 
     // q: the power-of-two prescale over all 12 heads (as v1), then this warp's 64 dims as hi/lo A fragments
     float qm = 0.0f;
@@ -596,7 +615,6 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
     }
 
     // the chunk pipeline: cells two chunks ahead, their pool rows one chunk ahead, the data (cp.async) one ahead
-    const int n_chunks = (n + CH2 - 1) / CH2;
     auto cell_of = [&](int c) -> int { return c < n ? __ldg(ids + c) : -1; };
     auto row_of = [&](int cell) -> long long {
         if (cell < 0) return -1;
@@ -636,27 +654,27 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
         vsr = r >= 0 ? __half2float(__ushort_as_half(__ldg(p.v_scale + r * (HD / KV_Q8_GROUP) + warp))) : 0.0f;
     };
     float ksn, vsn;
-    issue(row_of(cell_of(lane)), 0, ksn, vsn);
+    issue(row_of(cell_of(ci0 * CH2 + lane)), 0, ksn, vsn);
     cp_async_commit();
 #if !STRATA_PA_SM80
     store_stage(0);
 #endif
     S.sc[0][warp][0][lane] = ksn;
     S.sc[0][warp][1][lane] = vsn;
-    long long r_next = row_of(cell_of(CH2 + lane));
-    int cell_next2 = cell_of(2 * CH2 + lane);
+    long long r_next = row_of(cell_of((ci0 + 1) * CH2 + lane));
+    int cell_next2 = cell_of((ci0 + 2) * CH2 + lane);
 
     float acc[8][4];
 #pragma unroll
     for (int j = 0; j < 8; ++j) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.0f;
 
-    for (int ci = 0; ci < n_chunks; ++ci) {
+    for (int ci = ci0; ci < ci1; ++ci) {
 #if STRATA_PA_SM80
-        const int st = ci & 1, nst = st ^ 1, c0 = ci * CH2;
+        const int st = (ci - ci0) & 1, nst = st ^ 1, c0 = ci * CH2;
 #else
         const int st = 0, nst = 0, c0 = ci * CH2;
 #endif
-        const bool more = ci + 1 < n_chunks;
+        const bool more = ci + 1 < ci1;
         if (more) issue(r_next, nst, ksn, vsn);
         cp_async_commit();
         r_next = row_of(cell_next2);
@@ -791,7 +809,11 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
     }
     __syncthreads();
     const float l0 = S.lsum[gid], l1 = S.lsum[gid + 8];
-    const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
+    const float i0 = SPLIT ? 1.0f : (l0 > 0.0f ? 1.0f / l0 : 0.0f);
+    const float i1 = SPLIT ? 1.0f : (l1 > 0.0f ? 1.0f / l1 : 0.0f);
+    if constexpr (SPLIT) {
+        if (t < G) { partial_stats[2 * t] = S.mrow[t]; partial_stats[2 * t + 1] = S.lsum[t]; }
+    }
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const int d = dim0 + j * 8 + 2 * tig;
@@ -1061,7 +1083,7 @@ bool launch_i8(const float* q, const QsaAttnPools& pools, const int32_t* ids, co
     }
     const int bytes = (int) (t75[dev] == 1 ? sizeof(Smem2T) : sizeof(Smem2));
     if (!attr[dev]) {
-        if (cudaFuncSetAttribute(prompt_attn_i8_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
+        if (cudaFuncSetAttribute(prompt_attn_i8_kernel<>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
             cudaSuccess) {
             cudaGetLastError();
             return false;
@@ -1071,7 +1093,7 @@ bool launch_i8(const float* q, const QsaAttnPools& pools, const int32_t* ids, co
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
     for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
         const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
-        prompt_attn_i8_kernel<<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
+        prompt_attn_i8_kernel<><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
             q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
             (int) s.page_size, scale_log2, attn + q0 * s.n_head * HD, (int) cap);
     }
@@ -2378,7 +2400,7 @@ int g_pa_imma = -1;   // STRATA_PROMPT_ATTN_IMMA: -1 not read yet; qsa_prompt_at
 
 // STRATA_QSA_SPLIT_ATTN=1 (the idea of fork Eddoursul fd23d91): the decode attention through the
 // prompt path's int8 tensor-core kernel with each query's cells split among up to 20 blocks (one wave), merged with the
-// log-sum-exp rescale.  int8 KV on sm_80+ only (false otherwise: the caller keeps qsa_decode_attn_batch).  The
+// log-sum-exp rescale.  Turing uses the register-staged prompt kernel for the partials.  The
 // partials live in the decode scratch (n_q x splits x n_head x (HD + 2) floats, within qsa_decode_attn_scratch_floats).
 bool qsa_decode_attn_split(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, uint64_t scratch_floats, float* attn, int64_t n_q,
@@ -2401,11 +2423,13 @@ bool qsa_decode_attn_split(const float* q, const QsaAttnPools& pools, const int3
         cudaDeviceGetAttribute(&sms[dev], cudaDevAttrMultiProcessorCount, dev);
         cc[dev] = 10 * major + minor;
     }
-    if (cc[dev] < 80) return false;
+    const bool turing = cc[dev] == 75;
+    if (!turing && cc[dev] < 80) return false;
     static bool attr[64] = {};
-    const int bytes = (int) sizeof(Smem2);
+    const int bytes = (int) (turing ? sizeof(Smem2T) : sizeof(Smem2));
     if (!attr[dev]) {
-        if (cudaFuncSetAttribute(decode_attn_i8_split_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) != cudaSuccess) {
+        const auto kernel = turing ? prompt_attn_i8_kernel<true> : decode_attn_i8_split_kernel;
+        if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) != cudaSuccess) {
             cudaGetLastError();
             return false;
         }
@@ -2418,8 +2442,14 @@ bool qsa_decode_attn_split(const float* q, const QsaAttnPools& pools, const int3
     if ((uint64_t) (n_q * nsp * s.n_head * (HD + 2)) > scratch_floats) return false;   // the caller's scratch
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
     cudaStream_t st = (cudaStream_t) stream;
-    decode_attn_i8_split_kernel<<<dim3((unsigned) n_q, (unsigned) s.n_head_kv, (unsigned) nsp), THREADS, bytes, st>>>(
-        q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale_log2, scratch, (int) cap);
+    const dim3 grid((unsigned) n_q, (unsigned) s.n_head_kv, (unsigned) nsp);
+    if (turing) {
+        prompt_attn_i8_kernel<true><<<grid, THREADS, bytes, st>>>(
+            q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale_log2, scratch, (int) cap);
+    } else {
+        decode_attn_i8_split_kernel<<<grid, THREADS, bytes, st>>>(
+            q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale_log2, scratch, (int) cap);
+    }
     decode_attn_merge_kernel<<<dim3((unsigned) n_q, (unsigned) s.n_head), HD, 0, st>>>(scratch, (int) s.n_head, (int) nsp, attn);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {

@@ -137,6 +137,7 @@ auto &s_nmiss = *sycl::ext::oneapi::group_local_memory_for_overwrite<int>(
         *sycl::ext::oneapi::group_local_memory_for_overwrite<int[32]>(
             sycl::ext::oneapi::this_work_item::get_work_group<3>());
     const int epoch = m.ctl[0] + 1;
+    const int n = (int) m.n_slots;
     if (item_ct1.get_local_id(2) == 0) { s_nmiss = 0; s_lookups = 0; }
     /*
     DPCT1065: Consider replacing sycl::nd_item::barrier() with
@@ -161,9 +162,11 @@ auto &s_nmiss = *sycl::ext::oneapi::group_local_memory_for_overwrite<int>(
                        dpct::atomic_compare_exchange_strong<
                            sycl::access::address_space::generic_space>(
                            &m.page_table[b], -1, -2) == -1) {
-                m.miss_block[dpct::atomic_fetch_add<
-                    sycl::access::address_space::generic_space>(&s_nmiss, 1)] =
-                    b;
+                const int miss = dpct::atomic_fetch_add<
+                    sycl::access::address_space::generic_space>(&s_nmiss, 1);
+                if (miss < n) m.miss_block[miss] = b;
+                else dpct::atomic_compare_exchange_strong<
+                    sycl::access::address_space::generic_space>(&m.page_table[b], -2, -1);
             }
         }
     }
@@ -179,10 +182,12 @@ auto &s_nmiss = *sycl::ext::oneapi::group_local_memory_for_overwrite<int>(
     item_ct1.barrier();
     // 2. one victim per miss: a clock sweep from the hand. A slot this call uses (stamp == epoch) is never taken;
     //    a referenced one loses its bit as the hand passes it and is taken on the next pass.
-    const int need = s_nmiss, n = (int) m.n_slots;
+    const int need = s_nmiss < n ? s_nmiss : n;
     int hand = m.ctl[1], got = 0;
     for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
-        const int j = (int)(((long long)hand + item_ct1.get_local_id(2)) % n);
+        // Each sweep index wraps at most once because RT is at most n.
+        const unsigned index = (unsigned) hand + (unsigned) item_ct1.get_local_id(2);
+        const int j = (int) (index < (unsigned) n ? index : index - (unsigned) n);
         const bool mine = m.slot_stamp[j] == epoch;
         const bool cand = !mine && (m.slot_block[j] < 0 || m.slot_ref[j] == 0);
         int total = 0;
@@ -220,7 +225,8 @@ auto &s_nmiss = *sycl::ext::oneapi::group_local_memory_for_overwrite<int>(
             m.slot_ref[j] = 0;
         }
         got += total < want ? total : want;
-        hand = (int) (((long long) hand + cut) % n);
+        const unsigned next = (unsigned) hand + (unsigned) cut;
+        hand = (int) (next < (unsigned) n ? next : next - (unsigned) n);
         /*
         DPCT1118: SYCL group functions and algorithms must be encountered in
         converged control flow. You may need to adjust the code.
@@ -236,7 +242,7 @@ auto &s_nmiss = *sycl::ext::oneapi::group_local_memory_for_overwrite<int>(
     const int placed = got < need ? got : need;
     for (int k = item_ct1.get_local_id(2); k < need; k += RT) {
         const int b = m.miss_block[k];
-        if (k >= placed) { m.page_table[b] = -1; continue; }   // overflow: never happens with a legal n_slots
+        if (k >= placed) { m.page_table[b] = -1; continue; }
         const int sl = m.miss_slot[k];
         const int old = m.slot_block[sl];
         if (old >= 0) m.page_table[old] = -1;
@@ -249,7 +255,7 @@ auto &s_nmiss = *sycl::ext::oneapi::group_local_memory_for_overwrite<int>(
         m.ctl[0] = epoch;
         m.ctl[1] = hand;
         m.ctl[2] = placed;
-        if (placed < need) m.ctl[3] = 1;
+        if (placed < s_nmiss) m.ctl[3] = 1;
         unsigned long long* c = reinterpret_cast<unsigned long long*>(m.ctl + 4);
         c[0] += (unsigned long long) placed;
         c[1] += (unsigned long long) s_lookups;
@@ -344,8 +350,7 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
         std::exit(1);
     }
     // one sweep step looks at RT consecutive slots `(hand + thread) % n_slots`; with fewer slots than RT two
-    // threads see the same slot and may both take it for two different misses.  The engine never streams with fewer
-    // than qsa_kv_resident_min() / page_size = 5,120 slots, so this is a guard, not a limit.
+    // threads see the same slot and may both take it for two different misses.
     if (m.n_slots < RT) {
         std::fprintf(stderr, "kv_stream: %lld slots is fewer than the resolve block (%d): the clock sweep would take a "
                              "slot twice\n", (long long) m.n_slots, RT);

@@ -1,5 +1,5 @@
-// src/core/nv_defaults_test.cpp - the NVIDIA per-architecture default tables (no GPU needed): the sm_121 (GB10, DGX Spark) table, its
-// two off switches, and that no other card's table changed.
+// src/core/nv_defaults_test.cpp - the NVIDIA per-architecture default tables (no GPU needed): the sm_75 (Turing) and sm_121
+// (GB10, DGX Spark) tables, their off switches, and that no other card's table changed.
 #include "strata/core/nv_chunk.hpp"
 #include "strata/core/nv_defaults.hpp"
 
@@ -36,6 +36,10 @@ int main() {
     unset("STRATA_SM121_PERF");
     unset("STRATA_SM86_PERF");
     unset("STRATA_SM60_PERF");
+    unset("STRATA_SM75_PERF");
+    unset("STRATA_SM75_MAX");
+    unset("STRATA_EXPDEC");
+    unset("STRATA_QSA_ROWS");
     unset("STRATA_EMULATE_CC");
     // GB10 (12.1): the five measured switches, and nothing else
     {
@@ -55,11 +59,45 @@ int main() {
     put("STRATA_SM121_PERF", "1");
     CHECK(nv_default_env(12, 1, false).size() == 5);
     unset("STRATA_SM121_PERF");
+    // sm_75 (Turing): the bitwise kernel series plus the two exact switches measured on a 2080 Ti
+    {
+        const auto t = nv_default_env(7, 5, false);
+        CHECK(t.size() == 3);
+        CHECK(find(t, "STRATA_SM75_PERF") && *find(t, "STRATA_SM75_PERF") == "1");
+        CHECK(find(t, "STRATA_EXPDEC") && *find(t, "STRATA_EXPDEC") == "1");
+        CHECK(find(t, "STRATA_QSA_ROWS") && *find(t, "STRATA_QSA_ROWS") == "1");
+    }
+    // STRATA_SM75_MAX=1 adds the eight exact extras; =0 keeps the base; the base off switch wins
+    put("STRATA_SM75_MAX", "1");
+    {
+        const auto t = nv_default_env(7, 5, false);
+        CHECK(t.size() == 11);
+        CHECK(find(t, "STRATA_ADAPT_NOWAIT") && *find(t, "STRATA_ADAPT_NOWAIT") == "1");
+        CHECK(find(t, "STRATA_ADAPT_LAG") && *find(t, "STRATA_ADAPT_LAG") == "2");
+        CHECK(find(t, "STRATA_ATTN_DAILY") && *find(t, "STRATA_ATTN_DAILY") == "1");
+        CHECK(find(t, "STRATA_SIDE_MIXER") && *find(t, "STRATA_SIDE_MIXER") == "2");
+        CHECK(find(t, "STRATA_B6_MMVQ_ROWS") && *find(t, "STRATA_B6_MMVQ_ROWS") == "1");
+        CHECK(find(t, "STRATA_GU_SWIGLU") && *find(t, "STRATA_GU_SWIGLU") == "1");
+        CHECK(find(t, "STRATA_NO_MMVQ_ROWS2") && *find(t, "STRATA_NO_MMVQ_ROWS2") == "1");
+        CHECK(find(t, "STRATA_CPU_IQ_ALL_EXACT1") && *find(t, "STRATA_CPU_IQ_ALL_EXACT1") == "1");
+    }
+    CHECK(nv_default_env(7, 5, true).empty());   // STRATA_DEFAULTS=026 leaves the extras out too
+    put("STRATA_SM75_MAX", "0");
+    CHECK(nv_default_env(7, 5, false).size() == 3);
+    put("STRATA_SM75_PERF", "0");
+    put("STRATA_SM75_MAX", "1");
+    CHECK(nv_default_env(7, 5, false).empty());
+    put("STRATA_SM75_PERF", "1");
+    put("STRATA_SM75_MAX", "0");
+    CHECK(nv_default_env(7, 5, false).size() == 3);
+    unset("STRATA_SM75_PERF");
+    unset("STRATA_SM75_MAX");
+    // newer than 0.2.6: STRATA_DEFAULTS=026 empties it
     // the other cards: sm_120 (RTX 50) and sm_100 get nothing from this file; the sm_86 / sm_60 tables are unchanged by the flag
     CHECK(nv_default_env(12, 0, false).empty());
     CHECK(nv_default_env(10, 0, false).empty());
     CHECK(nv_default_env(8, 9, false).empty());
-    CHECK(nv_default_env(7, 5, false).empty());
+    CHECK(nv_default_env(7, 0, false).empty());   // Volta (V100) has no table here
     {
         const auto a = nv_default_env(8, 6, false), b = nv_default_env(8, 6, true);
         CHECK(!a.empty() && a == b);               // STRATA_DEFAULTS=026 does not touch the 2026-10 sm_86 table
@@ -94,9 +132,12 @@ int main() {
     CHECK(!nv_chunk_card_ok(7) && !nv_chunk_card_ok(6) && nv_chunk_card_ok(8) && nv_chunk_card_ok(12));   // Volta / Turing / Pascal keep 8192
     CHECK(nv_chunk_step_down(32768) == 16384 && nv_chunk_step_down(16384) == 8192 && nv_chunk_step_down(8192) == 8192);
     // the one-argument form reads STRATA_DEFAULTS
+    put("STRATA_SM75_MAX", "1");
     put("STRATA_DEFAULTS", "026");
     CHECK(nv_default_env(12, 1).empty());
+    CHECK(nv_default_env(7, 5).empty());
     unset("STRATA_DEFAULTS");
+    unset("STRATA_SM75_MAX");
     if (fails == 0) std::printf("nv_defaults_test: ok\n");
     return fails == 0 ? 0 : 1;
 }

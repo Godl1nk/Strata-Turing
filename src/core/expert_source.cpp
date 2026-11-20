@@ -1603,6 +1603,9 @@ void FileExpertSource::close() {
     xstage_blob_ = 0;
     override_.clear();
     staged_.clear();
+    soft_in_.clear();
+    soft_dev_.clear();
+    xstage_dev_ = nullptr;
     exchange_storage_.clear();
     exchanges_ = 0;
     file_reads_.store(0);
@@ -4277,7 +4280,7 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err, int64_t bo
                           complement_host_ && complement_device_ && complement_bytes_ > 0;
     const size_t total = eligible ? (size_t) rotate_total : (size_t) n * (size_t) blob;
     void* p = nullptr;
-    if (cudaHostAlloc(&p, total, eligible ? cudaHostAllocMapped : cudaHostAllocDefault) == cudaSuccess && p != nullptr) {
+    if (cudaHostAlloc(&p, total, eligible ? (cudaHostAllocMapped | cudaHostAllocPortable) : cudaHostAllocPortable) == cudaSuccess && p != nullptr) {
         xstage_pinned_ = true;
     } else {
         (void) cudaGetLastError();
@@ -4340,8 +4343,19 @@ bool FileExpertSource::stage_exchange(int64_t layer, int64_t in, int64_t out, in
 
 bool FileExpertSource::soft_commit_exchanges() {
     if (staged_.empty()) return true;
-    if (exchange_storage_.active() || !xstage_pinned_ || xstage_ == nullptr || !complement_pinned_ || complement_device_ == nullptr)
+    if (!xstage_pinned_ || xstage_ == nullptr || !complement_pinned_ || complement_device_ == nullptr)
         return false;
+    if (exchange_storage_.active()) {
+        if (soft_in_.empty()) soft_in_.assign((size_t) blobs_, SIZE_MAX);
+        if (soft_dev_.empty()) soft_dev_.assign((size_t) blobs_, nullptr);
+        for (const Exchange& x : staged_) {
+            const auto v = exchange_storage_.spare((size_t) x.q, (size_t) x.bytes);
+            if (v.host == nullptr || v.device == nullptr || override_.empty() || override_[x.out] != v.host) return false;
+            soft_in_[x.out] = x.in;
+            soft_dev_[x.out] = v.device;
+        }
+        return true;
+    }
     if (xstage_dev_ == nullptr) {
         void* d = nullptr;
         if (cudaHostGetDevicePointer(&d, xstage_, 0) != cudaSuccess || d == nullptr) { (void) cudaGetLastError(); return false; }
@@ -4367,8 +4381,10 @@ void FileExpertSource::fs_hold_staged(bool hold) {
 int64_t FileExpertSource::commit_exchanges() {
     int64_t n = 0;
     fs_hold_staged(true);   // #2134: both experts' bytes move (in's place takes out's bytes, out leaves its buffer)
-    for (const Exchange& x : staged_)
+    for (const Exchange& x : staged_) {
         if (!soft_in_.empty()) soft_in_[x.out] = SIZE_MAX;
+        if (!soft_dev_.empty()) soft_dev_[x.out] = nullptr;
+    }
     for (const Exchange& x : staged_) {
         const uint8_t* src = override_[x.out];
         if (exchange_storage_.active()) {
@@ -4705,7 +4721,9 @@ bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
     if (!complement_ready_ || !complement_pinned_ || complement_host_ == nullptr || layer < 0 || expert < 0 ||
         layer >= n_layers_ || expert >= n_expert_) return false;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
-    if (exchange_storage_.active()) return exchange_storage_.resident(index).host != nullptr;
+    if (exchange_storage_.active())
+        return exchange_storage_.resident(index).host != nullptr ||
+               (!soft_in_.empty() && soft_in_[index] != SIZE_MAX);
     // soft_commit_exchanges: a staged `out` is judged by the place it will take (`in`'s), as after the commit
     const size_t at_index = !soft_in_.empty() && soft_in_[index] != SIZE_MAX ? soft_in_[index] : index;
     if (at_index >= complement_offsets_.size() || complement_offsets_[at_index] == kNoComplement) return false;
@@ -4717,7 +4735,10 @@ bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
 const uint8_t* FileExpertSource::device_alias(int64_t layer, int64_t expert) const {
     if (!pinned(layer, expert) || complement_device_ == nullptr) return nullptr;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
-    if (exchange_storage_.active()) return exchange_storage_.resident(index).device;
+    if (exchange_storage_.active()) {
+        if (!soft_dev_.empty() && soft_dev_[index] != nullptr) return soft_dev_[index];
+        return exchange_storage_.resident(index).device;
+    }
     if (!soft_in_.empty() && soft_in_[index] != SIZE_MAX)   // soft_commit_exchanges: out is read from its exchange buffer
         return override_.empty() || override_[index] == nullptr || xstage_dev_ == nullptr
                    ? nullptr : xstage_dev_ + (size_t) (override_[index] - xstage_);
@@ -4938,6 +4959,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     // Distinct experts in routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
     const int64_t n = n_tok * k;
     int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe
+    int32_t peer_staged_expert = -1;
+    const uint8_t* peer_staged_blob = nullptr;
     if (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {
         int64_t distinct[kMaxWindowEntries], first_of[kMaxWindowEntries];
         int nd = 0, nmiss = 0;
@@ -5093,6 +5116,27 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 }
             ++d.pcie_experts;
         }
+        // Leave the primary plan intact. On layers with CPU work to overlap, send one remaining
+        // pinned miss to the peer copy stream. Prefer an expert that serves several rows.
+        if (fetches > 0 && nmiss - fetches >= 5 && d.peer && d.peer->can_stage() && d.remote_count == 0) {
+            int rows[kMaxWindowEntries] = {};
+            for (int64_t i = 0; i < n; ++i)
+                if (kind[i] == -1) ++rows[first_of[i]];
+            int best = 1;
+            for (int q = 0; q < nd; ++q) {
+                const int64_t i = distinct[q];
+                const int32_t e = ids[i];
+                if (rows[i] <= best || e < 0 || e >= d.n_expert || !d.src->pinned(d.layers, e)) continue;
+                if (const uint8_t* blob = d.src->blob(d.layers, e)) {
+                    best = rows[i];
+                    peer_staged_expert = e;
+                    peer_staged_blob = blob;
+                }
+            }
+            if (peer_staged_blob)
+                for (int64_t i = 0; i < n; ++i)
+                    if (ids[i] == peer_staged_expert) kind[i] = 2;
+        }
         if (d.fetch_admit > 0 && P.dst2 != nullptr)
             for (int q = 0; q < fetches; ++q) P.dst2[q] = 0;   // staging
         if (fetch_on && fetches > 0 && (size_t) d.layers < d.fetch_avail.size()) d.fetch_avail[(size_t) d.layers] = 1;
@@ -5155,7 +5199,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     }
     if (d.peer != nullptr) {                 // multi-GPU: start the second GPU's share before the CPU's own work
         std::string perr;
-        if (!d.peer->launch(d.layers, x_f, ids, n_tok, k, kind, perr, out)) {
+        if (!d.peer->launch(d.layers, x_f, ids, n_tok, k, kind, perr, out, peer_staged_expert, peer_staged_blob)) {
             std::fprintf(stderr, "strata: %s (layer %lld)\n", perr.c_str(), (long long) d.layers);
             d.failed = true;
             d.fail = "the peer GPU's experts could not be launched";
@@ -5188,6 +5232,24 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         if (!published) ++d.stale_x;
     }
     const auto c1 = std::chrono::steady_clock::now();
+    // Benchmark the incremental CPU weight reads of each prefix of a verify window.
+    // kind has the final CPU / GPU assignment, including the PCIe plan and helper claims.
+    static std::FILE* const cpu_prefix_dump = [] {
+        const char* path = std::getenv("STRATA_CPU_PREFIX_DUMP");
+        return path && *path ? std::fopen(path, "a") : nullptr;
+    }();
+    if (cpu_prefix_dump != nullptr) {
+        int newly_seen[kMaxWindowEntries] = {};
+        for (int64_t i = 0; i < n; ++i) {
+            if (kind[i] != -1 || ids[i] < 0 || ids[i] >= d.n_expert) continue;
+            int64_t j = 0;
+            while (j < i && (kind[j] != -1 || ids[j] != ids[i])) ++j;
+            if (j == i) ++newly_seen[i / k];
+        }
+        std::fprintf(cpu_prefix_dump, "%lld %lld", (long long) d.layers, (long long) n_tok);
+        for (int64_t t = 0; t < n_tok; ++t) std::fprintf(cpu_prefix_dump, " %d", newly_seen[t]);
+        std::fputc('\n', cpu_prefix_dump);
+    }
     if (any_cpu) {
         // #578 --remote-expert-opt: a token whose experts all run on a GPU (CUDA0 or a helper) needs no CPU activation
         const bool ep = d.remote_count > 0 && d.remote[0]->optimized_decode();

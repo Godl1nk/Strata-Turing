@@ -116,7 +116,8 @@ int main() {
     for (auto pair : {std::pair{40, 40}, {40, 20}, {40, 42}, {22, 40}, {23, 40}})
         if (!check_format(pair.first, pair.second, 64)) return 1;
     // STRATA_KQ256 selects grouped Q4_K/Q5_1/Q8_0 kernels only when their target arithmetic matches.
-    if (!check_format(12, 7, 64) || !check_format(12, 8, 64)) return 1;
+    // (8, 8) is the Q8_0 pack: its gate/up rows take the grouped kernel too.
+    if (!check_format(12, 7, 64) || !check_format(12, 8, 64) || !check_format(8, 8, 64)) return 1;
     // 0.2 adds Trellis formats and folded expert inputs. Exercise both their
     // production singleton dispatch and every grouped width through the new API.
     for (int gu : {144, 145, 146})

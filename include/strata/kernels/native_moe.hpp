@@ -23,6 +23,12 @@ bool native_moe_combine_hits_supported(const float* parts, const float* shared, 
 void native_moe_combine_multi_hits_added(const float* parts, const float* hits, const int32_t* dst, const int32_t* count,
                                          const float* weights, const float* shared, float* output, int64_t n_embd, int64_t k,
                                          int n_tok, void* stream);
+/// STRATA_COMBINE_DIRECT=1: fuse copy_rows_from_mapped + moe_hit_add + combine into one launch.
+/// Hit rows in dst[0, *count) are read from `hits` as `0.0f + hit` (matching zeroed parts + moe_hit_add);
+/// all other rows (CPU + peer) are read directly from mapped host memory `ymiss`.
+void native_moe_combine_multi_mapped(const float* ymiss, const float* hits, const int32_t* dst, const int32_t* count,
+                                     const float* weights, const float* shared, float* output, int64_t n_embd, int64_t k,
+                                     int n_tok, void* stream);
 void native_moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output,
                               int64_t n_embd, int64_t k, int n_tok, void* stream);
 /// STRATA_VERIFY_RESIDENT: the same, reading every part as `0.0f + hit[i]` - bitwise what a zeroed part row plus

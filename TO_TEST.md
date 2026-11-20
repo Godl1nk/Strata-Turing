@@ -1,0 +1,1176 @@
+# TO_TEST — the 2x RTX 2080 Ti 22 GB NVLink rig
+
+Working plan for the uncommitted changes in this tree (updated 2026-11-11, on upstream 0.2.13 / engine 0.1.59,
+commit dbb2d168 + the local sm_75 change set). Nothing here is measured on sm_75 yet
+unless marked passed. When the rig is reachable, work top to bottom: correctness gates before speed, and the
+two default changes (sections 1-2) decide whether they stay defaults or become opt-in before any PR
+(CONTRIBUTING: a default changes only where it was measured faster).
+
+Rig confirmed by owner: one Xeon E5-2696 v3 (all-core turbo, 40/40 undervolt), Huananzhi X99 TF Gaming,
+4x 32 GB DDR3-1866, CachyOS, 2x RTX 2080 Ti 22 GB (modded) with an NVLink bridge. RAM has not arrived.
+Model: Qwen3.8-Flash-Next, Unsloth Q8_0 pack (~188 GB), resident expert complement, int8 KV.
+
+## 0. Build and boot checks
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON \
+      -DCMAKE_CUDA_ARCHITECTURES=75 -DSTRATA_BUILD_TESTS=ON
+cmake --build build -j
+```
+
+Upstream now bundles ggml in `third_party/strata-ggml`; the default build needs no llama.cpp checkout.
+Build on the Xeon, or add `-DSTRATA_PORTABLE=ON` when building on a newer CPU for it.
+
+- `nvidia-smi topo -m` — the two cards show NVLink (NV#), not PCIe, between them.
+- Both cards report compute capability 7.5 and ~22 GiB (the pipeline default needs >= 18 GiB each).
+- `lscpu`, `numactl --hardware` and the memory inventory — record actual cores, nodes and RAM speed. This is
+  a single-socket system. Confirm four memory channels and each card's negotiated PCIe width under load.
+- Serve baseline: `--kv int8 --max-context 32768 --vram-reserve-mib 1000 --prefill auto`, layer split,
+  one request slot. Setup can choose `--resident-budget-gib 104` for 128 GiB Q8; this can hold the full CPU
+  complement after excluding both GPU caches. Check the actual resident and file-read logs before changing it
+  to `--resident-experts`. Use a draft model + `--spec 2` for the pipeline tests.
+- For the full-expert Q8 reference, set `STRATA_ROUTE_TAIL_SKIP=0`. Budget-mode setup otherwise retains
+  route-tail skipping, which omits some low-ranked expert work and changes answers (docs/QUANTS.md).
+
+## Method (every A/B below)
+
+- 5+ interleaved pairs, a fresh engine per arm; report medians and per-pair deltas. Match expert-cache slots
+  for kernel comparisons. For capacity tests such as trimming, record each arm's actual slots and cache hits.
+- Use the same prompt set in each arm, with a fresh engine or empty prompt cache. Record expert-cache hits
+  and accepted draft tokens so different CPU work or drafting acceptance can explain timing changes.
+- In-server timers (`STRATA_DECODE_TIMING=1`, `STRATA_PREFILL_TIMING=1`) over wall clock; nsys only to diagnose.
+- Confirm the change is live from its startup log line BEFORE recording numbers (listed per section).
+- Identity gate for anything called exact: 10 fixed prompts, greedy, fixed flags, token-for-token identical
+  with the switch on and off, plus a 4K and a 20K prompt (the maintainers' "10 prompts + exact_pp 4K/20K"
+  gate). Any difference = a bug, stop and bisect.
+- Log every run: date, git rev, full flags, pack, context length, tok/s. Keep passed / failed / not-run apart.
+
+## 1. sm_75 base table — DEFAULT CHANGE, verify first
+
+Files: src/core/nv_defaults.cpp, nv_defaults_test.cpp, include/strata/core/nv_defaults.hpp,
+sm75_series.hpp, tc_sm75.hpp; docs DETAILS.md / OLDER_GPUS.md.
+
+On a rig whose visible cards are all 7.5 the engine now sets `STRATA_SM75_PERF=1` (the bitwise Turing
+kernel series), `STRATA_EXPDEC=1`, `STRATA_QSA_ROWS=1` at startup. Stands on the authors' 2080 Ti / CMP 50HX
+measurements, not ours.
+
+- Log line: `strata: sm_75 (Turing): 3 exact speed switches on by default (STRATA_SM75_PERF=0 turns them off, as does STRATA_DEFAULTS=026...)`.
+- `ctest -R nv_defaults_test` — passed locally already (no GPU needed).
+- Identity gate: default vs `STRATA_SM75_PERF=0` (10 prompts + 4K/20K). Must be identical.
+- A/B decode + prompt: default vs `STRATA_SM75_PERF=0`. If the stack wins, drop-one `STRATA_EXPDEC=0` and
+  `STRATA_QSA_ROWS=0` to confirm each pays on this box.
+- Decision: keep the default only if faster here; otherwise make the table opt-in before a PR.
+
+## 2. Two-card pipeline — DEFAULT CHANGE, unmeasured schedule
+
+File: src/program/generate.cpp (`sm75_pipeline_default_on`); docs MULTI_GPU.md / DETAILS.md.
+
+Exactly two sm_75 cards with >= 18 GiB each + `--serve` + draft + `--spec 2+` + layer split now get
+`--pipeline-windows 2` with the drafter on card 0 by default. Not a bitwise switch (a schedule); answers
+stay the serial loop's up to CPU rounding. NOT measured on sm_75.
+
+- Log line: `--pipeline-windows 2 is on by default for a layer split of 2 stages (two sm_75 cards with 18 GiB or more each)`.
+- A/B: default vs `STRATA_SM75_PIPELINE=0` (same as `--pipeline-windows 0`). Decode tok/s, 5+ pairs.
+- Also compare `STRATA_MTP_STAGE0=0` and `=1` with explicit `--pipeline-windows 2` in both arms. Otherwise
+  `=0` raises the automatic pipeline threshold to three stages and silently changes two things at once.
+- Watch: it disables itself with `--peer-device`, remote helpers, `--adapt-async`, and an explicit `--draft dflash2`
+  without mtp fallback (upstream 0.2.12 rule — use `--draft mtp` for the cleanest pipeline A/B); `--batch` blocks it
+  unless `STRATA_PW_WITH_BATCH=1`. Note which config you measured.
+- Decision: if it does not pay, flip the default to opt-in (`STRATA_SM75_PIPELINE=1`) before any PR.
+
+## 3. STRATA_SM75_MAX=1 — eight exact extras, opt-in
+
+File: src/core/nv_defaults.cpp. Sets: `ADAPT_NOWAIT=1`, `ADAPT_LAG=2`, `ATTN_DAILY=1`, `SIDE_MIXER=2`,
+`B6_MMVQ_ROWS=1`, `GU_SWIGLU=1`, `NO_MMVQ_ROWS2=1`, `CPU_IQ_ALL_EXACT1=1`. All bitwise on the cards where
+they were measured; Turing speed unknown.
+
+- Log line lists all eight names after the base three.
+- Identity gate: MAX=1 vs unset — must be identical.
+- A/B decode: MAX=1 vs unset (base table on in both). Then drop-one for any suspect:
+  - `ADAPT_LAG=2` / `ADAPT_NOWAIT`: +7.9% on a DDR3 E5-2673 v3 + PCIe 3.0 x8 box (#906).
+    Adaptive lag applies to serial decode; pipeline windows, batching and the peer tier bypass it.
+    Do not combine with `STRATA_ADAPT_OVERLAP=1` (if tried: LAG=1, NOWAIT=0).
+  - `CPU_IQ_ALL_EXACT1`: applies to selected i-quant formats on AVX2 CPUs without AVX-512. It does nothing
+    for this Q8_0 expert pack (type 8), so do not expect its activation line or count it as a Q8 speedup.
+  - `NO_MMVQ_ROWS2`: dense Q8_0 GEMVs one row/block (+1-4% on an A4000). `q8_gemv_bench` gives the kernel-level number.
+  - `GU_SWIGLU`: fused gate/up+SwiGLU+q8_1 launch (sm_86 drop-one -0.8/-1.4). Applies to the split formats
+    at n_embd 2560 with 80 dots/row.
+- Decision: MAX stays opt-in regardless; write down which extras paid so a future default table can use them.
+
+## 4. STRATA_GDN_KEYHEAD=2 — prompt DeltaNet recurrence on Turing, opt-in
+
+Files: src/prefill/kernels.cu (`gdn_keyhead_ok`), gdn_rec_parity.cu; docs DETAILS.md / OLDER_GPUS.md.
+
+The key-head kernel (3 value heads/thread, 2 barriers/token, 64 blocks) already runs on sm_80+ where its
+64 blocks fit; `=2` allows sm_75 with plain copies (no cp.async). Occupancy gate stays (per_sm x sms >= 64;
+a 2080 Ti has 68 SMs). Same bits. 1.28-1.57x on the recurrence on sm_80+ cards; Turing unmeasured.
+
+- `build/gdn_rec_parity` — bit-for-bit vs the pipelined kernel (run FIRST).
+- `build/gdn_rec_parity --bench` — the kernel A/B on this card.
+- Engine A/B: prompt 4K / 20K / 128K tok/s, `STRATA_GDN_KEYHEAD=2` vs unset (`=0` forces the old kernel
+  everywhere as a third arm if needed).
+- Decision: if it pays, the parked FlashQLA-SM70-SM75 step 2 (subgroup port, STRATA_GDN_SUBGROUP) becomes
+  worth implementing; if not, drop that idea.
+
+## 5. STRATA_KQ256=1 on the Q8_0 pack — CPU expert rows, opt-in
+
+Files: src/kernels/cpu/native_expert.cpp (gate/up dispatch now covers type 8), kq_avx2.cpp (unchanged),
+native_expert_parity.cpp, native_arithmetic_parity.cpp; docs QUANTS.md.
+
+- `ctest -R native_arithmetic_parity` — 8/8 passed locally (4,948,992 bitwise comparisons each), including
+  the new (8,8) format and the KQ256=1 variant. Re-run on the rig's Xeons.
+- `build/native_expert_parity --synthetic q8_0/q8_0` — gate AND down rows bit-for-bit vs ggml's dot for
+  1..8 tokens, plus the 4-token timing print (new gate coverage; compile-checked locally, not run).
+- Engine A/B on the Q8_0 pack: `STRATA_KQ256=1` vs unset, decode and prompt. Expectation: Q4_K was neutral
+  in-engine (~1.4 tokens/group); the QUANTS.md table shows the old Xeons at 64% of RAM bandwidth at 3
+  tokens/expert on Q8_0, so verify windows and prompt are where this can pay. `kq_cpu_bench` isolates it.
+- Run the identity gate with the Xeon's AVX2/FMA build before timing.
+
+## 6. Resident mode + memory layout — verify
+
+- `--resident-experts` on the layer split: startup/runtime log must show expert blob reads from the file
+  = 0 after warmup. The layer split excludes both caches from the RAM copy and saves evictions back over
+  each card's host link. The Q8 experts total 119.5 GiB before cache exclusions. Actual RSS also includes
+  buffers and backups of cache slots borrowed for prefill; measure it rather than assume 95-99 GB.
+- The Q8 n-gram/PLE table is 50.7 GiB (54.4 GB), read from SSD for this baseline. The old 28.8 GB figure
+  belongs to the IQ4_NL table. Record PLE I/O separately from expert file reads.
+- Large prefill chunks can borrow GPU expert slots whose RAM backups exceed the budget. Check long-prompt
+  expert file reads as well as decode. Start with `--prefill auto` and inspect lend-region warnings.
+- Sweep `--adapt-swaps` only if swap timing is significant. More swaps also consume DDR3 and PCIe bandwidth.
+- Start at 32K context, then repeat the winning configuration at the context actually needed. Read per-card
+  KV/state allocations from logs; the layer split reserves session state on each card.
+- Use CPU-pool timing, expert hit rates and measured RAM bandwidth to identify the bottleneck.
+
+## 7. --peer-device 1 vs layer split — where NVLink actually matters
+
+- The peer tier can overlap its expert computation with CPU work. Its prompt path uses P2P when the startup
+  probe passes; decode currently uses host activation/output buffers (`src/core/peer_experts.cpp`).
+- `STRATA_PEER_RESIDENT=1` now excludes the peer's cache from the RAM complement. The shared eviction helper
+  copies old peer weights back before refill, uses separate primary/peer exchange ranges, and commits after
+  both tiers finish. Peer-only rounds also commit. The primary's prompt loan remains represented in RAM.
+  Default off. Compare unset versus `1` with `--peer-device 1 --resident-experts`; no layer split or helpers.
+- Include `STRATA_ADAPT_NOWAIT=1` and `STRATA_ADAPT_OVERLAP=1 STRATA_ADAPT_OVERLAP_RESIDENT=1` correctness
+  runs, and both values of `STRATA_EXCHANGE_ROTATE`. Verify cold starts, repeated prompts, peer-only swaps,
+  full and bounded RAM budgets, long prompts borrowing primary slots, and zero peer swaps. These are
+  hardware test requirements, not completed model runs. Record actual exchange-buffer RAM as well as RSS.
+- Synthetic checks: `file_expert_source_test --resident-gpu` exercises two caches on one GPU;
+  `file_expert_source_test --peer-gpu` exercises the actual peer on two GPUs (exit 77 if unavailable).
+  Each covers full/bounded RAM, pinned/pageable storage, rotation, isolated exchange ranges, repeated
+  evictions, peer-only rounds, prompt backups, overlap aliases, and exact uploaded/evicted bytes.
+- A/B against the split only after the memory check. Record actual cache capacity, expert file reads and
+  NVLink traffic separately for prompt and decode. On-rig behavior remains unverified.
+- Note: peer mode disables the pipeline default (section 2) — compare against the split's best config.
+
+## First rig results — 2026-11-13
+
+CachyOS, CUDA 13.4, GCC 15, sm_75 build of dbb2d168 plus local changes. Two RTX 2080 Ti cards reported
+22528 MiB each and NV2. All 12 targeted CTest checks passed, including the physical peer exchange test
+after its fixture assigned distinct usage scores to the two candidate eviction slots.
+
+One fresh process per mode, 32K capacity, int8 KV, 104 GiB expert RAM budget, auto prefill, full routing
+(`STRATA_ROUTE_TAIL_SKIP=0`), and the same 20-token Fibonacci prompt with 128 greedy output tokens.
+Q8 experts were read in place from the six Unsloth shards. The engine used `--spec 2` with no MTP pack.
+
+| Mode | Decode tok/s | Expert RAM copy | Time to READY | Expert blobs read from file during request |
+| --- | ---: | ---: | ---: | ---: |
+| Layer split (24/24) | 21.0 | 98.49 GiB | 215.39 s | 0 |
+| Peer, resident exclusion off | 14.8 | 104.00 GiB | 213.92 s | 70 |
+| Peer, resident exclusion on | 14.9 | 88.15 GiB | 154.88 s | 0 |
+
+Both peer runs used 3042 primary slots and 4166 peer slots. With exclusion on, all 755 primary prompt
+loan backups fit in RAM; with exclusion off, zero fit. These are engine RAM-copy figures, excluding
+exchange buffers and the rest of process memory. Peer prefill fell back to the primary GPU because the
+peer's prefill buffers did not fit. The adaptive peer runs differed at the third greedy token. A follow-up
+with `--adapt-every 0 --pcie-frac 0 --peer-prefill-rows 0` and `STRATA_PREFILL_CPU_SHARE=0` matched all
+128 greedy output token IDs between the peer modes. That combined control does not isolate which setting
+caused the earlier difference. Long-prompt speed, repeatability, and the full identity gate remain open.
+Raw logs are in `/home/ubuntu/models/LLAMA-CPP/Strata-turing-test` on the rig.
+
+Peer prefill fit test: one fresh process per mode on the same rig and model, peer residency on,
+1000 MiB peer reserve, auto prefill, a 3920-token repeated-text prompt and 32 greedy output tokens.
+With the original allocation, peer prefill declined and the prompt took 17.24 s. Retrying with cached
+experts only took 8.12 s. The final opt-in `STRATA_PF_PEER_FIT=1` eight-slot retry took 5.52 s, left
+216 MiB free on the peer at setup, and processed about 16056 expert rows per layer on GPU 1.
+All three output token streams matched. Decode took 2.54–2.56 s. One run per mode, with no repeated
+or long-context sweep. Logs: `nofit-peer-on`, `fit-peer-on`, and `ring-peer-on`.
+
+Target follow-up, same 3920-token prompt and 32 output tokens: a 16-slot peer ring with 50% streaming
+gave 661 prefill and 12.5 decode tok/s, with the same output IDs as the 8-slot/35% run.
+An 8-slot ring with 50% streaming gave 628 prefill tok/s. A trimmed 24/24 layer split gave 460 prefill
+and 17.5 decode tok/s and fit 6876 experts in VRAM. Each is one run.
+The 8-slot/35% prefill timeline still attributed 2.63 s to waiting for copies. The 1000 tok/s target
+allows 3.92 s for the entire request's prefill, about 1.60 s less than this run took.
+
+Official MTP tensors were fetched from the pinned checkpoint, verified and packed into Q2_0 for the
+drafter. The target model remained Q8_0. Same 20-token coding prompt, 32K capacity, 24/24 trimmed split,
+`--spec 4`, up to 256 generated tokens. Serial MTP produced 245 tokens at 28.2 tok/s and 3.60 tokens/window.
+Pipeline windows 2 with the drafter on GPU 0 produced 256 tokens at 30.3 tok/s and 2.94 tokens/window.
+The pipeline kept 30 speculative windows and rolled back 39. The runs diverged at generated token 3
+and had different stopping points and VRAM cache sizes, so this does not isolate the pipeline gain.
+Logs: `goal-mtp-0` and `goal-mtp-2`.
+
+vLLM 2080 Ti Definitive Edition comparison: its NVLink tensor parallelism and SM75 FlashQLA path
+target a GPU-resident dense model. On this Q8 Flash-Next run, the GDN timing bucket was 190 ms and
+expert copy wait was 2633 ms, so prefill work focused on the transfer schedule.
+`STRATA_PF_PEER_ROUTED=1` skipped 1970 of 6234 planned peer copies, reaching 716 prefill tok/s.
+With `STRATA_PREFILL_ROUTED_STREAM=1` also enabled, the primary skipped another 2266 of 11580 planned
+copies. The same prompt took 4.50 s (871 prefill tok/s), down from 5.52 s (710 tok/s), with all 32
+output IDs matching and 12.7 decode tok/s. One run per configuration. Linux CUDA sm_75 build and
+`routed_stream_test` passed. Logs: `peer-route-peer-on` and `both-route-peer-on`.
+
+On the same MTP prompt, Q8 multi-token AVX2 (`STRATA_KQ256=1`) gave 30.5 decode tok/s with the default
+0.20 gate. Enabling the 0.80 threshold also requires `STRATA_PIPELINE_DEBUG=1`. That run rolled back
+6 rather than 38 windows but reached 28.8 tok/s and stopped at a different token count. These runs
+do not establish an AVX2 or gate speedup. Engine logs confirm the existing EXPDEC fast path falls
+back on both Q8 gate/up and Q8 down. Logs: `gate-kq-2` and `gate80-2`.
+
+NVLink follow-up: `nvidia-smi topo -p2p n` reported OK both ways. The 871 tok/s peer prompt run used P2P
+and spent 1588 ms waiting for expert copies on the primary timeline. Reducing the primary routed-copy
+depth to eight gave 855 tok/s and matching tokens. That run passed `auto:4096`, which the parser rounded
+to 8192. Explicit `--prefill 4096` fit the full 48-slot peer ring but ran at 284.5 tok/s with matching
+tokens. Its longer timeline fell largely in dense work buckets, so the measurements do not establish
+that ring size caused the regression. Logs: `nv-fit-peer-on` and `nv-explicit-peer-on`.
+
+Decode follow-up: `--spec 3 --pcie-frac 0.50` with MTP and two pipeline windows reached 22.1 tok/s.
+The verify GPU-reach wait was 70.96 ms/window, up from 28.39 ms in the spec-4 baseline. Same-layer
+peer MTP at spec 4 reached 23.3 tok/s and spent 60.61 ms/window in adaptive wait and join.
+Both are single runs. Logs: `nv-decode-2` and `nv-peer-mtp-peer-on`.
+
+Peer decode timing now logs rows, layer launches, host submission time and remaining wait under
+`STRATA_DECODE_TIMING=1`. On the instrumented MTP run, GPU 1 did 42939 rows in 3777 layer launches.
+Submission took 2.26 ms/window and the wait after CPU work was 0.45 ms/window. Adaptation wait plus
+join was 61.00 ms/window. Output counters matched the uninstrumented run and decode was 23.1 tok/s.
+The Linux CUDA sm_75 build passed. Log: `nv-peer-timed-peer-on`.
+With adaptive swaps disabled, peer MTP reached 30.3 tok/s on the same 20-token prompt and 256-token
+limit. The fixed cache reduces hit rate and changes the workload, so this is one configuration
+comparison rather than an isolated timing of swap copies. Log: `nv-peer-static-peer-on`.
+
+Lean peer adaptation (`--adapt-every 8 --adapt-swaps 24 --peer-adapt-swaps 16`,
+`STRATA_ADAPT_OVERLAP=1 STRATA_ADAPT_OVERLAP_RESIDENT=1`) reached 30.7 decode tok/s on the same
+256-token test. Swap wait plus join dropped from 61.00 to 1.27 ms/window, while CPU and verify time
+rose as the cache admitted fewer experts. This combines lower swap limits and overlap, so the result
+does not isolate either effect. Log: `lean-peer-peer-on`. The overlap gate now marks primary layers
+after exchange staging, which can discard swaps that exceed the exchange range.
+
+A Q8 profile saved from the 256-token peer MTP coding test gave 36.4 decode tok/s with a fixed cache
+when replaying the training prompt (245 tokens, then EOS), against 30.3 tok/s with the shipped
+profile (256 tokens). This is an in-sample probe with different outputs, not a held-out speedup.
+Logs: `train-peer-peer-on` and `profile-peer-peer-on`.
+On a held-out 21-token SQL explanation prompt, with peer RAM deduplication off and swaps disabled
+in both arms, the stock profile ran at 22.1 decode tok/s and the one-prompt profile at 15.0.
+Both emitted 256 tokens. Logs: `heldout-stock` and `heldout-trained`.
+
+2026-11-14, capacity-aware placement: on the held-out SQL prompt, stock profile, fixed cache,
+peer RAM deduplication and MTP spec 4, `STRATA_PEER_HOT_FIT=1` raised decode from 28.7 to
+37.0 tok/s (256 output tokens in both arms). Both used 2815 primary and 4166 peer slots.
+CPU expert work fell from 12.26 to 8.19 distinct experts per layer-window, and GPU 1 served
+62325 rows instead of 34647. These are single-run measurements and placement can change
+rounding and output tokens. Linux CUDA sm_75 build passed. Logs: `hot-fit-baseline` and `hot-fit-fit`.
+
+Capacity-aware placement plus lean overlapping refills on the same SQL prompt gave 37.3 decode tok/s
+versus 37.0 with fixed placement (256 output tokens each). The refill settings were
+`--adapt-every 8 --adapt-swaps 24 --peer-adapt-swaps 16` with both overlap flags enabled.
+CPU experts fell from 8.19 to 7.02 per layer-window, but refill wait and join added 1.56 ms/window.
+Output IDs differed. One run per arm, so the 0.3 tok/s difference is inconclusive.
+Log: `fit-lean-peer-stock`.
+
+Q8 GPU weight reuse: `STRATA_EXPERT_Q8_V2=1` enables the grouped Q8 gate/up and down kernels
+for 2560×640 native Q8 experts. The Linux sm_75 engine built and `iq_multi_parity` reported
+zero failures, including bitwise equality on the Q8/Q8 case. On the same SQL prompt with
+capacity-aware placement, fixed cache and MTP spec 4 at 32K, decode rose from 37.0 to 38.4
+tok/s with all 256 output IDs identical. One run per arm. Log: `q8-v2`.
+The 8K context and 2048-token prompt allocation arm gained 76 GPU expert slots but decoded
+at 35.7 tok/s, with different output work. Log: `ctx8`.
+With the Q8 kernel still enabled, MTP spec 6 increased tokens per window from 2.81 to 3.12 but
+raised verify time from 69.61 to 98.16 ms/window, dropping decode to 30.0 tok/s. Log: `q8-spec6`.
+
+MTP cap 4, fixed cache, same SQL request without prompt reuse. In a single loaded engine,
+`spec_min_p` of 0.10, 0.20, 0.35 and 0.50 gave 41.5, 42.1, 42.9 and 40.7 decode tok/s.
+The no-floor control gave 36.1 cold and 41.5 warm. The 0.35 floor matched all 256 output IDs,
+lowered the mean verify width from 3.97 to 3.75, and reduced full-window time from 67.77 to
+64.83 ms. The 0.20 and 0.50 floors first differed at tokens 252 and 151. One run per floor.
+Log: `mtp4-floor`.
+
+Changing `STRATA_PEER_HOT` from 0.45 to 0.55 shifted 5,800 routed rows to the peer without
+changing the mean CPU misses (8.19 distinct experts per layer-window) or any output IDs.
+The 0.55 run got 19.3 tok/s and saw higher host, draft and stage times. One cold run,
+so the size of the regression is unconfirmed. Log: `mtp4-p55`.
+
+With 12 CPU pool workers, MTP 4 and no confidence floor, the warm sweep gave 28.5 tok/s
+at PCIe share 0.05 with or without auxiliary affinity, 33.0 at share 0, and 31.3 at share
+0.125. The last two used auxiliary affinity. Each share produced different routing work.
+Keep the 16-worker automatic PCIe run as the reference. Log: `mtp4-w12`.
+
+Adaptive scoring probe: count each routed expert once per verify window instead of once per
+row. Linux CUDA sm_75 build passed. With adaptation every 8 windows (24 primary and 16 peer
+swaps maximum per round), 36.6 vs 18.0 tok/s in one cold run per arm. CPU misses moved only
+from 7.02 to 6.93 per layer-window and CPU expert time from 41.33 to 40.17 ms/window.
+Output first differed at token 252. Stage timings varied widely; this probe established
+no speedup. Patch dropped from the workspace. Logs: `mtp4-adapt-0`, `mtp4-adapt-1`.
+
+Combined run with MTP cap 4, the grouped Q8 kernel, both routed-copy filters and the eight-slot
+peer ring. The 7920-token repeated-text prompt gave 1172 prefill and 39.7 decode tok/s (32
+output tokens). The 0.35 floor gave 42.9 tok/s on SQL, 31.2 on code and 30.9 on prose.
+Warm 0.0 controls gave 41.7, 31.6–32.5 and 30.6–30.9 respectively. SQL matched all 256 IDs.
+Code and prose differed from their warm controls at tokens 245 and 126. SQL with auxiliary
+affinity and the 0.35 floor matched all 256 IDs at 43.0 tok/s. With the 16-worker PCIe
+overrides (0, 0.125, 0.20), SQL gave 43.0, 42.4, and 42.7 tok/s and differed in all three arms.
+Log: `mtp4-combined`.
+
+Selective PCIe probe, MTP 4 and confidence floor 0.35. The test picked pinned misses by the
+number of rows using each expert, with a two-row minimum. Linux CUDA sm_75 built. Compared
+with the stock selector at PCIe share 0.24, SQL went from 42.3 to 42.8 decode tok/s with
+256 identical output IDs. CPU entries fell from 10.52 to 8.75 per layer-window, while
+distinct CPU experts rose from 6.73 to 6.94. The stock automatic share gave 42.7–42.9.
+At automatic share, code measured 36.0–36.4 versus 31.7–31.9 tok/s, but output diverged
+at token 3 and ran to a different length. DMA mode gave 42.6 on SQL at share 0.24 and
+34.9–38.4 on code at automatic share. Long-prompt prefill was 1162–1165 tok/s on
+7920 repeated-text tokens. Logs: `mtp4-pcie-rows-0`, `mtp4-pcie-rows-2`, `mtp4-pcie-dma-2`.
+The offload probe was reverted after testing because it did not improve over the stock automatic
+share on a matching output. The engine source was restored on the rig and in the workspace.
+
+Grouped AVX2 Q8 kernels (`STRATA_KQ256=1`) with the same dual-GPU settings as the combined run:
+SQL 42.9, code 31.3, prose 30.8 tok/s with the 0.35 floor. All three arms matched the corresponding
+combined output IDs. The long arm matched its 32 output IDs at 1168.5 prefill and 39.5 decode tok/s.
+The no-floor code arm differed between runs. Warm results did not show a dependable gain.
+Log: `mtp4-kq256`.
+
+Q8 cache profile trained on 28 prompts from `bench/profile_corpus.json` (2,092 traced windows).
+Ranked by distinct expert use per dispatch group, with a small stock-profile prior selected by
+five training folds. Held-out stock trace replay (1,182 windows) predicted 11.79 to 9.36 distinct
+misses per layer-window before PCIe offload. Both live arms used 2,815 primary and 4,166 peer
+slots, fixed cache, MTP cap 4, confidence floor 0.35, one warmup and trace logging off.
+On 15 short held-out requests, aggregate decode rose from 33.25 to 37.10 tok/s, with distinct CPU
+misses down from 10.64 to 8.64 per layer-window. SQL reached 53.1 vs 43.1, Python refactoring
+51.4 vs 44.6 and Russian chat 50.5 vs 37.5. All three emitted 256 or 192 tokens in both arms
+but output IDs differed. The only short prompt with identical IDs was the summary (30.8 to
+34.1 tok/s). The 3,920- and 7,920-token repeated-text prompts both matched all 32 output IDs.
+Prefill measured 865.6 to 873.9 and 1179.8 to 1177.7 tok/s respectively; decode was 38.1 to
+40.0 and 39.6 to 38.7. One warm run per arm. Rig directory: `mtp4-profile-study`.
+Use `--expert-profile mtp4-profile-study/learned.bin` from the rig test checkout's parent.
+
+Rank-aware adaptation (Linux CUDA sm_75 build passed): `STRATA_ADAPT_RANK_PRIOR=4` adds a
+rank-based score to the live counts on both GPU caches. Eligibility still requires observed
+use. Run with `STRATA_ADAPT_OVERLAP=1 STRATA_ADAPT_OVERLAP_RESIDENT=1 --adapt-every 8
+--adapt-swaps 24 --peer-adapt-swaps 16` and the trained Q8 profile. On the same ten short prompts,
+fixed cache, ordinary adaptation and rank-aware adaptation got 38.52, 41.01 and 42.84 decode
+tok/s, with 8.67, 7.17 and 6.83 distinct CPU misses per layer-window. Rank-aware SQL and Python
+refactor got 54.0 and 53.8 tok/s with different output IDs from fixed placement. The 3,920-token
+prompt matched fixed placement's 32 output IDs at 876.6 prefill and 44.6 decode tok/s, compared
+with 873.9 and 40.0. The 7,920-token prompt got 1184.6 prefill and 44.1 decode tok/s, with a
+different continuation. One warmed sequence per adaptive arm. Logs: `learned-adapt`, `learned-prior`.
+
+MTP confidence and swap sweep, same 6,981 GPU slots and rank prior 4. Each arm ran the
+same warmed sequence, including 256-token continuations after the 7,920-token prompt.
+At confidence 0.45, halving each round's swap caps from 24/16 to 12/8 raised SQL from
+54.1 to 57.0 decode tok/s with all 256 IDs matching. On the 3,920-token prompt, prefill
+was 879.8 vs 875.3 and decode 39.2 vs 47.2 tok/s with all 32 IDs matching. Across ten
+short prompts, decode was 40.8 vs 42.3 tok/s and the mean swaps/window was 3.00 vs 1.49.
+The lighter arm's best 256-token long continuation was 42.9 tok/s. The baseline's
+best was 44.5 decode and 1173.3 prefill at confidence 0.45. Repeating confidence 0.35
+in the same engine changed the long continuation, so floor comparisons include cache-history effects.
+CUDA hit-add/weighted-combine fusion compiled on sm_75 but did not improve the best long
+result (44.4 decode, 1172.3 prefill) and matched four of twenty baseline output sequences.
+The experimental code was reverted and the rig engine rebuilt. Logs: `sw-base`,
+`sw-lean`, `sw-fused` in `mtp4-profile-study`.
+
+Prompt-seeded GPU cache experiment on Linux CUDA sm_75. One pre-decode adaptive round used
+expert counts from the last 128 eligible prompt rows. It ran on all three long requests and
+was charged to prefill. For the 7,920-token prompt with a 256-token continuation and a 0.45
+MTP confidence floor, prefill fell from 1188.7 to 1179.3 tok/s and decode from 46.1 to 44.8.
+The output IDs differed. The 3,920-token prompt also regressed, from 863.9/52.0 to 855.9/43.5
+prefill/decode tok/s. The experiment was reverted in the workspace and rebuilt on the rig.
+The existing `STRATA_SPEC_COST=1` policy measured 1181.3 prefill and 45.4 decode tok/s
+on the 7,920-token request with different output IDs. It cut mean window time from 65.32
+to 53.25 ms, while lowering accepted output from 3.01 to 2.42 tokens/window.
+Logs: `prompt-0`, `prompt-16`, and `prompt-cost` in `mtp4-profile-study`.
+Updating every four windows with rank prior 8 (same 24/16 swap caps) measured 1182.1
+prefill and 41.8 decode tok/s on the 7,920-token, 0.45-floor request. This variant
+increased GPU cache swaps from 3.1 to 6.0 per window and CPU expert time from 34.91
+to 41.59 ms per window. Log: `prompt-fast-adapt`.
+The joint `STRATA_PREFILL_ROUTED_STREAM_DEPTH=32 STRATA_GDN_KEYHEAD=2` arm got 1183.7
+prefill and 43.6 decode tok/s on the 7,920-token, 0.45-floor request. On 3,920 tokens it
+got 862.1 prefill and 43.8 decode tok/s. This sweep tested the two flags together.
+Log: `prompt-prefill`. The best matched-sequence long control remains 1188.7 prefill
+and 46.1 decode tok/s, with 256 generated tokens.
+
+PCIe and host sweep on the learned profile, rank prior 4, MTP cap 4 and confidence 0.45.
+On the 7,920-token prompt with 256 generated tokens, PCIe shares 0.16 and 0.19 reached
+48.6 and 48.1–48.9 decode tok/s, 0.22 reached 46.7–49.2, and 0.29 fell to 43.4.
+The 49.2 run matched all 256 IDs of the 48.1 and 43.4 runs. Automatic share reached 49.5
+at the end of the sequence with a different continuation. The 34-task CPU pool reached
+47.2 and 50.2 with auxiliary affinity on versus 45.7 and 45.0 with it off. The 47.2 and
+45.0 runs matched all 256 IDs. The 50.2 run had a different continuation and 1178.9
+prefill tok/s. The adaptive cache continued learning between requests. Logs:
+`long-pcie` and `long-host` in `mtp4-profile-study`.
+
+Thinking-mode benchmarks use the pack's single-user chat format with an open thinking
+block. Every request sets temperature 1.0, top_p 0.95, top_k 20, min_p 0, presence and
+frequency penalties 0, repetition penalty 1.0, and penalty window 0. Seed 20261114
+is fixed for these comparisons. The full Q8_0 expert pack and MTP cap 4 are kept.
+At 32,768 context and INT8 KV, the 7,930-token prompt and 256 generated tokens measured
+1181.2 prefill and 47.1 decode tok/s with the 0.45 MTP confidence floor and automatic
+PCIe share. The 0.16 and 0.19 PCIe runs in the same sequence reached 50.2 and 50.7
+decode tok/s, with prefill at 1183.0 and 1179.8. Short SQL reached 55.9 decode tok/s.
+The adaptive cache learns between requests. Log: `thinking32` in `mtp4-profile-study`.
+
+The same thinking settings at `--max-context 262144 --kv int8` reached
+`READY 262144`. Reserving 256K cut GPU expert capacity from 6,981 to 6,293 slots.
+The 7,930-token run at PCIe share 0.16 and auxiliary affinity measured 1152.2 prefill
+and 43.7 decode tok/s (256 generated). A 260,030-token repeated-text prompt with
+automatic PCIe share prefilled in 223.5 s (1163.4 tok/s) and generated 128 tokens
+at 50.7 tok/s. Peak sampled temperatures in the 256K sequence were 82 °C on GPU 0,
+61 °C on GPU 1 and 77 °C on the CPU package, sampled every two seconds.
+Logs: `thinking-262144-int8` and `thinking-thermal.log`.
+
+Before the preference for all-INT8 KV, the K8/V4 probe used 8-bit keys and 4-bit
+values. It increased combined GPU expert slots from 6,293 to 6,438. On 7,930
+tokens with auxiliary CPU affinity and PCIe share 0.16, it gave 1063.7 prefill
+and 46.5 decode tok/s. On 260,030 repeated-text tokens, it gave 1066.2 prefill
+and 46.0 decode tok/s (128 generated). Both used the requested thinking settings.
+Log: `thinking-256-k8v4`. The all-INT8 comparison retains 8-bit keys and values.
+All-INT8 streaming (`--kv int8 --kv-resident 32768 --max-context 262144`)
+reserved 3.09 GiB pinned RAM for KV and recovered 607 expert slots (6,900 combined).
+Same thinking-mode sequence, same model and MTP cap 4. The tuned 7,930-token
+request gave 1152.1 prefill and 49.9 decode tok/s, versus 1152.2 and 43.7 with
+fully resident INT8 KV. The 260,030-token request gave 1147.5 prefill and
+48.4 decode, versus 1163.4 and 50.7 fully resident. One run per arm.
+Log: `thinking-256-stream`.
+
+On the Xeon E5-2696 v3 (AVX2/FMA), `STRATA_Q8_CPU_PAIR=1` fuses CPU gate and up
+dot products for Q8_0 expert groups of one to four rows. It reuses each activation
+load and its scale. Both Linux build arms passed the native arithmetic suite
+(4,948,992 finite bitwise comparisons per arm). With the requested thinking sampler,
+256K context, all-INT8 KV with 32K resident, and MTP 4, the 7,930-token prompt at a
+0.45 confidence floor gave 1174.4 to 1175.8 prefill and 45.4 to 46.4 decode tok/s
+with all 256 output IDs matching. CPU expert time fell from 37.37 to 36.19 ms/window
+at the same 6.86 CPU experts per layer-window. The Python refactor prompt was
+40.0 to 41.1 decode tok/s, also with matching IDs. The tuned affinity/PCIe arm
+was 47.6 to 49.9 tok/s with different outputs and more CPU experts in the fused arm,
+so it does not isolate the effect of the kernel. One warmed sequence per arm.
+Logs: `thinking-cpu-0` and `thinking-cpu-1`.
+
+Draft and VRAM sweep with the AVX2 fusion on, 256K context, INT8 KV (32K resident),
+the thinking sampler above, and the same six-request sequence. On the tuned 7,930-token
+request with 256 output tokens, stock MTP window gave 1164.5 prefill / 44.2 decode tok/s,
+4K draft attention 1163.1 / 49.5, and lookup chaining 1165.7 / 47.3. The lookup chain
+accepted no extra tokens on either 7,930-token request. The 4K draft window added seven
+expert slots. Dropping primary reserve from 1,000 to 768 MiB added 47 more slots and
+gave 1177.8 / 50.9, plus 57.7 decode on SQL. Free primary VRAM fell to 426 MiB at one
+request start, triggering the engine's low-memory warning. Each arm used a fresh process,
+one warmed sequence, and the same seed. Continuations differed. Logs: `width-base`,
+`width-small`, `width-chain`, and `width-fit`.
+
+Layer-weighted Q8 cache ranking used 114,336 routed layer-windows from 28 thinking-mode
+prompts. At 6,907 GPU expert slots, five contiguous validation folds gave 7.93 distinct
+misses per layer-window, versus 7.87 for the existing learned profile, before PCIe offload
+and adaptive swaps. Picking the best static placement with full knowledge of that same
+trace gave 7.70 misses, a lower bound for static placement on those recorded routes.
+At hypothetical capacities of 8,000 and 10,000 slots, the existing ranking would give
+6.64 and 4.83 misses on that trace. These are replay estimates. The extra slots were
+unavailable in the live configuration. Rig replay: `thinking-layer-replay.result`.
+In the same static replay, predicting the top two misses from each layer's previous four
+windows hit 47.1% of predictions and covered 11.9% of misses. That leaves one wasted
+expert transfer per layer-window on average even before accounting for adaptive swaps.
+Live A/B on CUDA sm_75 used one warmed 16-request sequence per arm, a 4K draft window,
+256K context, INT8 KV with 32K resident, and 1,000 MiB reserve per GPU. On the eight
+held-out prompts, aggregate decode was 39.41 for the learned profile and 39.30 tok/s
+for the layer-weighted profile. On the three 7,930-token runs, aggregate prefill/decode
+was 1162.2/46.35 versus 1166.6/49.31 tok/s. The fastest individual run was 1168.8/52.72
+with the new profile. All continuations differed across arms. On that fastest run,
+GPU 1 processed 60,075 expert rows and added 1.13 ms/window of wait after CPU work,
+while CPU experts took 33.05 ms/window within the 63.06 ms/window total. The held-out
+result did not justify changing the default profile. Logs: `layer-learned`, `layer-layer`.
+
+Lossless Q8 expert packing probe. Sampled 250,675,200 bytes from four experts per layer
+on 12 layers, across gate, up and down. The Q8 weight bytes had marginal Shannon entropy
+of 7.67–7.69 bits per weight. The high byte of the FP16 scale had 2.34–2.43 bits of
+entropy. A fixed-width 4–7-bit representation with a 32-bit exception bitmap and
+packed corrections took at least 34.37 bytes per 32-weight block in the sample, including
+its two scale bytes. The existing Q8_0 block takes 34 bytes. This is a size estimate for
+that encoding, with no codec or kernel timed.
+
+Expert dispatch replay at 6,907 resident slots used the same 114,336 recorded layer-windows.
+Among windows with any cache miss, the last distinct miss in route order served an average
+of 1.08 token rows. The heaviest miss served 2.33 rows and had multiple rows in 70.6% of
+those windows. At a 0.10 PCIe share the floor rule scheduled 0.37 copies per layer-window,
+or 0.95 with a one-expert minimum for layers with at least two misses. These counts assume
+all candidates can be transferred and omit the effects of adaptive swaps.
+Limiting a layer with at least two misses to one copy, and requiring at least three
+token rows for that expert, scheduled 0.38 copies per layer-window with 3.56 rows per
+copy. That is close to the 0.10 share's copy count in this replay. This selection
+policy was measured in replay only.
+On the dual RTX 2080 Ti rig, the default PCIe share, `STRATA_PCIE_MIN1=1`, and
+`STRATA_PCIE_BALANCE=1` measured 43.40, 39.89, and 41.78 aggregate decode tok/s over
+eight requests after warmup. Each arm used a fresh process, the learned Q8 profile,
+MTP cap 4, a 4K draft window, 256K context, INT8 KV with 32K resident, and the thinking
+sampler above. Two 7,930-token requests per arm averaged 645.7/48.76, 648.8/44.34,
+and 643.1/43.89 prefill/decode tok/s. This sweep omitted the earlier peer prefill fit
+settings, so all three arms fell back to primary-only prefill. The final request also
+fixed `pcie_frac=0.16`, which pauses timing-based selection for that request. Generated
+IDs differed from the control on all requests in both experimental arms. The four
+held-out requests averaged 39.31, 37.09 and 38.30 decode tok/s. Minimum-one dispatch
+cut CPU expert time from 37.19 to 33.53 ms per window there, while GPU-reach wait
+rose from 16.40 to 20.96 ms. Logs: `pcie-study-control`, `pcie-study-min1`, `pcie-study-balance`.
+
+Three-row PCIe dispatch probe. Each layer with at least two misses sent at most one
+expert to CUDA0, choosing the pinned miss with the most rows if it served at least three.
+Both arms used the same sm_75 build, 256K context, INT8 KV with 32K resident, MTP cap 4,
+the thinking sampler, and the eight-slot dual-GPU prefill ring. Across eight requests
+after warmup, decode fell from 42.70 to 40.45 tok/s. Across the two 7,930-token runs,
+prefill/decode was 1162.0/46.43 versus 1164.9/44.77 tok/s. The experimental arm peaked
+at 1171.3/47.62 on the long prompt with auxiliary affinity, and code rose from 38.24
+to 40.89 decode tok/s. All output sequences differed. Overall PCIe copies fell from
+0.32 to 0.26 per layer-window and CPU expert time was similar (36.09 vs 36.36 ms per
+window). CUDA build and `file_expert_source_test --resident-gpu` passed. The experiment
+was reverted and the rig binary rebuilt. Logs: `busy-study-control`, `busy-study-busy`.
+
+Draft vocabulary coverage at temperature 1.0. The shipped subset has 106,299 token IDs
+and omitted 84 of 1,480 generated tokens across eight held-out requests. Adding the 196
+missing IDs from 5,376 training output tokens reduced the held-out misses to 80. On the
+two 7,930-token control requests the shipped subset omitted 11 of 512 generated tokens.
+These counts measure coverage only. Actual acceptance also depends on how the draft
+scores tokens it can propose.
+
+Shared Gumbel drafting (`STRATA_SPEC_COUPLED=1 STRATA_SPEC_GUMBEL=1`) on the same
+thinking-mode suite, dual-GPU prefill, 256K context, INT8 KV with 32K resident, and
+MTP cap 4. Across eight requests after warmup it gave 44.47 decode tok/s versus
+42.70 for the earlier control. The four held-out requests gave 41.45 versus 39.77.
+The two 7,930-token requests averaged 1166.5/46.50 prefill/decode versus 1162.0/46.43.
+The fastest long request gave 1165.0/50.78, and short SQL reached 53.57 decode tok/s.
+Across the suite this mode emitted 2.70 tokens per window versus 2.77 and spent
+32.93 versus 36.09 ms per window on CPU experts. All continuations differed, and
+each mode ran one warmed sequence. Logs: `busy-study-control`, `spec-study-gumbel`.
+Rejection sampling (`STRATA_SPEC_PROB=1`) with the draft confidence floor disabled
+gave 42.33 decode tok/s for the suite and 37.95 on the four held-out requests. The
+7,930-token pair averaged 1166.9 prefill and 47.61 decode tok/s, with a 49.37 decode peak.
+Across the suite it emitted 2.95 tokens per window and used 40.02 ms per window for CPU
+experts. The control and Gumbel arms used per-request confidence floors of 0.35 or 0.45,
+so this comparison includes the gate change. All output IDs differed across arms.
+Log: `spec-study-prob`.
+
+AVX2 Q8 kernel probe on the E5-2696 v3. The synthetic CPU replay used a 2 GiB arena,
+48 layers, 6.48 experts per layer and 1.34 rows per expert. With fused gate/up and 16
+threads, the control medians were 30.92 and 30.95 ms/window. Prefetching the next
+gate/up row and the down row two ahead gave 35.89 and 35.84 ms/window. All 4,948,992
+finite bitwise comparisons passed. The prefetch change was reverted. With affinity,
+12, 16, 18, 24 and 32 workers gave 31.32, 31.01, 31.37, 32.32 and 31.73 ms/window.
+The 16-thread result corresponds to about 52 GB/s of logical Q8 expert bytes charged
+per window. A separate 1 GiB sequential AVX2 read with 16 physical cores measured
+55.9 GB/s median. Replay counts are logical bytes, with no DRAM-counter measurement,
+and neither benchmark includes the full engine or concurrent GPU transfers. Rig logs:
+`q8-prefetch-window.log`, `q8-prefetch-parity.log`, `q8-workers-window.log`,
+`q8-stream-read.log`.
+
+Q8 AVX2 activation preparation on the same Xeon. The candidate loaded and
+converted each activation block once per gate/up task, then reused it for
+both projections. Both modes passed 5,409,792 finite bitwise comparisons,
+including Flash Next's 2,560 by 640 expert shape. In ABBA order on a 2 GiB
+arena with 16 physical threads, light-load medians were 30.93 ms/window
+for control and 30.82–30.83 for the candidate. At 11.04 experts per layer,
+they were 51.30–51.33 and 51.28–51.34. Source restored. A second replay
+through the actual `ExpertPool` compared automatic task sizing with 24,
+32, 64 and 96 tasks per phase. Its heavy-load baseline was 51.32–51.36 ms
+median and 55.48–55.52 ms p95. The best p95 across both repeats was 55.46
+ms with 64 tasks, and 24 tasks regressed to 57.34–59.09 ms. Neither replay
+includes concurrent GPU transfers or measures tok/s. Logs and private
+benchmark source: `q8-prepare/{window.result,pool-window.result,pool-window.cpp}`.
+
+CPU expert reads by draft position on the dual RTX 2080 Ti rig. The opt-in
+`STRATA_CPU_PREFIX_DUMP` records which row first needs each distinct CPU expert
+after GPU and PCIe assignment. The nine-request trace used the thinking sampler,
+MTP 4, 256K context and INT8 K/V with 32K resident. Across 616 four-row windows,
+the leading row and three draft rows added 113.04, 83.91, 72.83 and 55.64 CPU
+experts on average across all 48 layers. The third draft added 20 to 115
+experts at the 10th and 90th percentiles, about 100 to 573 MiB of logical
+weights. This replay holds device assignments fixed within each observed window.
+A narrower live window can change those assignments and the continuation.
+With trace logging enabled, the two 7,930-token requests averaged 1173.5
+prefill and 46.1 decode tok/s. These runs measure routing, not a speedup.
+Logs: `cpu-prefix-study.trace` and `prefix-study.result` in `mtp4-profile-study`.
+
+Cache update replay at 6,907 slots with the learned profile and its rank prior of 4.
+The model combines both GPU tiers into one cache, allows up to 40 swaps every eight
+windows, and omits PCIe dispatch and copy timing. Lowering usage decay from 0.7
+to 0.4 reduced distinct misses per layer-window from 6.398 to 6.353 on 2,305
+thinking windows and from 8.002 to 7.871 on 1,182 held-out greedy windows.
+Giving each expert one vote per window, or weighting votes by the square root of
+its row count, made little further difference. Allowing slots to move between
+layers gave 6.355 and 7.848–7.854 misses at decay 0.4 and the same swap budget.
+The small changes do not justify implementing cross-layer eviction.
+Logs: `replay-decay.result` and `replay-mobility.result`.
+Live `--adapt-decay 0.4` gave 43.18 decode tok/s across eight requests versus
+42.70 with the earlier 0.7 control. The two 7,930-token requests averaged
+1170.6/46.91 prefill/decode versus 1162.0/46.43. All continuations differed.
+The same thinking sampler, Q8_0, INT8 K/V, 256K context, MTP 4 and 24/16 swap
+limits were used. One warmed sequence per arm. Logs: `decay-fast` and
+`busy-study-control`. The measured difference does not justify changing defaults.
+
+Dual PCIe copy probe on the Xeon and both RTX 2080 Ti cards. A 5,222,400-byte
+Q8 expert copied from pinned RAM in 0.432–0.433 ms to either GPU. Two such
+copies, one to each card, completed in 0.451 ms (23.15 GB/s total), versus
+0.862–0.866 ms to one card. While the 16-worker synthetic Q8 replay was doing
+expert computations, the two-card copy median was 0.493 ms (21.18 GB/s).
+The replay's first two repeats took 38.25 and 35.04 ms/window during that
+test, and the last took 31.08 ms/window. CPU and GPU copies share DDR3
+bandwidth. The probe included no GPU expert compute or result synchronization.
+The current peer path handles resident experts. It would need staging and
+dispatch of pinned misses to use its second PCIe link on demand.
+Logs: `dual-pcie.result`, `dual-pcie-cpu-active.result`, and
+`dual-pcie-cpu-active.log` in `mtp4-profile-study`.
+
+On-demand peer staging prototype (`STRATA_PEER_STAGE_MISS=1`). When the primary
+already plans a PCIe fetch and at least five misses remain, the peer can stage
+one pinned expert used by at least two rows. Results use the existing mapped
+host return path. The CUDA sm_75 build and resident-cache byte tests passed.
+One warmed sequence per arm used the thinking sampler, Q8_0, INT8 K/V, MTP 4,
+256K context and dual-GPU prefill. Staging cost one peer resident slot.
+Across eight requests, control and staging decoded at 42.77 and 42.70 tok/s.
+The four held-out short requests improved from 39.86 to 42.01, while the two
+7,930-token runs went from 1164.5/46.54 to 1167.4/41.78 prefill/decode tok/s.
+CPU expert time across the suite fell from 36.07 to 33.61 ms/window and peer
+wait rose from 0.83 to 0.88 ms/window. Long requests emitted 3.16 versus 2.96
+tokens/window. All continuations differed. The serving rig binary was restored.
+Logs: `peer-stage-control` and `peer-stage-on` in `mtp4-profile-study`.
+
+Turing Q8 expert kernel microbenchmark on the RTX 2080 Ti, native 2560 by 640
+experts, repeated CUDA event timings with weights in VRAM. At 16 expert groups,
+the standard and `STRATA_EXPERT_Q8_V2=1` kernels took about 194/186 microseconds
+for one token row per expert, 333/233 for two, and 570/325 for four. The same
+sequence in reverse order confirmed these timings and all four parity runs
+reported zero failures. The tuned rig configuration already uses Q8 V2. These
+are isolated GPU timings, not end-to-end decode results.
+Log: `q8-sm75-bench.result` in `mtp4-profile-study`.
+
+Q8 V2 tile sweep on the same 2080 Ti. Tested two or four output rows per warp,
+with and without shared activation staging, plus four rows for gate/up and two
+for down. For 16 groups with a repeated 3/2/1/1-token pattern, the current
+staged 4/4 tile took 216.3–216.5 microseconds. The nearest alternative, staged
+4/2, took 224.3–224.5 microseconds. The current tile also led the one- and
+two-token cases at 8, 16 and 24 groups. All ten parity runs passed. The rig
+test sources were restored. Log: `sm75-tiles.result` in `mtp4-profile-study`.
+
+Skipping the first shared-memory barrier in both Q8 V2 expert projections
+reduced the 16-group one-token case from 203.2 to 200.7 microseconds and the
+mixed case from 216.4 to 215.6–215.7. All four parity runs passed. On the live
+Q8_0 thinking suite, control and the barrier variant both gave 41.49 aggregate
+decode tok/s over eight warmed requests. The two 7,930-token runs gave
+1165.7/45.81 versus 1159.2/44.98 prefill/decode tok/s. Two of eight continuations
+matched exactly. The experimental source was restored and the serving binary
+matches the control checksum. Logs: `sm75-first-barrier.result`,
+`barrier-study-control` and `barrier-study-on`.
+
+Optional Turing kernel bundle on the same Q8_0 thinking suite. The earlier
+control, `STRATA_SM75_MAX=1`, and that bundle with cache refill overlap
+restored (`STRATA_ADAPT_LAG=1 STRATA_ADAPT_NOWAIT=0`) gave 42.77, 42.35,
+and 41.58 decode tok/s across eight requests. The two 7,930-token prompts
+averaged 1164.5/46.54, 1168.2/45.62, and 1163.6/43.93 prefill/decode
+tok/s. Peer wait was 0.84, 1.39, and 0.83 ms/window across the suite.
+One and two of eight outputs matched the earlier control, respectively.
+One warmed sequence per arm, with Q8_0, MTP 4, 256K context, and INT8 K/V.
+Logs: `sm75-extra-max`, `sm75-extra-overlap`, and `peer-stage-control`.
+
+Serve now reads `STRATA_SPEC_COST_TABLE` when cost-aware MTP is enabled,
+using the same parser as standalone generation. The rig test seeded 33/42/50/57
+ms for one through four rows below 6K and 36/45/53/60 ms from 6K to 24K.
+Those are estimates from earlier CPU prefix traces and window timings.
+Unseeded and seeded policies gave 42.23 and 43.16 decode tok/s over eight
+warmed requests. The earlier confidence-only control gave 42.77. On the
+two 7,930-token requests the corresponding prefill/decode rates were
+1165.3/43.14, 1163.3/45.15, and 1164.5/46.54. Seeded CPU expert time was
+29.57 ms/window versus 36.07 for the control, and tokens per window fell
+from 2.77 to 2.39. Each experimental arm matched one of eight control
+continuations. CUDA sm_75 build and `draft_policy_test` passed. The serving
+binary was restored and verified by checksum. Logs: `spec-seed-unseeded`,
+`spec-seed-calibrated`, and `peer-stage-control`.
+
+GPU KV residency sweep on the dual RTX 2080 Ti rig, Q8_0 with MTP 4,
+INT8 K/V, a 256K context limit and 1,000 MiB GPU reserves. Reducing the
+resident KV window from 32K to 8K increased primary GPU expert residency
+from 6,907 to 6,967 total GPU experts. After one warmup per arm, the two
+7,930-token requests averaged 1167.2/44.14 versus 1161.5/49.14 prefill/decode
+tok/s. Across eight requests, decode was 41.93 versus 43.19 tok/s. Three
+held-out short requests averaged 39.96 versus 38.80 decode tok/s. One of
+eight continuations matched exactly. Both long requests fit inside 8K
+during prefill, so this run only measures the short-context trade-off.
+On those two requests, CPU expert time fell from 36.18 to 32.47 ms per
+verification window and emitted tokens per window rose from 2.93 to 3.07.
+Logs: `kv-residency-32768` and `kv-residency-8192` in `mtp4-profile-study`.
+
+Long-context follow-up, one warm run per configuration. At 24,011 input
+tokens, 32K and 8K GPU KV residency gave 1255.81/39.48 and 1263.65/45.92
+prefill/decode tok/s. The outputs stopped after 163 and 235 tokens. At
+260,030 input tokens and 128 output tokens, they gave 1163.36/43.04 and
+1170.52/51.06 tok/s. Output IDs differed for both prompts. At 260,030
+input tokens the smaller tier reduced KV hits from 94.33% to 90.84% and
+read 352.4 MiB from RAM instead of 264.6 MiB. CPU expert time was 33.62
+and 28.58 ms per verification window, while emitted tokens per window
+were 2.84 and 3.05. The paired runs used the same thinking sampler,
+256K capacity, INT8 K/V and MTP 4. The serving profile retains 32K while
+the 8K result is evaluated on more continuations. Logs:
+`kv-extended-32768` and `kv-extended-8192` in `mtp4-profile-study`.
+
+Offline cache replay with 6,907 slots and at most 40 swaps per eight
+verification windows. Adding one vote per distinct expert use from the
+previous eight windows to the existing rank-aware score changed misses per
+layer-window from 6.398 to 6.393 on the thinking trace and from 8.002 to
+7.984 on held-out greedy routing. Supplying the actual next eight windows
+to the same scoring rule gave 6.158 and 7.763. The future routes are known
+only in replay. Both GPUs are modeled as one cache with fixed layer sizes;
+the replay excludes dispatch, transfer, and synchronization time. Log:
+`replay-window-prior-checked.result` in `mtp4-profile-study`.
+
+Turing QSA attention check on the RTX 2080 Ti. In two runs per arm at
+32K context with 2,048 queries, the INT8 prefill kernel took 18.12–18.27
+ms with the default and 8.51–8.53 ms with register staging (`STRATA_PA_V2T=1`).
+Both passed the FP64 reference checks. On the dual-GPU Q8_0 engine with
+MTP 4, INT8 K/V, 32K GPU KV residency, and the thinking sampler at 256K
+capacity, the two 7,930-token prompts averaged 1178.86 and 1188.45
+prefill tok/s. At 24,011 input tokens, the attention portion fell from
+1431 to 1063 ms and prefill rose from 1252.57 to 1266.40 tok/s.
+One warmed sequence per arm. The two short continuations matched exactly;
+the three longer continuations differed. The launcher now enables
+`STRATA_PA_V2T=1` for its next start. Logs: `qsa-prompt-sm75.result`,
+`qsa-prompt-e2e-0`, and `qsa-prompt-e2e-1` in `mtp4-profile-study`.
+
+Opt-in split decode attention (`STRATA_QSA_SPLIT_ATTN=1`) reuses the
+register-staged Turing kernel to compute separate ranges of selected KV
+cells and merges their partial softmax results. CUDA sm_75 and sm_86
+compilation passed. Seven synthetic INT8 cases passed the FP64 reference
+check on an RTX 2080 Ti. At 32K context and four query rows, GPU time fell
+from 0.128 to 0.028 ms. With 260,030 context cells it fell from 0.177 to
+0.041 ms. These timings cover attention and its merge with K/V in VRAM.
+With register-staged prefill active in both arms, five warmed Q8_0
+requests gave 45.71 decode tok/s using the established decode kernel and
+45.01 with split decode. The two 7,930-token requests averaged 45.43
+and 45.87 tok/s. All five continuations differed. llama-swap uses the
+established decode kernel. Logs: `qsa-split-final-parity.result` and
+`qsa-split-e2e` in `mtp4-profile-study`.
+
+Streamed KV resolver on the RTX 2080 Ti, measured with CUDA events across
+6,000 captured resolves per run. With 2,048 resident slots and 1,024 misses
+per call, CUDA clock sweeps took 8.38–8.41 µs before and 7.57 µs after
+replacing 64-bit modulo with a conditional wrap. A warmed hit-only case
+took 3.06–3.09 µs before and 3.09 µs after. This probe measures page-table
+work, without K/V transfers or an inference request. The same change
+bounds the miss list and restores the absent state for excess pages.
+CUDA sm_75 compilation and sm_86 `kv_window_parity` passed, including
+Q4_0, INT8 and K8V4, direct launches and graph replay, and the INT8
+capacity boundary and retry. HIP/SYCL builds were not run. The live
+engine still uses the previously verified binary. Rig log:
+`kv-resolve-sm75.result` in `mtp4-profile-study`.
+
+Live llama-swap: the Docker runner entered the host mount namespace but kept
+the container's private cgroup namespace. The engine saw `0::/` in
+`/proc/self/cgroup` while probing the host cgroup filesystem. The available RAM
+check failed, so the live worker used file-backed experts despite the 104 GiB
+resident budget. Entering the matching cgroup namespace exposed the Docker
+group and its ancestors without moving the process or changing its limits.
+The live runner now enters that namespace when it differs from the host's.
+Timed control through llama-swap: SQL decoded at 31.4 tok/s. The 7,972-token
+reference prompt processed at 308.4 tok/s and generated 256 tokens at
+26.8 tok/s. After correcting the launcher, the live worker pinned 89.87 GiB
+of experts. SQL decoded at 40.0 tok/s and the 7,972-token prompt averaged
+1142.7 prefill and 37.3 decode tok/s. The long request reported zero expert
+file reads and zero fetch wait, down from 2,623.7 ms of fetch wait. Mean CPU
+expert time remained 43.16 ms per verification window. Both arms used the
+same API prompts, sampler, Q8_0 and MTP 4, with INT8 K/V and a 256K context
+limit. One newly started worker per arm. Logs: `live-performance-control.engine.log`
+and `live-performance-fixed.engine.log` in `mtp4-profile-study`.
+On the corrected live worker, four requests per arm comparing automatic PCIe
+offload and a 0.16 share averaged 39.4 and 40.5 decode tok/s. The 8K replay
+peaked at 45.6 with automatic selection. Output continuations differed, and
+cache reuse varied for the short prompts. The launcher uses automatic PCIe
+selection. Log: `live-pcie-probe-after-fix.result`.
+
+Live KV residency follow-up. Q8_0 with MTP 4, INT8 K/V and 256K max context.
+Reducing GPU KV residency from 32,768 to 16,640 cells added 40 primary GPU
+expert slots (6,907 to 6,947 combined). The largest resolve group can hold
+eight query rows, including a split of a wider suffix-verify window. The
+24,052-token request measured 1247.1/39.43 versus 1230.4/39.29 prefill/decode
+tok/s. Seven scored requests averaged 39.09 versus 38.29 decode tok/s after
+one warmup. The two 7,972-token requests averaged 42.50 versus 40.36 decode
+tok/s. Cache reuse and worker history differed between arms. The tested
+16,640-cell arm reported no KV overflow. Live residency stays at 32,768.
+Logs: `live-kv-mixed-32768.result` and `live-kv-mixed-16640`.
+
+Live MTP confidence follow-up on the restored 32K worker. The first pass
+used a fresh process and included an uncached 7,972-token request in the
+0.45 arm. Reversing order on the warmed worker yielded 39.93 decode tok/s
+at a 0.45 floor and 39.41 at 0.55 over four requests each. The continuations
+differed in both passes. A separate warm comparison gave 38.20 decode tok/s
+at 0.45 and 38.92 at 0.35 over four requests each. The two 8K continuations
+split the result: 45.4 and 36.8 at 0.35, versus 42.5 and 38.4 at 0.45.
+The live floor stays at 0.45. Logs: `live-gate-probe.result`,
+`live-gate-warm.result`, and `live-gate-lower.result`.
+
+Independent peer staging test. GPU 1 could stage a pinned Q8_0 miss serving
+at least two verification rows even when GPU 0 had no PCIe copy queued. It
+reserved one expert slot. Through llama-swap, seven requests after warmup
+averaged 38.05 decode tok/s with the original engine and 38.03 with the
+test binary. The 7,972-token pair fell from 40.20 to 36.02 decode tok/s.
+At 24,052 input tokens prefill/decode was 1232.8/40.5 versus 1233.5/40.4.
+Both arms used Q8_0, 256K context, INT8 K/V, MTP 4 and the thinking sampler.
+The production binary was restored and the scheduling experiment was removed
+from the workspace. Logs: `live-peer-independent-control` and
+`live-peer-independent` in `mtp4-profile-study`.
+
+FP16 accumulation probe on both 22 GiB RTX 2080 Ti cards. Independent
+register-fed MMA chains measured about 85.5 TFLOP/s with either FP16 or FP32
+accumulators. Disassembly had 2,048 `HMMA.1688.F16` and 2,048
+`HMMA.1688.F32` instructions across the two probe kernels. Synthetic cuBLAS
+NT GEMMs with N=640 and K=2560 showed a shape-dependent difference when
+writing FP32 output. FP32 accumulation versus FP16 plus output widening
+took 0.028–0.029 versus 0.024 ms at 128 rows, 0.048–0.049 ms for both at
+512 rows, and 0.121–0.125 versus 0.141 ms at 2048 rows. Relative RMS error
+versus FP32 output was 0.10–0.16%. These are isolated instruction and
+GEMM measurements. No model quality or live throughput results for FP16
+accumulation. Log: `peer-independent/accumulation-probe-fp32-output.result`.
+
+Qwen3.8 Flash Next Q8_0 prefill trace on the dual 22 GiB RTX 2080 Ti rig
+with INT8 K/V, MTP 4 and the thinking sampler. Five inputs (31, 127, 517,
+7,930 and 24,011 tokens) logged 1,806 FP16-input cuBLAS `Gemm::f16` calls.
+None used the exact 128-row shapes that improved in the synthetic test.
+The 127-token input used 126 rows, including 96 calls with N=640, K=2560.
+By FLOP count the leading shape was T=8192, N=10240, K=2560 (74 calls),
+followed by T=8192, N=2560, K=6144 (96 calls). This trace counts calls
+and estimated arithmetic work. Log: `gemm-shape-trace.engine.log`.
+
+Replayed six traced shapes with synthetic operands on both cards using Strata's
+cuBLAS math mode and 32 MiB workspace. FP16 accumulation with a separate FP32
+output conversion took 4.8–13.0% longer on the four 8192-row shapes. At 126 rows
+it reduced gate/up time by 10–12% and increased down-projection time by 19%.
+FP16 relative RMS error was 0.10–0.41% against the FP32 output. Fixed cuBLAS
+algorithms for the three highest-work shapes matched on the synthetic operands.
+The best fixed choice per shape and card ranged from 1.3% longer to 2.1% shorter
+than the warmed FP32 default. The probes did not measure end-to-end speed or
+model quality. No dispatch change was deployed. Logs: `accumulation-traced-matched-gpu*.log`
+and `gemm-shapes-fp32-matched-gpu*.log`.
+
+Layer-split trim study on the dual RTX 2080 Ti rig. Automatic placement selected
+layers 0–23 on CUDA0 and 24–47 on CUDA1. It allocated 5,581 Q8 expert slots.
+The explicit split used 5,581 slots untrimmed and 6,621 with
+`--trim-stage-weights`. On the 7,930-token prompt, untrimmed and trimmed gave
+844.3/39.4 and 873.9/44.9 prefill/decode tok/s. The peer layout gave
+1183.3/46.8. Aggregate decode over the five scored requests after warmup was
+38.71, 41.61 and 40.82 tok/s respectively. All used a 256K context limit,
+INT8 K/V with 32K resident, MTP 4, and the thinking sampler. Both split arms
+used zero pipeline windows. Each arm ran once. None of the five trimmed
+continuations matched either comparison. The deployed peer layout was kept.
+Logs use the `trim-study-` prefix.
+
+Overlapped layer-split follow-up on the same dual RTX 2080 Ti rig. With
+`--pipeline-windows 2`, explicit split 24 and dense-weight trimming, the
+cache held 6,476 Q8 experts. The 7,930-token request gave 873.4/38.53
+prefill/decode tok/s, with 33 of 69 speculative next windows rolled back.
+At 24,011 input tokens it gave 1341.1/38.72, with 28 of 35 rolled back.
+The matched peer-cache run gave 1163.0/43.76 and 1277.9/43.11 respectively.
+All used MTP 4, the thinking sampler, INT8 K/V with 32K resident and 256K
+maximum context. One request per input per arm after a 64-token warmup.
+At 8K both emitted 256 tokens. At 24K the pipeline stopped after 114 tokens
+and the peer after 134. Sampled continuations differed. Scored peer requests
+reported zero decode fetch wait. Its warmup included a 5.6-second graph capture.
+Logs use the `pipeline-study-` prefix. A separate same-process study with
+the same 6,476 slots ran two 7,930-token requests per arm in symmetric order.
+Serial, threshold 0.5 and threshold 0.8 gave 44.0, 45.4 and 46.3 aggregate
+decode tok/s. Threshold 0.5 rolled back 30 of 94 speculative next windows.
+Threshold 0.8 rolled back 15 of 70. The biggest gap between repeats was
+about 10 tok/s. Log: `pipeline-gates.engine.log`.
+
+Live llama-swap reproduction of the xhigh prompt asking for a pelican on
+a bicycle in SVG. Used Q8_0, MTP 4, INT8 K/V, 256K context limit and the
+thinking sampler. The cold request averaged 36.3 engine decode tok/s over
+2,400 tokens. A warmed repeat reused 57 of 62 input tokens and averaged
+41.3 engine decode tok/s. In the warmed stream, retokenized text measured
+46.3 tok/s in seconds 0–4, 48.3 in 4–10 and 33.9 in the final 17.9 seconds.
+The final interval averaged 96.4% GPU 0 and 9.1% GPU 1 utilization by
+one-second NVIDIA samples. The cold stream included proxy loading messages,
+so only its engine average is comparable. Logs: `live-pelican-sustain.result`
+and `live-pelican-warm.result`.
+
+A longer warmed repeat averaged 40.4 engine decode tok/s over 4,096 tokens.
+Retokenized stream intervals were 51.5 tok/s in seconds 4–10, 43.0 in 60–70,
+and 29.4 in 70–80. From 70–80, average GPU utilization was 96.2% and 7.8%,
+respectively, while GPU 0 averaged 1,860 MHz, slightly above its 60–70 mean
+of 1,852 MHz. The next two intervals were 33.5 tok/s each. Request-wide
+MTP acceptance was 2,442 of 3,951 drafts. This capture has no per-window
+acceptance or expert timing. Log: `live-pelican-long.result`.
+
+Traced the same Q8_0 xhigh payload through a private copy of the serving
+configuration. One run each with the plain prompt and with an added coding
+system message averaged 42.7 and 38.2 engine decode tok/s over 3,600 tokens.
+The agent-like replay reached 28.6 tok/s around seconds 5–10 of timed
+verification. Compared with its first interval, tokens per window rose from
+2.12 to 2.16 and time per window rose from 60.9 to 75.6 ms. In the later
+generation phase, average CPU expert time rose from 25.5 to 57.6 ms/window
+for the agent-like request and from 26.2 to 65.8 for the plain request.
+Reported CPU experts per layer-window rose from 4.78 to 10.94 and 4.97 to
+12.32, respectively. GPU 1 processed 793,692 rows across the two phases of
+the agent-like request. The engine waited up to 0.82 ms/window for GPU 1
+after CPU work. The synthetic system message differs from the live agent's
+configuration. Logs: `sustained-window/rounds-summary.txt` and `engine.log`.
+
+Early decode on the same agent replay. Matched all 1,230 timed reasoning
+windows to the expert route trace by verification width. The first two
+five-second intervals gave 35.2 and 30.2 decode tok/s. Across both GPUs,
+coverage of distinct experts per layer dispatch fell from 69.5% to 51.5%
+before PCIe offload. Misses rose from 6.67 to 10.39 per dispatch and draft
+acceptance rose from 51.4% to 68.2%. Even at a fixed four rows, misses rose
+from 8.51 to 13.61 and mean window time from 70.61 to 96.26 ms. GPU cache
+coverage recovered to 80.6% at 20–25 seconds, reaching 41.4 tok/s. This is
+one synthetic agent replay. Logs: `sustained-cache/control.{route,rounds}.trace`.
+
+Stock versus learned placement at 6,907 fixed slots. On the 1,182-window
+held-out trace, stock and learned averaged 11.71 and 9.33 distinct misses
+per layer. Among the worst tenth of the first 150 matched agent windows,
+they averaged 20.57 and 23.98. Using stock's per-layer slot counts with the
+learned expert order averaged 24.12 there. A 50/50 blend of the normalized
+rank priors averaged 21.89 in those worst agent windows and 10.15 over the
+full held-out trace. This fixed-placement replay charges no transfers and
+keeps routes fixed. The training trace excluded the agent and plain replays.
+Scripts: `sustained-cache/rank-{tail,quota}.py`.
+
+With live adaptation enabled, the same early agent replay gave 35.7, 36.0,
+and 37.9 aggregate decode tok/s over 32 seconds for learned, stock, and the
+50/50 blend. At seconds 5–10, speeds were 29.2, 36.0, and 32.5 tok/s, and
+distinct expert coverage across both GPU caches was 53.4%, 69.5%, and 66.0%.
+The slowest full five-second intervals were 29.2, 32.0, and 32.5 tok/s.
+All three used the same binary, 6,907 slots, MTP 4, Q8_0, INT8 K/V, the
+256K context limit, and the thinking sampler. Each arm used a fresh worker
+and a short warmup. The continuations differed. The learned arm's printed
+63.6% rate excludes peer and PCIe routes. Including those routes, the GPUs
+handled 598,889 of 780,000 routed rows (76.8%). None of the arms read expert
+weights from disk during the scored request. The blend remains a candidate
+pending a repeat on long agent turns. Logs: `sustained-cache/early-{base,stock,mix}.engine.log`.
+
+Early refill follow-up. The control ran 24 primary and 16 peer swaps every
+eight windows. The candidate allowed 16 and 12 every four windows. In the
+second five-second interval, distinct GPU cache coverage rose from 53.4%
+to 58.1%, and decode rose from 29.2 to 30.6 tok/s. Across about 32 seconds,
+decode fell from 35.7 to 34.2 tok/s and CPU expert time rose from 27.90 to
+30.85 ms/window. Both arms used the same Q8_0 serving binary, MTP 4, INT8
+K/V, 256K context and thinking sampler. Each used a freshly loaded worker,
+one short warmup, and one synthetic agent request. The sampled continuations
+differed. The existing refill cadence stays live. Logs:
+`sustained-cache/early-{base,burst}.{engine.log,rounds.trace,route.trace}`.
+
+Cost-aware MTP on the blended expert profile. The confidence-only and
+cost-aware arms used the same seeded-study CUDA binary, MTP 4, INT8 K/V,
+256K context and thinking sampler. The cost-aware arm seeded estimates of
+33/42/50/57 ms below 6K and 36/45/53/60 ms below 24K. On one 45-second agent
+replay per arm, decode rose from 36.8 to 39.6 tok/s and the slowest full
+five-second interval rose from 32.2 to 35.6. CPU expert time fell from 28.98
+to 17.24 ms/window as mean width fell from 2.82 to 1.79 rows. Committed
+tokens per window fell from 2.06 to 1.59. The sampled continuations differed.
+Logs: `sustained-cache/width-{base,cost}.{engine.log,rounds.trace,route.trace}`.
+
+A follow-up compared the blended profile plus the cost-aware policy against
+the live binary and learned profile. With one fresh worker and warmup per
+arm, the 8,543-token prompt and 768-token continuation measured 708.2 prefill
+tok/s in both arms. Decode was 39.3 tok/s live versus 38.3 for the candidate.
+The sampled continuations differed. The candidate improved the short agent
+replay above and stayed disabled in the live runner after this comparison.
+Logs: `sustained-cache/width-long-{current,candidate}.{result,engine.log}`.
+
+Hybrid MTP experiment. The opt-in peer-GPU serve path starts with the usual
+confidence rule. After eight eligible windows, a moving average of distinct
+CPU expert jobs per routed row switches on the cost rule at 26% and returns
+to the confidence rule below 19%. Merged prompt windows, suffix drafts and
+chains do not feed the gate. Windows tests for the gate and draft policy
+passed, and the Linux CUDA sm_75 benchmark binary built. One enabled and
+one disabled run use the same binary and blended expert profile. Logs:
+`sustained-cache/hybrid-{on,off}.{result,engine.log,rounds.trace}`.
+Over the 3,600-token agent reply, decode rose from 39.3 to 40.8 tok/s.
+The answer phase rose from 37.3 to 39.3 tok/s, and the lowest full
+five-second interval across the reply rose from 32.6 to 33.0 tok/s.
+The gate selected the cost policy in 133 of 1,266 thinking windows and
+286 of 325 answer windows. The following 8,543-token prompt with a 768-token
+completion went from 702.6/34.5 to 704.2/33.6 prefill/decode tok/s. The
+continuations differed. At the thinking-budget transition, prefix reuse
+also differed substantially. This affects end-to-end latency beyond the
+decode numbers. The live launcher leaves the hybrid option off.
+
+Host row share follow-up. Replacing distinct host jobs with the actual
+fraction of routed rows handled by the CPU at the same thresholds raised
+the number of thinking windows using cost mode from 133/1,266 to 493/1,369.
+The reply fell from 40.8 to 37.6 decode tok/s and its lowest full five-second
+interval fell from 33.0 to 30.7. The 8,543-token follow-up improved from
+704.2/33.6 to 702.3/36.6 prefill/decode tok/s. One fresh worker per arm,
+different sampled continuations and different prefix reuse at the thinking
+transition. The Windows policy tests and Linux CUDA build passed. Restored
+the distinct-job signal in the source and kept the test binary and logs
+privately in `sustained-cache/hybrid-rows.*` and `strata-hybrid-rows`.
+
+Exact thinking-budget handoff. On serial CUDA serving,
+`STRATA_SERVE_STOP_BOUND=1` advertises exact output caps and commits no rows
+beyond the cap. The API uses the engine cap for the thinking pass and keeps
+the parser live if the boundary hits a partial tag or UTF-8 character.
+The 22 thinking-budget tests and `serve_stop_bound_test` passed. The Linux
+CUDA sm_75 candidate used Q8_0, MTP 4, INT8 K/V, 256K context, the live
+expert profile and the requested sampler. The bounded arm reused all but
+the 19 wrap-up tokens at all four tested handoffs, reading them in
+188–255 ms. Logs: `bounded-thinking/bound-{on,off}.{engine.log,server.log,result}`.
+The matched unbounded arm fell back at one of four handoffs. At a 258-token
+budget, it reused 89 of 370 tokens and reread 281 in 3,369 ms. The bounded
+arm reused 351 and read 19 in 194 ms. Both reused 2,793 of 2,812 tokens on
+the 3,600-token replay. Sampled continuations differed. The tested binary
+and server update are enabled in the Q8 llama-swap runner. An authenticated
+smoke request completed both phases and reused 95 of 114 tokens, reading
+only the 19 wrap-up tokens in 273 ms. Eight cancellation tests also passed.
+
+DACAN PCIe-offload comparison on the live Q8 worker. DACAN reports 72.4
+tok/s on Swift 1.5 Q8_0, with two 32-core Ice Lake Xeons, two 22 GB 2080 Ti
+cards and greedy decoding. Its native engine source is private. Six
+interleaved 320-token runs of the warmed SVG agent prompt used the thinking
+sampler on this rig, all reusing 67 input tokens. Default and per-request
+`pcie_frac=0` yielded 51.31 and 50.68 aggregate decode tok/s respectively,
+960 scored tokens per arm. The mixed cold/warm sweep confirmed zero
+PCIe expert fetches with the override. Its fresh 7,760-token prompt on the
+default arm measured 1,067.0 prefill and 36.6 decode tok/s. The repeat
+with offload disabled reused 7,755 prompt tokens, so its prefill rate is
+not comparable. The live worker keeps the default offload policy. Logs:
+`bounded-thinking/dacan-pcie{,-warm}.result`.
+
+A lossless format probe sampled 73,728 Q8_0 blocks from routed expert
+tensors across the model shards. Byte entropy of the quantized values was
+7.677 bits per weight. Level-1 zlib expanded the sampled 2.51 MB to 2.65 MB,
+or 2.62 MB after bitplane transpose. Seven-bit storage with a per-block
+outlier bitmap and literal outlier bytes used 3.08 MB. These are size
+measurements on sampled weights, with no decode throughput test.
+
+Sustained cache history on the same dual 2080 Ti rig. The candidate keeps
+the existing decay until 512 generated tokens, then uses 0.98. At the next
+native generation it restores the original decay and scales the counts to
+match that shorter history. MTP 4, Q8_0, INT8 K/V, 256K context and the thinking
+sampler stayed fixed. The first 3,600-token agent replay went from 37.6 to
+42.0 decode tok/s and the plain replay from 42.9 to 44.8. The agent answer
+phase went from 36.3 to 40.1 tok/s and 52.83 to 44.23 ms of CPU expert work
+per window. The slowest full five-second reasoning interval fell from 30.2
+to 28.4 tok/s. The candidate and control used different binaries and their
+continuations differed. Logs: `sustained-cache/{control,history}.result`
+and `*.engine.log`. The rejected-draft accounting trial fell back on an
+unsupported window and was removed.
+
+With the same CUDA sm_75 binary in both arms, the 3,600-token agent replay
+went from 39.2 to 42.3 decode tok/s with `STRATA_ADAPT_LONG_DECAY=0.98`.
+Answer decode went from 36.2 to 42.8 tok/s, and CPU expert work in that
+phase fell from 59.76 to 41.11 ms/window. The slowest full five-second
+reasoning interval went from 28.3 to 30.4 tok/s. The next request, an
+8,543-token prompt with 384 output tokens, went from 701.6/33.8 to
+708.4/26.3 prefill/decode tok/s. The option was inactive during that short
+continuation, but the two workers entered it with different GPU cache
+contents and sampled different output. One worker and one measured run per
+arm. The live launcher keeps the option disabled. Logs:
+`sustained-cache/repeat-{off,on}.result`, `*.engine.log` and `*.rounds.trace`.
+
+Prompt-conditioned placement replay. Captured per-layer prompt and decode
+routes for six Q8_0 requests on the peer layout (657–7,930 input tokens).
+Replayed 6,907 initial slots, the existing rank prior, and up to 40 adaptive
+refills per eight windows. Prefill scores count distinct expert IDs per four
+prompt rows. With up to 128 one-time admissions, full-prompt scores reduced
+the six-request total logical DDR3 expert bytes by 3.18% after charging for
+all uploads, and by 1.35% over the first 16 decode windows. The 7,930-token
+request read about 777 MiB more. This replay holds routing fixed and models
+both GPU caches as one pool. It does not measure elapsed time, PCIe overlap,
+or time to first token. Log: `prompt-placement-replay.result`.
+
+Using the last 256 prompt rows to bias the existing adaptive refills for
+the first 24 windows, with no upfront uploads and the existing decode-use
+eligibility check, saved 1.08% across the six requests and 354 MiB on the
+7,930-token request. Full-prompt bias reached 1.33% across the six but lost
+105 MiB on the 7,930-token request. These replay variants were not deployed.
+Log: `prompt-placement-confirmed.result`.
+
+The 7920-token repeated-text prompt completed prefill in 6.653 s (1190 tok/s) with both routed-copy
+filters and the eight-slot peer ring. Decode was 12.5 tok/s in that peer configuration without MTP.
+The overlap fix built on Linux CUDA sm_75. The lean overlap timing above predates that fix.
+One run per configuration. Log: `long-route-peer-on`.
+
+Comparable reports: [two 2080 Ti cards and two Xeons](https://github.com/Niko1221/Strata/pull/3929)
+reached 51 decode tok/s on UD-IQ4_XS, and the [eight-card Turing fork](https://github.com/fushengss/Strata-2080TI)
+reported 57–60 decode and 1080 prefill tok/s at 4K on Q8_0 with 99.8% expert cache hits. Its prompt changes
+preserve expert slots by splitting long prompts and fix contention from inherited thread affinity.
+[One-card Turing MTP versus DFlash2](https://github.com/Niko1221/Strata/issues/2197) favored MTP on four
+IQ3_XXS prompts. These reports differ in model quantization, memory residency or hardware from this rig.
+
+2026-11-20 Wave 1 & Wave 2 host/peer/GPU optimizations (`strata-opt-v2`) on the same dual 2080 Ti 22 GB +
+Xeon E5-2696 v3 rig (Q8_0, MTP 4, INT8 K/V 32K resident, 256K context, `--vram-reserve-mib 1000`, thinking
+sampler `temperature=1.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0, repetition_penalty=1.0`,
+`reasoning_effort="xhigh"`):
+- Fixed startup NVMe thrashing when 100% of experts live in VRAM + RAM complement (`generate.cpp`: disable
+  default file-tier `io_prefetch` and `RouterLookahead` when `unbacked == 0`, eliminating ~50.4 GB of unused
+  `pread` calls and cutting warm TTFT from 7.34 s to 0.83–0.89 s).
+- Fixed upstream `STRATA_FUSE_HEAD_GR=1` + `STRATA_HC_Q8=1` correctness bug (`verify.cpp`: `mix_q8` path now
+  honors `fuse_head_gr` and applies layer 47's FFN output).
+- Added opt-in `STRATA_EXCHANGE_ROTATE=1` soft-commit pointer rotation + portable `xstage_`, `STRATA_ADAPT_ASYNC_D2H=1`
+  layer-ordered D2H/H2D overlap without host stream sync, `STRATA_PEER_ASYNC=1` dedicated GPU 1 submit thread,
+  `STRATA_POOL_FUSE_QH=1` fused L1 Q8_0 `quant_h` in Phase 5, `STRATA_COMBINE_DIRECT=1` fused mapped+hits+combine
+  kernel (`native_moe_combine_multi_mapped`, -96 launches/window), `STRATA_TSUM=1` transposed butterfly support
+  inside `gr_up_q8_q32_kernel`, and `STRATA_PRECAPTURE_MAX_T=6` startup graph pre-capture before `READY`.
+- Verified on rig: `file_expert_source_test` (`--rotation-gpu`, `--resident-gpu` 6/6, `--peer-gpu` 6/6),
+  `native_arithmetic_parity` (4,948,992 bitwise comparisons with `STRATA_Q8_CPU_PAIR=1 STRATA_POOL_FUSE_QH=1`),
+  `native_multi_parity` (`combine mapped (direct) bitwise (8 cases)`), `gr_parity` (`STRATA_TSUM=1 STRATA_GR_Q8_PFS=1
+  STRATA_GR_Q32_G=2`, 0 failures), and locally `serve.test_server.ThinkingBudget` (22/22) + `git diff --check`.
+  HIP/SYCL/Metal builds were not run (no HIP/SYCL/Metal toolchains on this machine).
+- Measured non-CPU window time fell from 24.7–26.9 ms/window (`strata-exact-limit`) to 19.4–21.2 ms/window
+  (`strata-opt-v2`): `peer host submit` 1.4–2.2 → 0.01 ms, `peer wait` 0.7–1.9 → 0.1–0.4 ms, `adapt join`
+  0.8–1.0 → 0.00–0.03 ms, `GPU-reach wait` 14.5–16.4 → 13.9–15.4 ms, `other` (capture stalls) 0.00 ms.
+- Live-sampling 3-arm A/B (`opt-v1/live_ab/{ctrl,opt-v2,opt-v2-mmap}.*`, one fresh worker per arm, sampled
+  continuations differed):
+  - `warm`: 7.34 s / 29.7 tok/s (`ctrl`) → 0.89 s / 36.7 (`opt-v2`) → 0.83 s / 49.0 (`opt-v2-mmap`)
+  - `sql` (256t): 33.7 (5s floor 28.9) → 39.9 (36.6) → 39.7 (38.0) tok/s
+  - `agent2k` (2048t): 42.2 (floor 36.4, 50.9 s) → 47.0 (floor 39.3, 46.0 s) → 46.4 (floor 40.8, 46.7 s) tok/s
+  - `long8k` (7868t pp / 256t dec): 1092.3 / 40.3 → 1078.7 / 48.3 → 1061.1 / 42.2 tok/s
+  - `sql2` (fresh 256t post-2K+8K): 37.8 → 36.2 → 41.0 (floor 39.7) tok/s
+  Default `--ple-io direct` (`stage 0.01 ms/win`) beat `--ple-io mmap` (`stage 0.68–0.94 ms/win`);
+  `STRATA_ADAPT_LONG_DECAY=0.98` raised sustained hit rates +3.3 to +6.0% without hurting `sql2`.
+- Rejected / reverted: `--vram-reserve-mib 640` (too low, 158 MiB free), `STRATA_GDN_SPLIT=1` (incompatible with
+  `--lookup-max-t 12` batched GDN commit), `STRATA_SIDE_MIXER=2` / `v2-mmvq` / `v2-prio` (regressed `GPU-reach wait`
+  +0.2–1.0 ms/win on this sm_75 card).
+- Deployed `strata-opt-v2` + `--aux-cpus auto` + default `--ple-io direct` + Wave 1/2 opt-in flags +
+  `STRATA_ADAPT_LONG_DECAY=0.98` to `/home/ubuntu/models/swap/Runner/strata-qwen.json` (backup at
+  `strata-qwen.json.bak-20261120`). Authenticated live `llama-swap` verification on `Qwen3.8-Flash-Next-Q8`:
+  `agent2k` 45.7 tok/s overall (44.7 thinking, 49.1 answer with 1653/1672 reused in 269 ms), `long8k` 1075.7 pp /
+  47.4 dec tok/s, 645 MiB free on GPU 0 and 205 MiB free on GPU 1, 27.3 GB host memcpy avoided by rotation,
+  0 file-tier expert reads.
+
+## 8. Passed locally already (no rig needed)
+
+- 2026-11-11 peer residency: CUDA 13.2, MSVC 14.50, sm_86, Windows, RTX 3070 Laptop 8 GiB. Built the
+  CUDA engine library and `file_expert_source_test`, and compiled the modified `generate.cpp` translation
+  unit. `file_expert_source_test --resident-gpu`: all six configurations passed, eight exchange rounds
+  each, with exact uploaded/evicted bytes. `file_expert_source_test --rotation-gpu`: existing rotation,
+  Foresight and replacement regressions passed. These use synthetic weights, not Qwen inference.
+  Dual-device execution, Linux/Turing runtime, end-to-end model output and speed remain untested.
+  HIP/SYCL builds are also not run; their toolchains are unavailable here.
+- `nv_defaults_test`: ok (base 3, MAX 11 entries, off switches, 026, other archs unchanged).
+- `native_arithmetic_parity`: 8/8 CTest variants, 4,948,992 finite bitwise comparisons each; a production-
+  dispatch probe prints the identical gu+down hash with KQ256 on/off (ggml avx2=1 fma=1 confirmed).
+- `native_expert_parity.cpp` edit: compile-checked with MSVC (full run needs the CUDA build).
+- GDN kh kernel + parity harness: compiled for sm_75 and sm_86 (nvcc 13.2).
+- 2026-11-11: restricted the GDN `=2` architecture exception to sm_75. Full `src/prefill/kernels.cu`
+  compiled again for sm_75 and sm_86 with CUDA 13.2/MSVC. Existing float-overflow warnings remain elsewhere
+  in the file. `git diff --check` passed. GPU execution is pending; HIP/SYCL toolchains are unavailable here.
+
+## Parked / follow-ups
+
+- First extra capacity test: run `--layer-split auto`, record its boundary, then compare that explicit
+  boundary with and without `--trim-stage-weights`. Explicit placement lets both cards omit other layers'
+  dense weights, freeing expert-cache slots. Auto with trim can retain the first card's full dense copy.
+  Re-tune the boundary only after isolating the trim effect (docs/MULTI_GPU.md, generate.cpp).
+- First host-scheduling test: `--aux-cpus auto` vs off. Then compare default workers with 8 and 12 workers,
+  keeping the winning auxiliary-thread placement fixed. Record actual placement and DDR3 bandwidth.
+  The default already uses physical cores and reserves host/helper capacity (docs/DETAILS.md).
+- Drafting test: serial layer split with DFlash2 vs MTP with explicit pipeline windows. CUDA sm_75 is
+  admitted but has no measured DFlash2 class in `strata_control/drafting.py`. Explicit DFlash2 needs completed
+  stage taps and disables this pipeline. Record accepted tokens per window and first-token latency.
+- If multiple requests are a real workload, test batching separately and report both aggregate throughput
+  and per-request latency. More GPU activity alone does not establish faster replies.
+- The all-cards split engine requires every routed expert in VRAM. Q8's 119.5 GiB of experts exceeds these
+  two cards' combined capacity (docs/SPLIT_ENGINE.md). The partial-residency layer/peer paths are relevant here.
+
+- FlashQLA step 2 subgroup port — only if section 4 pays.
+- Upstream PR prep: sections 1-2 are default changes without on-rig measurement; they must earn the
+  default here or become opt-in first. One problem per PR; area tags; build every backend touched.
+- The KQ256 Q8_0 in-engine number is unmeasured — section 5 decides whether it is worth recommending
+  on DDR3 boxes.

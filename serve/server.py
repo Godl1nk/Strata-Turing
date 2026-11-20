@@ -1160,6 +1160,7 @@ class StrataEngine:
         self.ended, self.unloaded = True, True
         self.max_context = int(args[args.index("--max-context") + 1]) if "--max-context" in args else 4096
         self.can_stop = False            # the engine honours a STOP line mid-request (READY <ctx> stop)
+        self.exact_limit = False         # the native engine commits only the output cap's input rows
         self.last = {}
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
         self.terminal_stages: list[dict] = []  # final layer ranges from this engine start's bounded stderr log
@@ -1243,6 +1244,7 @@ class StrataEngine:
                 f = line.split()
                 self.max_context = int(f[1])
                 self.can_stop = "stop" in f[2:]
+                self.exact_limit = "exact_limit" in f[2:]
                 self.multi = next((int(x[6:]) for x in f[2:] if x.startswith("multi=") and x[6:].isdigit()), 0)
                 break
         loading.set()
@@ -6472,8 +6474,14 @@ class Service:
                     while True:
                         segment_before = getattr(self.engine, "last", None)
                         segments_before = len(segments)     # (#879: a pass sent again leaves no segment)
-                        gen = self.engine.generate(prompt, max_new - n, sampling, cancel, embeddings=emb) if emb \
-                            else self.engine.generate(prompt, max_new - n, sampling, cancel)
+                        pass_limit = max_new - n
+                        bounded_thinking = (getattr(self.engine, "exact_limit", False) and not emb and
+                                            budget is not None and parser.state == "reasoning" and
+                                            0 < budget - thought < pass_limit)
+                        if bounded_thinking:
+                            pass_limit = budget - thought
+                        gen = self.engine.generate(prompt, pass_limit, sampling, cancel, embeddings=emb) if emb \
+                            else self.engine.generate(prompt, pass_limit, sampling, cancel)
                         recover_prompt = None
                         seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
@@ -6553,6 +6561,8 @@ class Service:
                                     # at a clean point: no tag held back, no character split across tokens
                                     if thought >= budget and parser.clean and not detok.pending():
                                         wrap = True
+                                        if bounded_thinking and len(seg) == pass_limit:
+                                            continue   # let the exact-length pass reach DONE before wrapping
                                         break
                                 if force:
                                     if any(ev.kind in ("tool_start", "tool_call") for ev in evs):
@@ -6654,6 +6664,12 @@ class Service:
                                 prompt = prompt + seg + extra
                                 finish = "length"
                                 continue
+                        if (bounded_thinking and len(seg) == pass_limit and not (wrap or opens) and
+                                not cancel.is_set() and (stops is None or stops.hit is None) and not (looped or repeated)):
+                            # A token may be part of a character or tag, or thinking may have ended
+                            # naturally. Continue the model with the parser and detokenizer still live.
+                            prompt = prompt + seg
+                            continue
                         if not (wrap or opens) or cancel.is_set():
                             break
                         # #123: the thinking reached reasoning_budget_tokens.  Close it the way the model would (a

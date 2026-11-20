@@ -43,6 +43,17 @@ int old_rule(const WindowRuleIn& in) {
 
 int main() {
     std::printf("window_rule_test\n");
+    strata::spec::HostExpertPressure pressure;
+    for (int i = 0; i < 7; ++i)
+        check(!pressure.observe(34, 100), "pressure waits for a full initial sample");
+    check(pressure.observe(34, 100), "sustained CPU misses enable cost-aware MTP");
+    check(pressure.observe(0, 0), "invalid counters preserve the current policy");
+    for (int i = 0; i < 24; ++i)
+        check(pressure.observe(22, 100), "hysteresis keeps the cost policy in the middle band");
+    for (int i = 0; i < 24; ++i) pressure.observe(10, 100);
+    check(!pressure.observe(10, 100), "recovering cache coverage restores wide MTP");
+    for (int i = 0; i < 24; ++i)
+        check(!pressure.observe(22, 100), "the middle band does not reenable the policy");
     const float p[8] = {0.9f, 0.8f, 0.3f, 0.9f, 0.9f, 0.9f, 0.9f, 0.9f};
     {   // 1. the table
         WindowRuleIn in;

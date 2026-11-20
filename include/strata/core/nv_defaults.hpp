@@ -1,11 +1,18 @@
-// strata/core/nv_defaults.hpp - the per-architecture defaults of switches that are exact (bitwise) on NVIDIA sm_86 and sm_60.
+// strata/core/nv_defaults.hpp - the per-architecture defaults of switches that are exact (bitwise) on NVIDIA sm_75, sm_86 and sm_60.
 //
 // 148-nv measured every switch of the 0.1.45 bit-exact ON set, one at a time and in the stacked set, on an RTX 3060, an RTX A4000
 // (sm_86) and a Tesla P100 (sm_60): a switch is in a table only when its token ids equal the default's and it was faster on that
 // architecture (5+ interleaved pairs of fresh engines, noise arm, equal expert-cache slots; notes-148-nv.md).  The identity gate
-// (10 prompts + exact_pp 4K/20K, fixed flags) is IDENTICAL with the whole table on.  Switches that change bits, hang or lost speed
-// on a card (STRATA_EXCHANGE_ROTATE, STRATA_PCIE_BALANCE, STRATA_QSA_WARP, ...) are not in any table.
+// (10 prompts + exact_pp 4K/20K, fixed flags) is IDENTICAL with the whole table on.  The sm_75 table stands on its kernel authors'
+// measurements on an RTX 2080 Ti and a CMP 50HX (bitwise; this tree still has no sm_75 card), plus the 2080 Ti runs of EXPDEC and
+// QSA_ROWS.  Switches that change bits, hang or lost speed on a card (STRATA_EXCHANGE_ROTATE, STRATA_PCIE_BALANCE, STRATA_QSA_WARP, ...)
+// are not in any table.
 //
+//   STRATA_SM75_PERF=0   turns the sm_75 table off (RTX 20 / Turing).  The table sets the bitwise Turing kernel series
+//                        (STRATA_SM75_PERF=1), STRATA_EXPDEC and STRATA_QSA_ROWS.  New here, so STRATA_DEFAULTS=026 also turns it off.
+//   STRATA_SM75_MAX=1    adds the exact switches measured on other NVIDIA cards but not on sm_75: STRATA_ADAPT_NOWAIT,
+//                        STRATA_ADAPT_LAG=2, STRATA_ATTN_DAILY, STRATA_SIDE_MIXER=2, STRATA_B6_MMVQ_ROWS, STRATA_GU_SWIGLU,
+//                        STRATA_NO_MMVQ_ROWS2 and STRATA_CPU_IQ_ALL_EXACT1 (AVX2 CPUs only).
 //   STRATA_SM86_PERF=0   turns the sm_86 table off (cards of compute capability 8.6: RTX 3050-3090, RTX A2000-A6000)
 //   STRATA_SM60_PERF=0   turns the sm_60 table off (Pascal GP100: Tesla P100)
 //   STRATA_SM121_PERF=0  turns the sm_121 table off (GB10: NVIDIA DGX Spark; new in 0.2.7.1, also off under STRATA_DEFAULTS=026).  Its

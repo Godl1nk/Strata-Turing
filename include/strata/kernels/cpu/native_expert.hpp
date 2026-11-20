@@ -67,6 +67,10 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
 void native_quant_act(const NativeFmt& f, const float* x, void* dst);
 /// h (n_ff floats) -> the down activation (h_bytes), rotated first when the layer is Hadamard-folded.
 void native_quant_h(const NativeFmt& f, const float* h, void* dst);
+/// Whether h can be quantized independently per 32-element block (Q8_0, no Hadamard, no act dump).
+bool native_quant_h_blockable(const NativeFmt& f);
+/// Quantize [r0, r1) (multiples of 32) of h directly into its matching blocks in dst.
+void native_quant_h_range(const NativeFmt& f, const float* h, void* dst, int r0, int r1);
 
 /// From how many tokens native_gu_rows gives this gate/up type to a multi-token kernel (#152; ggml-cpu's per-token dot
 /// below that).  1: a token's rows are the same alone and in any group.

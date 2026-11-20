@@ -50,6 +50,30 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_FUSE_DECODE", "1"},         // -1.3
             {"STRATA_GR_UP75", "1"},             // -1.2
         };
+    } else if (mj == 7 && mn == 5) {
+        // RTX 20 (Turing).  The kernel series was measured by its authors on an RTX 2080 Ti and a CMP 50HX and is bitwise;
+        // STRATA_EXPDEC (+1.1% decode at 131k) and STRATA_QSA_ROWS are bitwise and measured on the 2080 Ti.  This tree still
+        // has no sm_75 card, so the table stands on those measurements.  New here, so STRATA_DEFAULTS=026 leaves it out,
+        // like the sm_121 table.
+        if (off("STRATA_SM75_PERF") || defaults026) return t;
+        t = {
+            {"STRATA_SM75_PERF", "1"},   // the bitwise Turing kernel series (sm75_series.hpp)
+            {"STRATA_EXPDEC", "1"},      // +1.1% decode at 131k on a 2080 Ti, output identical (docs/EXPERTDEC.md)
+            {"STRATA_QSA_ROWS", "1"},    // exact; measured on a 2080 Ti (docs/QSAROWS.md)
+        };
+        // STRATA_SM75_MAX=1: the exact switches that are on by default on other NVIDIA tables but were never measured on
+        // sm_75.  All bitwise, so the answers cannot move; opt-in because the speed on Turing is unknown.
+        const char* mx = std::getenv("STRATA_SM75_MAX");
+        if (mx != nullptr && std::atoi(mx) != 0) {
+            t.push_back({"STRATA_ADAPT_NOWAIT", "1"});       // exact; with ADAPT_LAG below, in the sm_86 / sm_60 tables
+            t.push_back({"STRATA_ADAPT_LAG", "2"});          // exact; +7.9% on a DDR3 Xeon E5-2673 v3 + PCIe 3.0 x8 box (#906)
+            t.push_back({"STRATA_ATTN_DAILY", "1"});         // decode attention on PR #540's kernel (exact)
+            t.push_back({"STRATA_SIDE_MIXER", "2"});         // GDN gates / QSA indexer on graph branches (exact)
+            t.push_back({"STRATA_B6_MMVQ_ROWS", "1"});       // exact multi-column MMVQ rows
+            t.push_back({"STRATA_GU_SWIGLU", "1"});         // exact: gate/up + SwiGLU + q8_1 in one launch (sm_86 table, -0.8/-1.4 drop-one)
+            t.push_back({"STRATA_NO_MMVQ_ROWS2", "1"});      // dense Q8_0 GEMVs one row per block (exact; sm_86 auto, +1-4% on an A4000)
+            t.push_back({"STRATA_CPU_IQ_ALL_EXACT1", "1"});  // AVX2 CPUs without AVX-512 (exact; the CPU check decides)
+        }
     } else if (mj == 12 && mn == 1) {
         // GB10 (NVIDIA DGX Spark, 48 SMs, unified memory): only what was measured on that part goes in.  New in 0.2.7.1, so
         // STRATA_DEFAULTS=026 (the master switch of everything since 0.2.6) leaves the table out, like STRATA_SM121_PERF=0.
@@ -96,14 +120,16 @@ std::vector<std::string> apply_nv_defaults(int major, int minor) {
         set.push_back(kv.first);
     }
     if (!set.empty()) {
-        const bool sm86 = mj == 8;
+        const bool sm86 = mj == 8 && mn == 6;
+        const bool sm75 = mj == 7 && mn == 5;
         const bool sm121 = mj == 12 && mn == 1;
-        // sm_86 / sm_60: bit-exact switches.  sm_121: the fused prompt path and the FP4-activation NVFP4 prompt round differently from the
+        const char* arch = sm86 ? "sm_86 (Ampere)" : sm75 ? "sm_75 (Turing)" : sm121 ? "sm_121 (GB10)" : "sm_60 (Pascal)";
+        const char* off_switch = sm86 ? "STRATA_SM86_PERF" : sm75 ? "STRATA_SM75_PERF" : sm121 ? "STRATA_SM121_PERF" : "STRATA_SM60_PERF";
+        const bool newer_than_026 = sm121 || sm75;
+        // sm_86 / sm_60 / sm_75: bit-exact switches.  sm_121: the fused prompt path and the FP4-activation NVFP4 prompt round differently from the
         // paths they replace (24 of 24 greedy answers were identical on the Spark; no KL run), so the line does not say "exact".
         std::fprintf(stderr, "strata: %s: %zu %sspeed switches on by default (%s=0 turns them off%s; a switch you set is kept): ",
-                     sm86 ? "sm_86 (Ampere)" : sm121 ? "sm_121 (GB10)" : "sm_60 (Pascal)", set.size(), sm121 ? "" : "exact ",
-                     sm86 ? "STRATA_SM86_PERF" : sm121 ? "STRATA_SM121_PERF" : "STRATA_SM60_PERF",
-                     sm121 ? ", as does STRATA_DEFAULTS=026" : "");
+                     arch, set.size(), sm121 ? "" : "exact ", off_switch, newer_than_026 ? ", as does STRATA_DEFAULTS=026" : "");
         for (size_t i = 0; i < set.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", set[i].c_str() + 7);
         std::fprintf(stderr, "\n");
     }

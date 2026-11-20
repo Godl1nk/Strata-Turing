@@ -282,8 +282,15 @@ Profiling switches: `STRATA_PREFILL_TIMING=1`, `STRATA_DECODE_TIMING=1`, `STRATA
 
 ## Quadro RTX 8000 and other Turing cards
 
-Turing (sm_75) has FP16 tensor cores but no native BF16 or TF32 tensor cores. Two existing, opt-in switches are worth comparing
-on your own workload:
+Turing (sm_75) has FP16 tensor cores but no native BF16 or TF32 tensor cores. The bitwise Turing kernel series (Q4/Q8 matvec
+tables, QSA rows, prompt attention and the rest of `sm75_series.hpp`) is on by default on a 7.5 card; `STRATA_SM75_PERF=0` turns
+it off. A two-stage split of two 18 GiB-or-larger 7.5 cards also gets the pipelined decode by default (`--pipeline-windows 2`,
+draft layer on the first card; `STRATA_SM75_PIPELINE=0` turns it off). `STRATA_SM75_MAX=1` adds the remaining exact switches
+(the adaptive tier's lagged no-wait swaps, decode attention on PR #540's kernel, the side mixer, the B6 MMVQ rows, the fused
+gate/up+SwiGLU launch, the one-row dense Q8_0 GEMVs and the AVX2 CPU expert rows) that are on by default on other NVIDIA cards but unmeasured on sm_75. `STRATA_GDN_KEYHEAD=2` (opt-in, same bits) runs the prompt's DeltaNet recurrence with
+the three value heads of a key head in one thread — 2 barriers a token instead of 5, the kernel sm_80+ cards already use by
+default. Not measured on Turing yet; `gdn_rec_parity --bench` times it against the default. The two switches below change
+rounding, so they stay opt-in:
 
 - `STRATA_BF16_TC=1` converts BF16 projection operands to FP16 and uses FP16 tensor cores with FP32 accumulation. Default on sm_75
   is off; `=0` restores the cuBLAS BF16 path. Values outside FP16 range clamp to +-65504, and differently ordered sums can round

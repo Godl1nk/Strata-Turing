@@ -6328,6 +6328,19 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         return false;
 #endif
     }();
+    // Reuse each Q8 weight block across the verify rows and fuse the activation quantizer.
+    // The Q8 S27 load/apply follows the full-warp Q8 reduction order.
+    static const bool q8_v2 = env_on("STRATA_EXPERT_Q8_V2");
+    if (q8_v2 && !g_old_kernels && !nib_layout(L) && g_exp_phase == 0 &&
+        L.had_block == 0 && L.gu_type == 8 && L.d_type == 8 &&
+        L.n_embd == 2560 && L.n_ff == 640 &&
+        (grid_groups <= 0 || grid_groups >= cap_groups)) {
+        s27_launch<8, 8, true, 4, 4, false>(L, cap_groups, s, grp_ptr, grp_start, n_groups,
+                                            ent_dst, ent_tok, X, gate, up, h, hq, out,
+                                            (long long) cap_entries * L.n_ff);
+        check("native_expert_grouped (q8 v2)");
+        return;
+    }
     // Qwen3.6-35B-A3B (n_embd 2048, n_ff 512, Q4_K / Q5_K gate+up, Q5_K down): the same kernels, the geometry only sizes the grid
     const bool q36geo = L.n_embd == 2048 && L.n_ff == 512 && L.d_type == 13;
     if (v2k && (L.gu_type == 12 || L.gu_type == 13) &&
