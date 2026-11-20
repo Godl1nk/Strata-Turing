@@ -437,12 +437,12 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
 }
 
 bool native_quant_h_blockable(const NativeFmt& f) {
-    return f.d_act == (int) GGML_TYPE_Q8_0 && !f.had_d && !act_dump().on && f.n_ff > 0 && (f.n_ff % 32) == 0;
+    return f.d_act == 8 && !f.had_d && !act_dump().on && f.n_ff > 0 && (f.n_ff % 32) == 0;
 }
 
 void native_quant_h_range(const NativeFmt& f, const float* h, void* dst, int r0, int r1) {
     if (r1 <= r0) return;
-    traits(f.d_act)->from_float(h + r0, (uint8_t*) dst + (size_t) (r0 / 32) * 34u, r1 - r0);
+    traits(f.d_act).from_float(h + r0, (uint8_t*) dst + (size_t) (r0 / 32) * 34u, r1 - r0);
 }
 
 int native_gu_mt_min(int gu_type) {
