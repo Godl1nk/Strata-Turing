@@ -1200,6 +1200,37 @@ sampler `temperature=1.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0,
   - Live `llama-swap` (`Strata-Qwen.sh` → `source-0217/terminal`, `strata-qwen.json` → `source-0217/build/strata-0217-opt-v2`,
     backups at `*.bak-pre0217`): cold spawn + first reply `128.90 s`, `live_long8k` (7,753t) **`1,096.8` pp engine
     (`1,089.4` client) / `52.1` dec engine (`52.69` client)**, `0.0 MB` file-tier reads, 653 / 301 MiB free VRAM.
+- **2026-11-21 community fork audit & `sm_75` Q8_0 tests (`strata-0217-opt-v3`):**
+  - **Adopted (code, MIT, opt-in): `STRATA_Q8_LOADX=1`** in `engine/src/kernels/cuda/native_mmvq.cu` (ported from
+    `fushengss/Strata-2080TI` commit `c9b001b`, gated opt-in behind `STRATA_Q8_LOADX=1` so the default path stays
+    byte-identical). Loads each column's `Q8_1` activation once per block across `ROWS=2` rows for
+    `SmallTraits<Q80Block, 8>`.
+    - Parity: `mmvq_multi_parity` **148,480 / 148,480 outputs bitwise equal, 0 differ** (default, `STRATA_Q8_LOADX=1`,
+      and `STRATA_TSUM=1 STRATA_Q8_LOADX=1`).
+    - Microbench (`q8_gemv_bench --cols 2,3,4,5 --iters 80 --bw 616` on RTX 2080 Ti, `STRATA_TSUM=1`): at `T=4`,
+      `GDN qkv` `90.6 → 56.8 µs` (−37.3%, `307 → 490 GB/s`), `GDN gate` `55.9 → 35.6 µs` (−36.3%), `GDN/QSA out`
+      `53.7 → 34.9 µs` (−35.0%), `QSA q` `87.2 → 67.4 µs` (−22.7%), `head 2560->248320` `1671.4 → 1317.3 µs`
+      (−21.2%, `404 → 513 GB/s`). Beat `STRATA_NO_MMVQ_ROWS2=1` on every shape (`66.5 / 41.4 / 38.8 / 79.0 / 1734.1 µs`).
+    - End-to-end greedy A/B (`strata-0217-opt-v3`, unlocked clocks): `GPU-reach wait` fell on every prompt by
+      **−0.54 to −1.09 ms/window** (`warm` `15.75 → 15.06 ms`, `50.3 → 51.1 tok/s`; `code` answer `15.98 → 14.89 ms`,
+      `41.6 → 44.0 tok/s`; `math` `15.71/15.77 → 14.97/15.06 ms`, `34.5 → 37.2 tok/s`; `long10k` `15.98 → 15.44 ms`,
+      `37.5 → 38.4 tok/s`). Zero extra VRAM or GPU power.
+  - **Adopted (live deployment only, external weight file under Qwen Community License 1.0): `mtp/rt-tuned`**
+    (`DevDock-AI/Speedy` v0.5.0 self-distilled `mtp-tuned-dense.bin`, 116,099,072 B, SHA-256
+    `dfe18647e0c95d05302907be88f021590119645a1567fcd770c8d309df852d75`, kept in `mtp/rt-tuned/` with license notice;
+    stock `mtp/rt/` preserved). Lossless (target verifies every token). Fixed-cache greedy A/B (`--adapt-every 1000000`,
+    `STRATA_Q8_LOADX=1`): `warm` `83.3% → 87.0%` (`51.4 → 51.6 tok/s`, identical SHA `af45a9b3`), `math` `77.8% → 79.6%`
+    (`27.4 → 28.3 tok/s`), `long10k` `67.4% → 73.1%` (`2.48 → 2.85 tok/win`, `39.4 → 43.1 tok/s`, +9.4%); adaptive
+    greedy A/B `long10k` `62.2% → 73.2%` (`38.4 → 42.1 tok/s`); sampled A/B `long10k` `42.4 → 44.8 tok/s`, `agent1k_b`
+    `41.4 → 45.4 tok/s`.
+  - **Rejected: GPU clock lock (`sudo nvidia-smi -lgc 1900,2100`)** on GPU 1 (`1350 → 1875 MHz`) and both GPUs.
+    Zero prefill gain (`long10k` `762.4 → 760.7 / 761.4 tok/s`) and zero `GPU-reach wait` gain (`15.06 → 15.11 / 15.19 ms`),
+    while adding +35 W GPU 1 power (`79 → 115 W`), +9°C GPU temp, and pushing Xeon `package_throttle_count` delta from
+    `39 → 3,750 / 5,719`. Reverted with `nvidia-smi -rgc`.
+  - **Live `llama-swap` verification (`strata-0217-opt-v3` + `STRATA_Q8_LOADX=1` + `mtp/rt-tuned`, backup at
+    `strata-qwen.json.bak-pre-loadx-20261121`):** cold spawn + `warm` **`128.79 s`** (`51.9 tok/s`, `20/23` = 87.0%
+    drafts accepted), `live_long8k` **`1,108.7 tok/s` prefill** (`7.02 s` TTFT) / **`46.1 tok/s` decode**, `649 / 301 MiB`
+    free VRAM (`60°C / 47°C`). Not run: HIP, SYCL, Metal builds.
 
 ## 8. Passed locally already (no rig needed)
 

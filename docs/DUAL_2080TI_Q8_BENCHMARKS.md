@@ -29,7 +29,7 @@ All fork additions are **opt-in** behind environment flags; when unset, the defa
 | **Exchange & async overlap** | `STRATA_EXCHANGE_ROTATE=1`, `STRATA_ADAPT_ASYNC_D2H=1`, `STRATA_PEER_ASYNC=1`, `STRATA_ADAPT_OVERLAP=1`, `STRATA_ADAPT_OVERLAP_RESIDENT=1` | Soft-commit exchange rotation avoids host memcpy on adaptive swaps (25–28 GB avoided per session); async D2H and async peer submit thread drop `peer submit` from `1.4–2.2` → `0.01 ms/win`, `peer wait` to `0.05–0.30 ms/win`, and `adapt join` from `0.8–1.0` → `0.00–0.02 ms/win`. |
 | **Adaptive cache retention** | `STRATA_ADAPT_RANK_PRIOR=4`, `STRATA_ADAPT_LONG_DECAY=0.98` | Preserves high-ranked experts and extends adaptive decay after 512 tokens (+3.3–6.0% sustained hit rate). |
 | **CPU Q8 AVX2 & pool** | `STRATA_Q8_CPU_PAIR=1`, `STRATA_POOL_FUSE_QH=1` | Fuses Q8_0 gate/up activation loads on AVX2/FMA and fuses Q/H quantization into pool tasks (updated for v0.2.16 `STRATA_OWN_CPU_QUANT=1`). |
-| **Turing CUDA decode & verify** | `STRATA_EXPERT_Q8_V2=1`, `STRATA_PRECAPTURE_MAX_T=6`, `STRATA_COMBINE_DIRECT=1`, `STRATA_TSUM=1`, `STRATA_GR_Q8_PFS=1`, `STRATA_GR_Q32_G=2`, `STRATA_FUSE_HEAD_GR=1`, `STRATA_QFUSE=1`, `STRATA_PA_V2T=1` | Grouped Q8 GPU weight reuse, pre-captured verify graphs (eliminating first-request capture stalls), direct combine without intermediate copy, register-staged Turing QSA prefill attention, and fused Q8 head/GR kernels. |
+| **Turing CUDA decode & verify** | `STRATA_Q8_LOADX=1`, `STRATA_EXPERT_Q8_V2=1`, `STRATA_PRECAPTURE_MAX_T=6`, `STRATA_COMBINE_DIRECT=1`, `STRATA_TSUM=1`, `STRATA_GR_Q8_PFS=1`, `STRATA_GR_Q32_G=2`, `STRATA_FUSE_HEAD_GR=1`, `STRATA_QFUSE=1`, `STRATA_PA_V2T=1` | Multi-column Q8_0 activation reuse across `ROWS` (`STRATA_Q8_LOADX=1`, from `Strata-2080TI` `c9b001b`, MIT: `T=4` dense/head GEMVs −21% to −37%, bitwise identical), grouped Q8 GPU weight reuse, pre-captured verify graphs, direct combine without intermediate copy, register-staged Turing QSA prefill attention, and fused Q8 head/GR kernels. |
 | **Cold startup I/O** | `STRATA_UNBUFFERED_LOAD=1` | Uses Linux kernel AIO + `O_DIRECT` during startup fills/RAM copy instead of page-cache-thrashing `mmap`, cutting cold startup from **~220 s → 133 s** with zero runtime impact (all experts stay resident). |
 
 ## Measured End-to-End Results
@@ -72,6 +72,8 @@ Without `STRATA_PF_PEER_OWN=1`, v0.2.16 (`STRATA_PF_OWN_ONLY`) declined peer pre
 - `./build/file_expert_source_test --resident-gpu` — **PASS**
 - `./build/file_expert_source_test --peer-gpu` — **PASS** (6/6 physical 2-GPU exchange & residency cases)
 - `./build/native_multi_parity` — **0 failures** (including direct combine bitwise checks)
+- `STRATA_TSUM=1 STRATA_Q8_LOADX=1 ./build/mmvq_multi_parity` (and `STRATA_TSUM=0`) — **148,480 / 148,480 outputs compared, 0 differ bitwise**
+- `STRATA_TSUM=1 STRATA_Q8_LOADX=1 ./build/q8_gemv_bench --cols 2,3,4,5 --iters 80 --bw 616` — `T=4`: `GDN qkv` `90.6 → 56.8 µs` (−37.3%), `GDN gate` `55.9 → 35.6 µs` (−36.3%), `GDN/QSA out` `53.7 → 34.9 µs` (−35.0%), `QSA q` `87.2 → 67.4 µs` (−22.7%), `head` `1671.4 → 1317.3 µs` (−21.2%)
 - `STRATA_TSUM=1 STRATA_GR_Q8_PFS=1 STRATA_GR_Q32_G=2 ./build/gr_parity` — **0 failures** (including `STRATA_HC_Q8 + q8_inject + STRATA_TSUM`)
 
 ### Not Run
@@ -122,6 +124,7 @@ Example `strata-qwen.json` (replace `<...>` placeholders with your local paths):
   ],
   "env": {
     "STRATA_UNBUFFERED_LOAD": "1",
+    "STRATA_Q8_LOADX": "1",
     "STRATA_Q8_CPU_PAIR": "1",
     "STRATA_PEER_HOT_FIT": "1",
     "STRATA_ADAPT_OVERLAP": "1",

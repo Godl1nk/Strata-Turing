@@ -1194,6 +1194,22 @@ struct SmallTraits<Q80Block, 8> {
         const float d1 = __low2float(x->ds);
         return r.d0 * d1 * float(sumi);
     }
+    // STRATA_Q8_LOADX=1 (opt-in, from Strata-2080TI c9b001b): load each column's activation block once
+    // and reuse it across ROWS rows of the block (bitwise identical to apply).
+    struct X { int u[2]; float d1; };
+    __device__ static X load_x(const Q81Block* __restrict__ x, int iqs) {
+        X r;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) r.u[i] = reinterpret_cast<const int*>(x->qs)[iqs + i];
+        r.d1 = __low2float(x->ds);
+        return r;
+    }
+    __device__ static float apply_x(const W& r, const X& xv) {
+        int sumi = 0;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) sumi = STRATA_DP4A(r.v[i], xv.u[i], sumi);
+        return r.d0 * xv.d1 * float(sumi);
+    }
 };
 
 template<>
@@ -1238,9 +1254,22 @@ static bool s26_tsum_on() {
     return on;
 }
 
+// Opt-in STRATA_Q8_LOADX=1 (from Strata-2080TI c9b001b): multi-column Q8_0 loads each column's
+// activations once per block and reuses them across ROWS rows (default off, bitwise identical).
+template<typename F, typename = void> struct has_load_x : std::false_type {};
+template<typename F> struct has_load_x<F, std::void_t<typename F::X>> : std::true_type {};
+
+static bool q8_loadx_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_Q8_LOADX");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
+}
+
 // S26 STRATA_LFUSE (PAIR): blocks n_out.. compute the same rows of w2 into y2 (two matrices of one shape on one
 // input in one launch; each output's code is the single matrix's)
-template<typename F, int NCOLS, int NW, int ROWS, bool TS = false, bool PAIR = false>
+template<typename F, int NCOLS, int NW, int ROWS, bool TS = false, bool PAIR = false, bool LOADX = false>
 __launch_bounds__(NW * WARP, (ROWS <= 2 ? 4 : 1))
 __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w, const Q81Block* x_, float* y_,
                                          int n_in, int n_out,
@@ -1286,14 +1315,28 @@ __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w
     for (; kbx < blocks_per_row; kbx += BPI) {
         const int kby = kbx * F::KBY;
         const int kqs = F::kqs(tid);
+        if constexpr (LOADX && has_load_x<F>::value && ROWS > 1) {
+            typename F::W wv[ROWS];
 #pragma unroll
-        for (int i = 0; i < ROWS; ++i) {
-            if (row0 + i < n_out) {
-                const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
-                const typename F::W wv = F::load(w + block, kqs);      // once per (row, block)
+            for (int i = 0; i < ROWS; ++i)
+                if (row0 + i < n_out) wv[i] = F::load(w + std::size_t(row0 + i) * blocks_per_row + kbx, kqs);
 #pragma unroll
-                for (int j = 0; j < NCOLS; ++j)                         // then per column
-                    tmp[j][i] += F::apply(wv, x + std::size_t(j) * x_stride + kby, kqs);
+            for (int j = 0; j < NCOLS; ++j) {
+                const typename F::X xv = F::load_x(x + std::size_t(j) * x_stride + kby, kqs);
+#pragma unroll
+                for (int i = 0; i < ROWS; ++i)
+                    if (row0 + i < n_out) tmp[j][i] += F::apply_x(wv[i], xv);
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i) {
+                if (row0 + i < n_out) {
+                    const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
+                    const typename F::W wv = F::load(w + block, kqs);      // once per (row, block)
+#pragma unroll
+                    for (int j = 0; j < NCOLS; ++j)                         // then per column
+                        tmp[j][i] += F::apply(wv, x + std::size_t(j) * x_stride + kby, kqs);
+                }
             }
         }
     }
@@ -1580,6 +1623,13 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
     }
     constexpr int ROWS = 2;
     const unsigned blocks = unsigned((std::size_t(n_out) + ROWS - 1) / ROWS);
+    if constexpr (has_load_x<F>::value) {
+        if (q8_loadx_on()) {
+            if (s26_tsum_on()) launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS, true, false, true>, dim3(blocks), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
+            else launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS, false, false, true>, dim3(blocks), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
+            return;
+        }
+    }
     if (s26_tsum_on()) launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS, true, false>, dim3(blocks), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
     else launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS, false, false>, dim3(blocks), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
 }
