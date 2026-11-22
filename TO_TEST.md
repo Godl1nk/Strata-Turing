@@ -1231,6 +1231,28 @@ sampler `temperature=1.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0,
     `strata-qwen.json.bak-pre-loadx-20261121`):** cold spawn + `warm` **`128.79 s`** (`51.9 tok/s`, `20/23` = 87.0%
     drafts accepted), `live_long8k` **`1,108.7 tok/s` prefill** (`7.02 s` TTFT) / **`46.1 tok/s` decode**, `649 / 301 MiB`
     free VRAM (`60°C / 47°C`). Not run: HIP, SYCL, Metal builds.
+- **2026-11-22 prefill-16K + HC region + KV prefetch + shared Gumbel + CPU governor A/B (`strata-0217-opt-v3`):**
+  - **Adopted: `--prefill auto:16384` + `STRATA_PF_HC_REGION=1` + `STRATA_KV_PREFETCH=1` + `--vram-reserve-mib 800 --peer-reserve-mib 1200`.**
+    Auto chunk increased from `8,192 → 16,384` tokens (eliminating the 8K–16K 2-pass prefill cliff):
+    - `long9k` (9,340t): `721.9 → 1,194.1–1,195.4 tok/s` (**+65.6%**, TTFT `12.98 → 7.87 s`).
+    - `long15k` (15,029t): `1,135.6 → 1,346.3–1,348.0 tok/s` (**+18.7%**, TTFT `13.29 → 11.20 s`).
+    - Safety catch: at `--peer-reserve-mib 1000`, GPU 1 dropped to `28–29 MiB` free at chunk 16384; raising to
+      `--peer-reserve-mib 1200` restored `231–234 MiB` free on GPU 1 (`450 MiB` free on GPU 0) with `0` file reads.
+  - **Adopted: `STRATA_SPEC_COUPLED=1` + `STRATA_SPEC_GUMBEL=1`** (lossless sampled drafting, paired with `mtp/rt-tuned`
+    and `STRATA_Q8_LOADX=1` at `temp=1.0, top_p=0.95, top_k=20, xhigh`, matched thermal load `throttle_delta 1648 vs 1616`):
+    - `warm`: `50.9 → 54.5 tok/s` (`87.0% → 95.2%` accepted).
+    - `long9k`: `44.5 → 48.2 tok/s` (**+8.3%**, `57.4% → 74.5%` accepted, `2.21 → 2.69 tok/win`).
+    - `long15k`: `47.9 → 55.1 tok/s` (**+15.0%**, `59.8% → 76.1%` accepted, `2.33 → 3.16 tok/win`).
+    - `code1k`: `43.1 → 43.6 tok/s` (`67.7% → 71.6%` accepted).
+    - `math1k`: `35.4 → 39.5 tok/s` (**+11.6%**, `72.3% → 77.7%` accepted).
+  - **Rejected: CPU `performance` governor** (`schedutil → performance` inline on the same loaded server): triggered
+    immediate Xeon thermal throttling (`throttle_delta 0 → 2,188`) and regressed every prompt (`long9k 44.0 → 36.0`,
+    `long15k 47.7 → 47.2`, `code1k 42.9 → 41.5`, `math1k 38.1 → 36.7 tok/s`). Kept `schedutil`.
+  - **Live `llama-swap` verification (backup `strata-qwen.json.bak-pre-pf16k-20261122`):**
+    cold spawn + `warm` **`130.78 s`** (`53.5 tok/s`, `20/22` = 90.9% accepted); `live_long9k` (9,338t)
+    **`1,192.8 tok/s`** prefill (`7.87 s` TTFT) / **`47.1 tok/s`** decode; `live_long15k` (15,027t)
+    **`1,344.6 tok/s`** prefill (`11.23 s` TTFT) / **`54.2 tok/s`** decode; `450 / 231 MiB` free VRAM (`64°C / 47°C`);
+    `0` file-tier expert reads (`92.78 GiB` RAM complement).
 
 ## 8. Passed locally already (no rig needed)
 

@@ -17,7 +17,7 @@ All fork additions are **opt-in** behind environment flags; when unset, the defa
 - **Target model:** Qwen3.8-Flash-Next **Q8_0** (Unsloth, 6 GGUF shards read in place via `--mmap-experts`, ~119.5 GiB of experts)
 - **Drafter:** MTP 4 (`--spec 4 --spec-min-p 0.45 --mtp-window 4096`)
 - **Context & KV cache:** 256K max context (`--max-context 262144`), all-INT8 K/V (`--kv int8`), 32K resident in VRAM (`--kv-resident 32768`, 3.09 GiB pinned RAM for streaming)
-- **Reserves & profile:** `--vram-reserve-mib 1000 --peer-reserve-mib 1000 --resident-budget-gib 104`, trained Q8 expert profile (`--expert-profile learned.bin`), `--adapt-every 8 --adapt-swaps 24 --peer-adapt-swaps 16 --peer-device 1 --aux-cpus auto`
+- **Reserves & profile:** `--vram-reserve-mib 800 --peer-reserve-mib 1200 --prefill auto:16384 --resident-budget-gib 104`, trained Q8 expert profile (`--expert-profile learned.bin`), `--adapt-every 8 --adapt-swaps 24 --peer-adapt-swaps 16 --peer-device 1 --aux-cpus auto`
 - **Thinking sampler:** `temperature=1.0`, `top_p=0.95`, `top_k=20`, `min_p=0.0`, `presence_penalty=0.0`, `repetition_penalty=1.0`, `reasoning_effort="xhigh"`
 
 ## Key Opt-In Additions in This Fork
@@ -44,9 +44,9 @@ All measurements taken on the dual RTX 2080 Ti 22 GB rig above with Qwen3.8-Flas
 | **Cold start (end-to-end first reply)** | ~219–222 s | ~219–222 s | **128.9 s** (−41%) |
 | **`warm` TTFT / decode** | 7.34 s / 29.7 tok/s | 0.83–0.89 s / 36.7–49.0 tok/s | **0.755 s / 46.2–51.2 tok/s** |
 | **`agent2k` (2048t) decode / wall** | 42.2 tok/s (50.9 s) | 45.7–47.0 tok/s (46.0 s) | **47.71 tok/s** (**45.27 s**; 48.7 thinking, 1,628/1,647 handoff reused in 277 ms) |
-| **`long8k` (~7.8K tok, 1 chunk) prefill** | 1,092.3 tok/s | 1,075.7–1,078.7 tok/s | **1,096.8 tok/s** engine (**1,089.4** client) |
-| **`long8k` decode** | 40.3 tok/s | 47.4–48.3 tok/s | **44.1–52.1 tok/s** engine (**52.69** client) |
-| **`long16k` (15,751 tok, 2 chunks)** | — | — | **1,120.9 pp engine (1,116.9 client) / 47.20 dec tok/s** (measured on v0.2.16) |
+| **`long8k` (~7.8K tok, 1 chunk) prefill** | 1,092.3 tok/s | 1,075.7–1,078.7 tok/s | **1,108.7 tok/s** engine (`7.02 s` TTFT) |
+| **`long9k` (9,338t, 16K auto chunk)** | — | — (`721.9` at 8K chunk) | **1,192.8–1,195.4 pp** (`7.87 s` TTFT) / **47.1–48.2 dec tok/s** |
+| **`long15k` (15,027t, 16K auto chunk)** | — | — (`1,135.6` / `47.7` at 8K chunk) | **1,344.6–1,348.0 pp** (`11.23 s` TTFT) / **54.2–55.1 dec tok/s** |
 | **Decode `GPU-reach wait` / `peer submit` / `adapt join`** | 14.5–16.4 / 1.4–2.2 / 0.8–1.0 ms | 13.9–15.4 / 0.01 / 0.00–0.03 ms | **14.9–15.9 / 0.01–0.02 / 0.00–0.01 ms** |
 | **Expert file-tier reads (warm/long)** | 0.0 MB | 0.0 MB | **0.0 MB** |
 
@@ -111,13 +111,13 @@ Example `strata-qwen.json` (replace `<...>` placeholders with your local paths):
     "--resident-budget-gib", "104",
     "--kv", "int8",
     "--max-context", "262144",
-    "--vram-reserve-mib", "1000",
-    "--prefill", "auto",
+    "--vram-reserve-mib", "800",
+    "--prefill", "auto:16384",
     "--adapt-every", "8",
     "--adapt-swaps", "24",
     "--peer-adapt-swaps", "16",
     "--peer-device", "1",
-    "--peer-reserve-mib", "1000",
+    "--peer-reserve-mib", "1200",
     "--mtp", "<mtp-dir>/rt",
     "--draft", "mtp",
     "--aux-cpus", "auto"
@@ -133,6 +133,10 @@ Example `strata-qwen.json` (replace `<...>` placeholders with your local paths):
     "STRATA_PREFILL_ROUTED_STREAM": "1",
     "STRATA_PA_V2T": "1",
     "STRATA_PF_PEER_OWN": "1",
+    "STRATA_PF_HC_REGION": "1",
+    "STRATA_KV_PREFETCH": "1",
+    "STRATA_SPEC_COUPLED": "1",
+    "STRATA_SPEC_GUMBEL": "1",
     "STRATA_PF_PEER_ROUTED": "1",
     "STRATA_PF_PEER_FIT": "1",
     "STRATA_PEER_RESIDENT": "1",

@@ -10,13 +10,13 @@
 
 | Metric | Pre-Wave 1/2 (v0.2.13) | This Fork (v0.2.17 + opt-in flags) |
 | --- | --- | --- |
-| **Cold startup (ready / first reply)** | ~219–222 s (`183 s` RAM pin+copy) | **128.8 s first reply** (−41%; `84 s` RAM pin+`O_DIRECT` AIO) |
-| **Experts resident in VRAM (GPU 0 + GPU 1)** | 6,907 (2,742 + 4,165) | **6,917** (2,747 + 4,170; **649 / 301 MiB** free) |
-| **`warm` TTFT / decode** | 7.34 s / 29.7 tok/s | **0.755 s / 51.9 tok/s** |
+| **Cold startup (ready / first reply)** | ~219–222 s (`183 s` RAM pin+copy) | **128.8–130.8 s first reply** (−41%; `84 s` RAM pin+`O_DIRECT` AIO) |
+| **Experts resident in VRAM (GPU 0 + GPU 1)** | 6,907 (2,742 + 4,165) | **6,917** (`--vram-reserve-mib 800 --peer-reserve-mib 1200`; **450 / 231 MiB** free at 16K chunk) |
+| **`warm` TTFT / decode** | 7.34 s / 29.7 tok/s | **0.755 s / 53.5–54.5 tok/s** |
 | **`agent2k` (2048t) decode / wall** | 42.2 tok/s (50.9 s) | **47.7 tok/s** (**45.3 s**; 48.7 thinking, 1,628/1,647 handoff reused in 277 ms) |
-| **`long8k` (~7.8K tok) prefill / decode** | 1,092.3 / 40.3 tok/s | **1,096.8–1,108.7 pp engine / 46.1–52.1 dec engine** |
-| **`long16k` (15,751 tok) prefill / decode** | — | **1,120.9 pp engine (1,116.9 client) / 47.2 dec tok/s** |
-| **Expert file-tier reads (warm / long)** | 0.0 MB | **0.0 MB** (100% resident across VRAM + 90.23 GiB pinned RAM) |
+| **`long9k` (9,338t, 1 chunk) prefill / decode** | — (`721.9` at 8K chunk) | **1,192.8–1,195.4 pp (7.87 s TTFT) / 47.1–48.2 dec tok/s** |
+| **`long15k` (15,027t, 1 chunk) prefill / decode** | — (`1,135.6` / `47.7` at 8K chunk) | **1,344.6–1,348.0 pp (11.23 s TTFT) / 54.2–55.1 dec tok/s** |
+| **Expert file-tier reads (warm / long)** | 0.0 MB | **0.0 MB** (100% resident across VRAM + 92.78 GiB pinned RAM) |
 
 ### What Changed (Opt-In)
 - **Fused peer prefill on MMQ-free builds (`STRATA_PF_PEER_OWN=1`):** Runs GPU 1 directly on Strata's own fused native int8 prompt kernels alongside GPU 0 (`165 → 1,096–1,121 tok/s` prefill, 0 MB NVMe reads, +95 MiB extra free VRAM on GPU 1).
