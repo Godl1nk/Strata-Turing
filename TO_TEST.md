@@ -1278,6 +1278,22 @@ sampler `temperature=1.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0,
     1 chunk) **`1,350.3 tok/s`** prefill (`11.18 s` TTFT) / **`51.5 tok/s`** decode (`143/210` acc);
     `591 / 373 MiB` free VRAM (`+141 / +142 MiB` vs v0.2.17; `706 MiB` peer free after load, `62°C / 47°C`);
     `THROTTLE_DELTA=0`; `0` file-tier expert reads (`93.06 GiB` pinned RAM). Not run: HIP, SYCL, Metal builds.
+- **2026-11-23 v0.2.19/v0.2.20 `sm_75` Q8_0 kernel & flag audit (`strata-0220-opt-v1`):**
+  - **Microbenchmarks (`sm_75` RTX 2080 Ti + Xeon E5-2696 v3 DDR3-1866):**
+    - `native_expert_bench` (real Q8_0 shard 4 layer 0, `G=10`, bitwise equal `0 differing`):
+      - `T=1`: mode 0 `140.0 µs` vs `STRATA_EXPERT_Q8_V2=1` `119.2 µs` vs **`STRATA_EXP_MODE=8` `110.8 µs`** (−7.0%).
+      - `T=2`: mode 0 `212.8 µs` vs `STRATA_EXPERT_Q8_V2=1` `127.2 µs` vs **`STRATA_EXP_MODE=8` `119.4 µs`** (−6.1%).
+      - `T=4`: mode 0 `296.3 µs` vs `STRATA_EXPERT_Q8_V2=1` `152.3 µs` vs **`STRATA_EXP_MODE=8` `123.2 µs`** (**−19.1%**, `473 GB/s`).
+    - `kq_cpu_bench` (`q8_0/q8_0`, 1 GiB DRAM streaming, 16T / 1T):
+      - v0.2.20 `dot_q8_0_q8_0_x4_avx2` (`Q8_CPU_PAIR=0, KQ256=0`): `nt=4` `41.8 / 3.6 GB/s`.
+      - `STRATA_Q8_CPU_PAIR=1` alone: `nt=4` `48.0 / 4.6 GB/s`.
+      - **`STRATA_Q8_CPU_PAIR=1 + STRATA_KQ256=1`**: `nt=1` `53.6 / 10.8`, `nt=2` `52.3 / 8.7`, `nt=4` **`50.5 / 5.3 GB/s`** (+20.8% vs `dot_x4`, +5.2% 16T / +15.2% 1T vs `Q8_CPU_PAIR` alone).
+    - `dense_i8_tc_test` passed on `sm_75` (`Q8_0` `rel_rms=1.15e-07`), `vhead_bitplane_test` skipped (`sm_80+`). In `q8_gemv_bench` (`T=2..5`), `STRATA_Q8_LOADX=1` beat `STRATA_DENSE_I8_TC_MIN_T=2` across every matrix (`head` `T=4`: `1,423.9 vs 2,046.2 µs`; `GDN qkv` `T=4`: `76.0 vs 101.0 µs`).
+  - **Rejected from full `sm_86`/`sm_89` stack:** `STRATA_ADAPT_LAG=2` regressed `adapt join` (`0.00 → 0.55–0.75 ms/win`) and conflicted with overlap; `STRATA_DEQUANT_SIDE=1` cost 48 MiB VRAM (`591 → 543 MiB`) with zero prefill gain (`1,130.4 vs 1,130.7 tok/s`); `STRATA_SIDE_MIXER=2` raised `peer wait` (`0.16–0.27 → 0.64–0.93 ms/win`).
+  - **Adopted & live-verified (`strata-qwen.json.bak-pre-exp8-kq256-20261123`):** replaced `STRATA_EXPERT_Q8_V2=1` with `STRATA_EXP_MODE=8` and added `STRATA_KQ256=1`.
+    - Matched greedy `warm`: `59.88 → 59.29 ms/win` (`CPU 38.56 → 38.17 ms`, `peer wait 0.25 → 0.12 ms`, `48.2 → 48.7 tok/s`).
+    - Live `llama-swap` (`temp=1.0`, `xhigh`): `code1k` `47.5 tok/s` (`37.06 ms/win`, `GPU-reach 13.56 ms`, `peer wait 0.13 ms`, `stage 0.01 ms`); `long9k` `1,132.3 pp` (`peer wait 0.11 ms`, `stage 0.01 ms`); `long15k` `1,316.9 pp` / `52.9 dec` (`stage 0.01 ms`); `THROTTLE_DELTA=0`, `0` file-tier reads, `583 / 373 MiB` free VRAM (`706 MiB` free after load).
+  - **Also enabled elastic CPU vision (`strata-qwen.json.bak-pre-vision-20261123`):** built `build-vision/bin/strata-vision` (CUDA `sm_75` + native AVX2/FMA tower) + `Pillow 13.0.0`, added `--vision` + `"vision": {"gpu": false, "threads": 18, "max_tokens": 1024, "elastic": true, "elastic_idle_s": 120}` (0 MiB VRAM cost, 0.9 s on-demand load), verified live via API & WebUI.
 
 ## 8. Passed locally already (no rig needed)
 
