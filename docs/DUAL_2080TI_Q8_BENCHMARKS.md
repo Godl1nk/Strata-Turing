@@ -1,6 +1,6 @@
 # Dual RTX 2080 Ti 22 GB (Turing `sm_75`) — Qwen3.8-Flash-Next Q8_0 Benchmarks & Fork Notes
 
-All fork additions are **opt-in** behind environment flags; when unset, the default upstream Strata v0.2.17 (engine `0.1.63`) path is unchanged.
+All fork additions are **opt-in** behind environment flags; when unset, the default upstream Strata v0.2.20 (engine `0.1.66`) path is unchanged.
 
 ## Test Rig
 
@@ -10,7 +10,7 @@ All fork additions are **opt-in** behind environment flags; when unset, the defa
 | **CPU** | 1× Intel Xeon E5-2696 v3 (18C / 36T, AVX2/FMA) |
 | **Motherboard / RAM** | Huananzhi X99-TF, 128 GB quad-channel DDR3-1866 (~45–55 GB/s real read bandwidth) |
 | **Storage** | Kingston NV1 500 GB NVMe (`KINGSTON SNVS500G`) |
-| **OS / Toolchain** | CachyOS Linux, CUDA 13.4, GCC 15, Ninja Release build (`-DCMAKE_CUDA_ARCHITECTURES=75`) |
+| **OS / Toolchain** | CachyOS Linux, CUDA 13.4, GCC 16.2.1, Ninja Release build (`-DCMAKE_CUDA_ARCHITECTURES=75`) |
 
 ## Model & Fixed Quality Settings
 
@@ -36,19 +36,17 @@ All fork additions are **opt-in** behind environment flags; when unset, the defa
 
 All measurements taken on the dual RTX 2080 Ti 22 GB rig above with Qwen3.8-Flash-Next Q8_0, MTP 4, INT8 K/V (32K resident), 256K max context, and thinking sampler (`xhigh`).
 
-| Metric | Pre-Wave 1/2 Control (v0.2.13) | Wave 1/2 `strata-opt-v2` (v0.2.13) | Current v0.2.17 `strata-0217-opt-v2` (`STRATA_PF_PEER_OWN=1` + `STRATA_UNBUFFERED_LOAD=1`) |
+| Metric | Pre-Wave 1/2 Control (v0.2.13) | v0.2.17 `strata-0217-opt-v3` | Current v0.2.20 `strata-0220-opt-v1` (live `llama-swap`) |
 | --- | --- | --- | --- |
-| **Experts in VRAM (GPU 0 + GPU 1)** | 6,907 (2,742 + 4,165) | 6,907 (2,742 + 4,165) | **6,917** (2,747 + 4,170) |
-| **Free VRAM after load (GPU 0 / GPU 1)** | ~645 / ~205 MiB | 645 / 205 MiB | **659 / 303 MiB** |
-| **Cold start (RAM complement: pin + copy)** | ~183 s (`78 s` pin + `105 s` mmap) | ~183 s (`78 s` pin + `105 s` mmap) | **84 s** (`28 s` pin + `56 s` `O_DIRECT` AIO) |
-| **Cold start (end-to-end first reply)** | ~219–222 s | ~219–222 s | **128.9 s** (−41%) |
-| **`warm` TTFT / decode** | 7.34 s / 29.7 tok/s | 0.83–0.89 s / 36.7–49.0 tok/s | **0.755 s / 46.2–51.2 tok/s** |
-| **`agent2k` (2048t) decode / wall** | 42.2 tok/s (50.9 s) | 45.7–47.0 tok/s (46.0 s) | **47.71 tok/s** (**45.27 s**; 48.7 thinking, 1,628/1,647 handoff reused in 277 ms) |
-| **`long8k` (~7.8K tok, 1 chunk) prefill** | 1,092.3 tok/s | 1,075.7–1,078.7 tok/s | **1,108.7 tok/s** engine (`7.02 s` TTFT) |
-| **`long9k` (9,338t, 16K auto chunk)** | — | — (`721.9` at 8K chunk) | **1,192.8–1,195.4 pp** (`7.87 s` TTFT) / **47.1–48.2 dec tok/s** |
-| **`long15k` (15,027t, 16K auto chunk)** | — | — (`1,135.6` / `47.7` at 8K chunk) | **1,344.6–1,348.0 pp** (`11.23 s` TTFT) / **54.2–55.1 dec tok/s** |
-| **Decode `GPU-reach wait` / `peer submit` / `adapt join`** | 14.5–16.4 / 1.4–2.2 / 0.8–1.0 ms | 13.9–15.4 / 0.01 / 0.00–0.03 ms | **14.9–15.9 / 0.01–0.02 / 0.00–0.01 ms** |
-| **Expert file-tier reads (warm/long)** | 0.0 MB | 0.0 MB | **0.0 MB** |
+| **Free VRAM at 16K chunk (GPU 0 / GPU 1)** | ~645 / ~205 MiB (8K chunk) | 450 / 231 MiB | **591 / 373 MiB** (**706 MiB** peer free after load) |
+| **Cold start (end-to-end first reply)** | ~219–222 s | **128.8–130.8 s** (−41%) | **130.81 s** (`50.9 tok/s`, `20/22` = 90.9% accepted) |
+| **`warm` TTFT / decode** | 7.34 s / 29.7 tok/s | **0.755 s / 53.5–54.5 tok/s** | **50.9 tok/s** (cold+warm `20/22` accepted) |
+| **`agent2k` (2048t) decode / wall** | 42.2 tok/s (50.9 s) | **47.71 tok/s** (**45.27 s**) | — (not re-run on v0.2.20) |
+| **`long8k` (~7.8K tok, 1 chunk) prefill** | 1,092.3 tok/s | **1,108.7 tok/s** (`7.02 s` TTFT) | — (superseded by 9K/15K 16K-chunk checks) |
+| **`long9k` (9,338t, 16K auto chunk)** | — (`721.9` at 8K chunk) | 1,192.8–1,195.4 pp (`7.87 s` TTFT) / 47.1–48.2 dec | **1,197.6 pp** (`7.85 s` TTFT) / **45.5 dec tok/s** (`143/226` acc) |
+| **`long15k` (15,027t, 16K auto chunk)** | — (`1,135.6` / `47.7` at 8K chunk) | 1,344.6–1,348.0 pp (`11.23 s` TTFT) / 54.2–55.1 dec | **1,350.3 pp** (`11.18 s` TTFT) / **51.5 dec tok/s** (`143/210` acc) |
+| **Xeon CPU throttle delta (`long9k`+`long15k`)** | — | 0 | **0** (`62°C / 47°C` GPU) |
+| **Expert file-tier reads (warm/long)** | 0.0 MB | **0.0 MB** (`92.78 GiB` RAM) | **0.0 MB** (`93.06 GiB` pinned RAM) |
 
 ### Why `STRATA_PF_PEER_OWN=1` Mattered on v0.2.16
 
@@ -75,6 +73,7 @@ Without `STRATA_PF_PEER_OWN=1`, v0.2.16 (`STRATA_PF_OWN_ONLY`) declined peer pre
 - `STRATA_TSUM=1 STRATA_Q8_LOADX=1 ./build/mmvq_multi_parity` (and `STRATA_TSUM=0`) — **148,480 / 148,480 outputs compared, 0 differ bitwise**
 - `STRATA_TSUM=1 STRATA_Q8_LOADX=1 ./build/q8_gemv_bench --cols 2,3,4,5 --iters 80 --bw 616` — `T=4`: `GDN qkv` `90.6 → 56.8 µs` (−37.3%), `GDN gate` `55.9 → 35.6 µs` (−36.3%), `GDN/QSA out` `53.7 → 34.9 µs` (−35.0%), `QSA q` `87.2 → 67.4 µs` (−22.7%), `head` `1671.4 → 1317.3 µs` (−21.2%)
 - `STRATA_TSUM=1 STRATA_GR_Q8_PFS=1 STRATA_GR_Q32_G=2 ./build/gr_parity` — **0 failures** (including `STRATA_HC_Q8 + q8_inject + STRATA_TSUM`)
+- `./build/kv_window_parity` — **PASS** (`int8` & `k8v4`, direct & graph; overflow 0, bad 0, stale 0)
 
 ### Not Run
 - HIP, SYCL, and Metal backend builds (toolchains/hardware unavailable on this rig).

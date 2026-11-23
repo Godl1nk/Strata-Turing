@@ -1210,10 +1210,13 @@ void test_peer_resident_source(bool rotate, bool pin, bool bounded, bool physica
         }
     }
     src.stage_lend_regions({{{0,1}}});
+    // #6583 reserves stage_lend_regions ({0,1}) ahead of the cold complement tail under a RAM budget;
+    // 3 * bytes holds {0,1} + {0,4} + {0,5} while leaving {0,6} and {0,7} on the file fallback.
     require(src.pin_cache_complement(primary, err, pin, {{0,2},{0,3}}, -1, 0,
-                                     bounded ? 2 * bytes : 0, &rank), err);
-    require(src.resident_bytes() == (bounded ? 2 : 5) * bytes, "peer cache duplicated in RAM");
-    require(src.has_resident(0, 1) == !bounded, "primary prompt backup lost");
+                                     bounded ? 3 * bytes : 0, &rank), err);
+    require(src.resident_bytes() == (bounded ? 3 : 5) * bytes, "peer cache duplicated in RAM");
+    require(src.has_resident(0, 1), "primary prompt backup lost");
+    require(!bounded || !src.has_resident(0, 6), "bounded budget did not leave cold tail on file");
     require(!src.has_resident(0, 2) && !src.has_resident(0, 3), "peer was not excluded");
     require(src.reserve_exchanges(2, err), err);
     if (physical_peer) peer.set_resident_source(src, 1, 1);
@@ -1287,7 +1290,7 @@ void test_peer_resident_source(bool rotate, bool pin, bool bounded, bool physica
         }
         require(!src.has_resident(0, peer_in) && src.has_resident(0, peer_out), "peer ownership wrong");
         require(src.copy_blob(0, peer_out, actual.data()) && actual == truth[peer_out], "peer RAM weights corrupted");
-        require(src.has_resident(0, 1) == !bounded, "primary loan changed during peer eviction");
+        require(src.has_resident(0, 1), "primary loan changed during peer eviction");
         require(src.copy_blob(0, 7, actual.data()) && actual == truth[7], "cold expert fallback changed");
         r1[peer_out] = -1; r1[peer_in] = 0;
         std::swap(peer_in, peer_out);

@@ -1253,6 +1253,31 @@ sampler `temperature=1.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0,
     **`1,192.8 tok/s`** prefill (`7.87 s` TTFT) / **`47.1 tok/s`** decode; `live_long15k` (15,027t)
     **`1,344.6 tok/s`** prefill (`11.23 s` TTFT) / **`54.2 tok/s`** decode; `450 / 231 MiB` free VRAM (`64°C / 47°C`);
     `0` file-tier expert reads (`92.78 GiB` RAM complement).
+- **2026-11-23 upstream v0.2.20 merge (`923e2df4d`, engine `0.1.66`, 361 upstream commits; backup `backup/pre-0220-20261123` at `821b284b1`):**
+  - Merged `origin/main` into `main` (`0faeb1ed0`), resolving 7 conflicts (`cpu.cmake`, `nv_defaults.cpp`,
+    `nv_defaults_test.cpp`, `pool.cpp`, `kv_stream.cu`, `prefill.cpp`, `generate.cpp`) plus 2 semantic updates:
+    - **`pool.cpp` silent `mode_ == 8` collision:** upstream claimed mode 8 (`range_fn_`) and mode 9 (`prefetch_task`);
+      moved opt-in `STRATA_POOL_FUSE_QH=1` to **`mode_ == 10`** and preserved upstream `static_slices_`.
+    - **`file_expert_source_test.cpp` update for upstream `#6583` (`307ccd1ba`):** upstream now reserves
+      `stage_lend_regions` `{0,1}` before the cold complement tail under bounded RAM budgets; updated bounded budget
+      `2 * bytes → 3 * bytes` and asserted `has_resident(0, 1)` + `!has_resident(0, 6)`.
+  - **Passed (CUDA `sm_75`, GCC 16.2.1, `source-0220` / `build/strata-0220-opt-v1`, 187/187 targets + local Python):**
+    - `PYTHONPATH=terminal python -m unittest serve.test_server.ThinkingBudget` — **26/26 OK**
+    - `./build/nv_defaults_test` — **ok**; `./build/adapt_history_test` — **passed**
+    - `STRATA_Q8_CPU_PAIR=1 STRATA_POOL_FUSE_QH=1 ./build/native_arithmetic_parity` (mode 10) and `STRATA_POOL_FUSE_QH=0`
+      (`STRATA_POOL_DEP=1`) — **4,948,992 finite bitwise comparisons passed** each
+    - `STRATA_TSUM=1 STRATA_Q8_LOADX=1 ./build/mmvq_multi_parity` — **148,480 / 148,480 bitwise equal, 0 differ**
+    - `./build/file_expert_source_test` (`--rotation-gpu`, `--resident-gpu` 6/6, `--peer-gpu` 6/6) — **PASS**
+    - `./build/native_multi_parity` — **0 failures**
+    - `STRATA_TSUM=1 STRATA_GR_Q8_PFS=1 STRATA_GR_Q32_G=2 ./build/gr_parity` — **0 failures**
+    - `./build/kv_window_parity` — **PASS** (`int8` & `k8v4`, direct & graph; overflow 0, bad 0, stale 0)
+  - **Live `llama-swap` verification (backups `source-0217/`, `Strata-Qwen.sh.bak-pre0220-20261123`,
+    `strata-qwen.json.bak-pre0220-20261123`):**
+    cold spawn + `warm` **`130.81 s`** (`50.9 tok/s`, `20/22` = 90.9% accepted); `live_long9k` (9,338t, 1 chunk)
+    **`1,197.6 tok/s`** prefill (`7.85 s` TTFT) / **`45.5 tok/s`** decode (`143/226` acc); `live_long15k` (15,027t,
+    1 chunk) **`1,350.3 tok/s`** prefill (`11.18 s` TTFT) / **`51.5 tok/s`** decode (`143/210` acc);
+    `591 / 373 MiB` free VRAM (`+141 / +142 MiB` vs v0.2.17; `706 MiB` peer free after load, `62°C / 47°C`);
+    `THROTTLE_DELTA=0`; `0` file-tier expert reads (`93.06 GiB` pinned RAM). Not run: HIP, SYCL, Metal builds.
 
 ## 8. Passed locally already (no rig needed)
 
