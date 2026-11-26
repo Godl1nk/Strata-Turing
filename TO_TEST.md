@@ -1294,6 +1294,19 @@ sampler `temperature=1.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0,
     - Matched greedy `warm`: `59.88 → 59.29 ms/win` (`CPU 38.56 → 38.17 ms`, `peer wait 0.25 → 0.12 ms`, `48.2 → 48.7 tok/s`).
     - Live `llama-swap` (`temp=1.0`, `xhigh`): `code1k` `47.5 tok/s` (`37.06 ms/win`, `GPU-reach 13.56 ms`, `peer wait 0.13 ms`, `stage 0.01 ms`); `long9k` `1,132.3 pp` (`peer wait 0.11 ms`, `stage 0.01 ms`); `long15k` `1,316.9 pp` / `52.9 dec` (`stage 0.01 ms`); `THROTTLE_DELTA=0`, `0` file-tier reads, `583 / 373 MiB` free VRAM (`706 MiB` free after load).
   - **Also enabled elastic CPU vision (`strata-qwen.json.bak-pre-vision-20261123`):** built `build-vision/bin/strata-vision` (CUDA `sm_75` + native AVX2/FMA tower) + `Pillow 13.0.0`, added `--vision` + `"vision": {"gpu": false, "threads": 18, "max_tokens": 1024, "elastic": true, "elastic_idle_s": 120}` (0 MiB VRAM cost, 0.9 s on-demand load), verified live via API & WebUI.
+- **2026-11-26 `zongxinqian/strata-ampere` cherry-pick audit & benchmarks (`strata-0220-opt-v1`, 2× RTX 2080 Ti 22 GB NVLink + Xeon E5-2696 v3 DDR3-1866):**
+  - **Implemented & adopted: opt-in persistent cross-request rolling suffix cache (`STRATA_SUFFIX_CACHE=1`):**
+    - Ported from `zongxinqian/strata-ampere` (MIT, `c97837249` / `a60ca2164`) into `engine/include/strata/spec/rolling_suffix.hpp`, `engine/include/strata/spec/suffix_drafter.hpp`, `engine/src/spec/suffix_drafter.cpp`, `engine/src/spec/suffix_drafter_test.cpp`, and `engine/src/program/generate.cpp` (`--serve` only, opt-in off by default, filters `kImagePad` on multimodal turns, 262K-token ring-compacted trigram index, ~24 MiB RAM, 0 MiB VRAM).
+    - **Passed:** `./build/suffix_drafter_test` (`OK`, including cross-request persistence + ring compaction unit tests) and CUDA `sm_75` build of `strata`. Not run: HIP, SYCL, Metal builds.
+    - **Measured (`Qwen3.8-Flash-Next` Q8_0, greedy `temp=0`, default `--lookup-max-t 12`):**
+      - `T1_seed_schema` (miss / empty cache): `34.1` vs `33.7 tok/s` control (`0.00 ms/win` overhead).
+      - `T2_cross_req_reuse` (independent cross-request dataclass rewrite, no code in prompt): `32.9 tok/s` control (`79` windows, `3.71 tok/win`) → **`33.9 tok/s`** (+3.0% excl. 1-time `T=12` graph capture, `64` windows, `4.58 tok/win`, `85/99` suffix drafts accepted) on first cross-request hit → **`40.6 tok/s`** (+23.4%, `38` windows, `7.71 tok/win`) → **`46.7 tok/s`** (+41.9%, `28` windows, `10.46 tok/win`, `265/266` accepted, `stage 0.04 ms/win`) on warm repeated boilerplate.
+      - `T3_novel_prose` (zero overlap): `48.6` vs `48.5 tok/s` control (`stage 0.02 ms/win`, 0% regression).
+      - Live `llama-swap` verified (`strata-qwen.json.bak-pre-suffix-20261126`, `strata-0220-opt-v1.bak-pre-suffix-20261126`): `HTTP 200`, `589 / 373 MiB` free VRAM (0 MiB cost), `57°C / 45°C`.
+  - **Measured & rejected/skipped:**
+    - **`--lookup-chain 4`:** disabled v0.2.20's default `--lookup-max-t 12` (capping windows to `T=8` instead of `T=12`), slowing code edits (`P1`: `31.3` vs `35.7 tok/s`, −12.3%; `P2`: `37.2` vs `38.6 tok/s`, −3.6%). Not enabled.
+    - **`STRATA_PREFILL_EQUAL=1`:** on `26,443`-token multi-chunk prompt (`>16384`), `20.09s` (`1,316.4 tok/s`, `13312 + 13131`) vs `20.17s` (`1,310.8 tok/s`, `16384 + 10059`) = `+0.4%` (noise; 2 NVMe file-tier passes dominate). Left off.
+    - **PCIe `MaxReadReq=4096B` (`setpci CAP_EXP+0x08.w=511f` vs BIOS `512B` `211f`):** `0` new PCIe AER errors, `0.0%` bandwidth change on Haswell-EP X99 (`MaxPayload=128B` hardware ceiling): single-GPU H2D `12.15` vs `12.17 GB/s`, D2H `13.20` vs `13.20 GB/s`, dual-GPU concurrent H2D `23.25` vs `23.23 GB/s`. Reverted to BIOS `512B`.
 
 ## 8. Passed locally already (no rig needed)
 
