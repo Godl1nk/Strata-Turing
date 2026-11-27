@@ -1,6 +1,6 @@
 # Dual RTX 2080 Ti 22 GB (Turing `sm_75`) — Qwen3.8-Flash-Next Q8_0 Benchmarks & Fork Notes
 
-All fork additions are **opt-in** behind environment flags; when unset, the default upstream Strata v0.2.20 (engine `0.1.66`) path is unchanged.
+All fork additions are **opt-in** behind environment flags; when unset, the default upstream Strata v0.2.22 (engine `0.1.69`) path is unchanged.
 
 ## Test Rig
 

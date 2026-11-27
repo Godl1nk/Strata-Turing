@@ -1336,6 +1336,13 @@ sampler `temperature=1.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0,
     - **Arm 3 (`--adapt-swaps 96 --peer-adapt-swaps 64 --adapt-min-gain 1.0`, `STRATA_ADAPT_RANK_PRIOR=2.0`, `STRATA_ADAPT_MIN_U=1.5`, 3 prefill rounds):** hit rates climbed (`P1 70.6%`, `P2 76.1%`, `P4 71.4%`), but `96` swaps exceeded the 1-window PCIe 3.0 x16 overlap budget (`adapt overlap` wait `106 ms → 1,824 ms`), slowing decode (`P1 50.0 → 44.6`, `P4 43.5 → 41.5 tok/s`).
     - **Arm 4 (Arm 3 + `--pcie-frac 0.22`):** collided with adaptive swaps on PCIe 0 (`adapt overlap` wait `3,068 ms`, `P1 37.2`, `P2 52.2 tok/s`).
     - **Arm 5 (`48/44` swaps + `prior=2.0`, `min_gain=1.0`, `min_u=1.5`, 3 prefill rounds):** peaked at `67.2 tok/s` (`80.6%` GPU 0 / `89.3%` combined) on sustained same-topic `P3`, but over-evicted general experts on cold/switch prompts and raised overlap wait to `570 ms` (`P1 47.3`, `P2 57.6`, `P4 41.4`, `P5 33.0 tok/s`). Kept Arm 2 live.
+- **2026-11-28 upstream v0.2.22 merge (`325255f2f`, engine `0.1.69`, 321 upstream commits from `c23477403`; backup `backup/pre-0222-20261128` at `94bbb790e`):**
+  - Resolved 2 conflicts (`engine/src/program/generate.cpp` includes; `terminal/serve/server.py` `pass_limit` + `KEEP_CKPT_KEY`/`picture_allow_s`).
+  - **Passed (CUDA `sm_75`, GCC 16.2.1, `source-0222` / `build/strata-0222-opt-v1` + `build-vision/bin/strata-vision` + local Python):**
+    - `PYTHONPATH=terminal python -m unittest serve.test_server.ThinkingBudget serve.test_pass2_serve_fixes` — **30/30 OK**
+    - `./build/nv_defaults_test`, `./build/adapt_history_test`, `./build/suffix_drafter_test` — **OK**
+    - `native_arithmetic_parity` (both `STRATA_POOL_FUSE_QH=1` and `STRATA_POOL_DEP=1`), `mmvq_multi_parity` (`STRATA_TSUM=1 STRATA_Q8_LOADX=1`), `file_expert_source_test` (`--rotation-gpu`, `--resident-gpu`, `--peer-gpu`), `native_multi_parity`, `gr_parity`, `kv_window_parity` — **ALL PASS**
+    - **Live `llama-swap` verification (`source-0220/` + `.bak-pre0222-20261128` backups kept):** `engine 0.1.69`, `6,976` GPU slots (`2,827 + 4,149`), `241 / 127 MiB` free VRAM (`58°C / 47°C`), `P1_cold_10k` `1,299.3 pp` / `45.3 dec` (`learned-live.bin`), `P2` `50.1 dec` (`65.3% / 77.5%`), `P3` **`62.8 dec`** (`76.3% / 85.9%`), `stage 0.01–0.02 ms/win`, `adapt overlap` `62.56 ms` across 161 windows (`0.39 ms/win`). Not run: HIP, SYCL, Metal builds.
 
 ## 8. Passed locally already (no rig needed)
 
