@@ -1307,6 +1307,31 @@ sampler `temperature=1.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0,
     - **`--lookup-chain 4`:** disabled v0.2.20's default `--lookup-max-t 12` (capping windows to `T=8` instead of `T=12`), slowing code edits (`P1`: `31.3` vs `35.7 tok/s`, −12.3%; `P2`: `37.2` vs `38.6 tok/s`, −3.6%). Not enabled.
     - **`STRATA_PREFILL_EQUAL=1`:** on `26,443`-token multi-chunk prompt (`>16384`), `20.09s` (`1,316.4 tok/s`, `13312 + 13131`) vs `20.17s` (`1,310.8 tok/s`, `16384 + 10059`) = `+0.4%` (noise; 2 NVMe file-tier passes dominate). Left off.
     - **PCIe `MaxReadReq=4096B` (`setpci CAP_EXP+0x08.w=511f` vs BIOS `512B` `211f`):** `0` new PCIe AER errors, `0.0%` bandwidth change on Haswell-EP X99 (`MaxPayload=128B` hardware ceiling): single-GPU H2D `12.15` vs `12.17 GB/s`, D2H `13.20` vs `13.20 GB/s`, dual-GPU concurrent H2D `23.25` vs `23.23 GB/s`. Reverted to BIOS `512B`.
+- **2026-11-27 Expert cache hit-rate optimization (`strata-0220-opt-v1`, 2× RTX 2080 Ti 22 GB NVLink + Xeon E5-2696 v3 DDR3-1866):**
+  - **Root causes identified in live logs + engine code:**
+    - `live_gpu_slots` in `generate.cpp` counted only GPU 0 (`2,756` = `11.2% < 25%`) and ignored peer GPU 1 (`4,099`), falsely triggering `low_vram_pin_slots` to hard-pin `689` slots (`25%` of GPU 0) against eviction on top of `STRATA_ADAPT_RANK_PRIOR=4`.
+    - Idle VRAM headroom (`589 MiB` free on GPU 0, `373 MiB` free on GPU 1 at 16K prefill peak) left `~121–131` permanent expert slots unused.
+    - Hardcoded `--adapt-every 8 --adapt-swaps 24 --peer-adapt-swaps 16` (`decay 0.70`) adapted 4–8× slower than upstream `#4870`'s mid-coverage curve (`every 2, decay 0.92`), while `STRATA_ADAPT_OVERLAP=1` waited only `0.02 ms/win`.
+    - `--expert-profile-save` was disabled (reloads discarded adapted state back to Nov 14 `learned.bin`, and `save_profile` only marked primary `host_res` as resident, omitting peer GPU 1).
+    - Prefill discarded `m.cnt[0..511]` expert routing counts before decode started.
+  - **Code changes (opt-in, default path unchanged when unset):**
+    - `engine/include/strata/prefill/prefill.hpp`, `engine/src/prefill/prefill.cpp`, `engine/src/program/generate.cpp`: added `on_layer_routing` hook and opt-in `STRATA_ADAPT_PREFILL=1` (feeds prompt routing counts into `drive.d.usage` and triggers one overlapped `adapt()` round before window 1 on prompts `>=64` tokens); updated `save_profile` (`--expert-profile-save`) to include peer-resident experts alongside primary `host_res`.
+  - **Measured (`Qwen3.8-Flash-Next` Q8_0, greedy `temp=0`, 5-prompt topic-switch + 19.5K peak-VRAM suite):**
+    - **Control (`2,756 + 4,099 = 6,855` slots, `pin=689`, `adapt 8/24/16/0.70`):**
+      - `P1_cold_10k` (12.6K pp): GPU 0 `51.2%` / combined `69.0%`, `41.3 tok/s` (`CPU 38.33 ms/win`, `7.53` CPU exp)
+      - `P2_code_switch`: GPU 0 `44.3%` / combined `63.0%`, `42.8 tok/s`
+      - `P3_code_followup`: GPU 0 `41.6%` / combined `60.5%`, `41.4 tok/s`
+      - `P4_prose_switch`: GPU 0 `44.6%` / combined `63.3%`, `34.2 tok/s`
+    - **Arm 1 (`--vram-reserve-mib 400 --peer-reserve-mib 950` → `2,837 + 4,149 = 6,986` slots, `STRATA_CACHE_PIN_FRAC=0`, `--adapt-every 2 --adapt-swaps 48 --peer-adapt-swaps 32 --adapt-decay 0.92`):**
+      - `P1_cold_10k`: GPU 0 **`68.1%`** (+16.9 pp) / combined **`81.4%`**, **`48.1 tok/s`** (+16.5%)
+      - `P2_code_switch`: GPU 0 **`71.7%`** (+27.4 pp) / combined **`83.0%`**, **`58.6 tok/s`** (+36.9%)
+      - `P3_code_followup`: GPU 0 **`77.8%`** (+36.2 pp) / combined **`87.6%`**, **`63.5 tok/s`** (+53.4%)
+      - `P4_prose_switch`: GPU 0 **`68.0%`** (+23.4 pp) / combined **`80.5%`**, **`42.9 tok/s`** (+25.4%)
+      - `P5_peak_16k_vram` (19.5K pp): passed, `191 / 127 MiB` free VRAM (`stage 0.01 ms/win`, overlap wait `0.21 ms/win`).
+    - **Arm 2 (`--vram-reserve-mib 450 --peer-reserve-mib 950` → `2,827 + 4,149 = 6,976` slots + `STRATA_ADAPT_PREFILL=1`):**
+      - `P1_cold_10k`: GPU 0 **`69.5%`** (+18.3 pp vs control) / combined **`82.3%`**, **`50.0 tok/s`** (**+21.1%** vs control, `CPU 26.97 ms/win`, `4.64` CPU exp)
+      - `P2_code_switch`: **`58.8 tok/s`** (+37.4%); `P4_prose_switch`: **`43.5 tok/s`** (+27.2%); `P5_peak_16k_vram`: `36.9 tok/s`, **`241 / 127 MiB` free VRAM**.
+  - **Deployed live (`strata-qwen.json.bak-pre-cacheopt-20261127`, `strata-0220-opt-v1.bak-pre-cacheopt-20261127`):** Arm 2 settings + `--expert-profile / --expert-profile-save learned-live.bin` (seeded from `learned.bin`, saved every 10 min + on QUIT). Passed: CUDA `sm_75` build + live `llama-swap` check. Not run: HIP, SYCL, Metal builds.
 
 ## 8. Passed locally already (no rig needed)
 

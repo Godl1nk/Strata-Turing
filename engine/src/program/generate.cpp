@@ -14999,6 +14999,23 @@ int main(int argc, char** argv) {
         }
         if (o.adapt_every > 0 && o.adapt_swaps > 0 && !all_experts_resident && live_gpu_slots > 0)
             drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+        // Opt-in prefill-seeded expert cache warming (STRATA_ADAPT_PREFILL=1; off by default so upstream path is unchanged).
+        const bool adapt_prefill_on = [&] {
+            const char* e = std::getenv("STRATA_ADAPT_PREFILL");
+            return e != nullptr && e[0] == '1' && !drive.d.usage.empty() && !multi_gpu && o.batch == 0;
+        }();
+        std::vector<int64_t> pf_route_cnt;
+        int64_t pf_route_tok = 0;
+        if (adapt_prefill_on) {
+            pf_route_cnt.assign((size_t) (g.n_layers * g.n_expert), 0);
+            sp.on_layer_routing = [&](int64_t layer, const int32_t* counts, int64_t n_exp, int64_t tokens) {
+                if (layer < 0 || layer >= g.n_layers || counts == nullptr || n_exp != g.n_expert || tokens <= 0) return;
+                int64_t* dst = pf_route_cnt.data() + (size_t) layer * (size_t) g.n_expert;
+                for (int64_t e = 0; e < n_exp; ++e) dst[e] += counts[e];
+                if (layer == 0) pf_route_tok += tokens;
+            };
+            std::fprintf(stderr, "strata serve: prefill-seeded expert cache warming ON (STRATA_ADAPT_PREFILL=1)\n");
+        }
         std::vector<float> adapt_prior;
         if (adapt_rank_prior > 0.0f && peer.valid() && !profile_loaded.empty() && !drive.d.usage.empty()) {
             adapt_prior.resize(drive.d.usage.size(), 0.0f);
@@ -16032,6 +16049,11 @@ int main(int argc, char** argv) {
             if (heat.empty()) return;
             std::vector<uint8_t> resident(host_res.size(), 0);
             for (size_t i = 0; i < host_res.size(); ++i) resident[i] = host_res[i] >= 0;
+            if (peer.valid()) {
+                for (int64_t l = 0; l < g.n_layers; ++l)
+                    for (int64_t e = 0; e < g.n_expert; ++e)
+                        if (peer.has(l, e)) resident[(size_t) l * (size_t) g.n_expert + (size_t) e] = 1;
+            }
             for (const auto& p : pending) resident[(size_t) p.first] = 1;
             if (astate == AState::SwapIn)   // --adapt-async: the same for a round past its step 2
                 for (const ASwap& w : aswaps) resident[(size_t) w.layer * g.n_expert + w.in] = 1;
@@ -21893,6 +21915,24 @@ int main(int argc, char** argv) {
             if (adapt_history.enabled()) {
                 const float scale = adapt_history.restart();
                 if (scale != 1.0f) for (float& v : drive.d.usage) v *= scale;
+            }
+            if (adapt_prefill_on && pf_route_tok > 0) {
+                if (!cancelled && pf_route_tok >= 64 && !drive.d.usage.empty() && !ajob &&
+                    !aflipped && pending.empty() && !(peer.valid() && peer.has_pending())) {
+                    if (pf_route_tok >= 256) {
+                        for (float& v : drive.d.usage) v *= 0.5f;   // dampen stale prior-topic counts on long topic switches
+                    }
+                    const float pf_scale = 64.0f / (float) pf_route_tok;
+                    for (size_t i = 0; i < drive.d.usage.size(); ++i) {
+                        if (pf_route_cnt[i] > 0) drive.d.usage[i] += (float) pf_route_cnt[i] * pf_scale;
+                    }
+                    if (!adapt(snapshot_usage())) {
+                        std::printf("ERR prefill-seeded adaptive refill failed\n");
+                        return 1;
+                    }
+                }
+                std::fill(pf_route_cnt.begin(), pf_route_cnt.end(), 0);
+                pf_route_tok = 0;
             }
             for (int64_t i = 0; i < p; ++i) consumed.push_back((int32_t) ids[(size_t) i]);
             // #4590: where the penalty window may start in `consumed` (see pen_prompt above): the end of the prompt without its
