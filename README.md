@@ -12,8 +12,8 @@
 | --- | --- | --- |
 | **Cold startup (ready / first reply)** | ~219–222 s (`183 s` RAM pin+copy) | **129–131 s** (−41%; `O_DIRECT` AIO) |
 | **GPU expert residency & free VRAM (16K chunk)** | ~645 / ~205 MiB (8K chunk) | **6,976 / 24,576 slots (28.4%)** (`2,827` GPU 0 + `4,149` GPU 1); **241 / 127 MiB** free (`--vram-reserve-mib 450 --peer-reserve-mib 950`) |
-| **Expert cache hit rate (topic-switch suite, greedy)** | `41.6–51.2%` GPU 0 / `60.5–69.0%` combined *(v0.2.20 pre-cacheopt)* | **68.3–77.8% GPU 0 / 80.5–87.6% combined** (+18 to +36 pp GPU 0) |
-| **Decode speed (topic-switch suite, greedy)** | `34.2–42.8 tok/s` *(v0.2.20 pre-cacheopt)* | **43.5–63.5 tok/s** (`P1` 12.6K cold **50.0**, `P2` code **58.8**, `P3` follow-up **63.5**, `P4` prose **43.5**) |
+| **Expert cache hit rate (topic-switch greedy / live `xhigh`)** | `41.6–51.2%` GPU 0 / `60.5–69.0%` combined *(v0.2.20 pre-cacheopt)* | **68.3–77.8% GPU 0 / 80.5–87.6% combined** (greedy) · **82.3% GPU 0 / 90.6% combined** (live 3,972t `xhigh`, `1.92` CPU experts/layer) |
+| **Decode speed (topic-switch greedy / live `xhigh`)** | `34.2–42.8 tok/s` *(pre-cacheopt greedy)* · `29.7 tok/s` *(v0.2.13)* | **50.0–63.5 tok/s** greedy (`P1` 12.6K cold **50.0**, `P2` code **58.8**, `P3` follow-up **63.5**, `P4` prose **43.5**) · **55.6 tok/s** sustained live `xhigh` (`3,972t`, `32.42 ms/win`, `temp=1.0`) |
 | **Cross-request code boilerplate (`STRATA_SUFFIX_CACHE=1`)** | `32.9 tok/s` (`3.71 tok/win`) | **40.6–46.7 tok/s** (+23% to +42%, up to `10.46 tok/win` at `T=12`, 0% miss overhead) |
 | **`long9k` / `long15k` (16K auto chunk, `xhigh`)** | — (`721.9` / `1,135.6` at 8K chunk) | **1,197.6 pp (`7.85 s`) / 1,350.3 pp (`11.18 s`)** · **51.5–52.9 dec tok/s** |
 | **Expert file-tier reads (warm / long)** | 0.0 MB | **0.0 MB** (100% resident across VRAM + 93.06 GiB pinned RAM; `KV` 99.3–99.8% VRAM hit) |

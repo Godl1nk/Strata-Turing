@@ -59,6 +59,7 @@ All measurements taken on the dual RTX 2080 Ti 22 GB rig above with Qwen3.8-Flas
 | `P3_code_followup` (pytest, 320t) | `41.6%` GPU 0 / `60.5%` combined · `41.4 tok/s` | **`77.8%` GPU 0 / `87.6%` combined · `63.5 tok/s`** *(Arm 1 320t ref)* | **+53.4%** |
 | `P4_prose_switch` (essay) | `44.6%` GPU 0 / `63.3%` combined · `34.2 tok/s` | **`68.3%` GPU 0 / `80.5%` combined · `43.5 tok/s`** | **+27.2%** |
 | `P5_peak_16k_vram` (19.5K pp) | `49.7%` GPU 0 / `68.3%` combined · `37.1 tok/s` | `50.8%` GPU 0 / `69.8%` combined · `36.9 tok/s` (**`241 / 127 MiB` free VRAM**) | `0.21 ms/win` overlap wait |
+| **Live `llama-swap` `xhigh` chat (11.5K ctx, 3,972t sampled `temp=1.0`)** | `57.8–72.5%` GPU 0 / `78–85%` combined (`48–54 tok/s`) | **`82.3%` GPU 0 / `90.6%` combined · `55.6 tok/s`** (`32.42 ms/win`, `1.92` CPU experts/layer, `CPU 11.33 ms/win`, `learned-live.bin` saved) | **`1.92` CPU exp/layer** |
 
 ### Persistent Rolling Suffix Cache (`STRATA_SUFFIX_CACHE=1`, 2026-11-26, greedy `temp=0`, default `--lookup-max-t 12`)
 
