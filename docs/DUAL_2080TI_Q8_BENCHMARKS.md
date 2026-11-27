@@ -17,20 +17,22 @@ All fork additions are **opt-in** behind environment flags; when unset, the defa
 - **Target model:** Qwen3.8-Flash-Next **Q8_0** (Unsloth, 6 GGUF shards read in place via `--mmap-experts`, ~119.5 GiB of experts)
 - **Drafter:** MTP 4 (`--spec 4 --spec-min-p 0.45 --mtp-window 4096`)
 - **Context & KV cache:** 256K max context (`--max-context 262144`), all-INT8 K/V (`--kv int8`), 32K resident in VRAM (`--kv-resident 32768`, 3.09 GiB pinned RAM for streaming)
-- **Reserves & profile:** `--vram-reserve-mib 800 --peer-reserve-mib 1200 --prefill auto:16384 --resident-budget-gib 104`, trained Q8 expert profile (`--expert-profile learned.bin`), `--adapt-every 8 --adapt-swaps 24 --peer-adapt-swaps 16 --peer-device 1 --aux-cpus auto`
-- **Thinking sampler:** `temperature=1.0`, `top_p=0.95`, `top_k=20`, `min_p=0.0`, `presence_penalty=0.0`, `repetition_penalty=1.0`, `reasoning_effort="xhigh"`
+- **Reserves & profile:** `--vram-reserve-mib 450 --peer-reserve-mib 950 --prefill auto:16384 --resident-budget-gib 104`, live-persisted Q8 expert profile (`--expert-profile learned-live.bin --expert-profile-save learned-live.bin --expert-profile-save-every 10`), `--adapt-every 2 --adapt-swaps 48 --peer-adapt-swaps 32 --adapt-decay 0.92 --peer-device 1 --aux-cpus auto --vision`
+- **Thinking sampler & vision:** `temperature=1.0`, `top_p=0.95`, `top_k=20`, `min_p=0.0`, `presence_penalty=0.0`, `repetition_penalty=1.0`, `reasoning_effort="xhigh"`, `"reasoning_close_retry": true`, elastic CPU `strata-vision` (`gpu: false`, 18 threads, `max_tokens: 1024`, 0 MiB VRAM)
 
 ## Key Opt-In Additions in This Fork
 
 | Area | Flag(s) | What it does |
 | --- | --- | --- |
-| **Peer GPU residency** | `STRATA_PEER_RESIDENT=1`, `STRATA_PEER_HOT_FIT=1` | Excludes GPU 1's 4,170 cached experts from the 104 GiB RAM complement (shrinking RAM copy to 90.23 GiB so all 24,576 experts stay resident across GPU 0 + GPU 1 + RAM with **0.0 MB** file-tier reads) and places hot pairs cleanly across both cards. |
-| **v0.2.16 fused peer prefill** | `STRATA_PF_PEER_OWN=1`, `STRATA_PF_PEER_FIT=1`, `STRATA_PF_PEER_ROUTED=1`, `STRATA_PF_PEER_RING=16`, `STRATA_PF_PEER_STREAM=0.35` | Upstream v0.2.16 removed `llama.cpp` MMQ (`STRATA_PF_OWN_ONLY`), which caused `Prefill::set_peer_buffers` to decline peer prefill. `STRATA_PF_PEER_OWN=1` runs GPU 1's compact peer groups directly on Strata's own fused native int8 prompt kernels (`fused::quantize_act_native` + `group_bounds` + `experts_native`, ring-bounded streamed groups, no MMQ gather buffers) while GPU 0 runs `fz_staged` concurrently over NVLink P2P. |
-| **Exchange & async overlap** | `STRATA_EXCHANGE_ROTATE=1`, `STRATA_ADAPT_ASYNC_D2H=1`, `STRATA_PEER_ASYNC=1`, `STRATA_ADAPT_OVERLAP=1`, `STRATA_ADAPT_OVERLAP_RESIDENT=1` | Soft-commit exchange rotation avoids host memcpy on adaptive swaps (25–28 GB avoided per session); async D2H and async peer submit thread drop `peer submit` from `1.4–2.2` → `0.01 ms/win`, `peer wait` to `0.05–0.30 ms/win`, and `adapt join` from `0.8–1.0` → `0.00–0.02 ms/win`. |
-| **Adaptive cache retention** | `STRATA_ADAPT_RANK_PRIOR=4`, `STRATA_ADAPT_LONG_DECAY=0.98` | Preserves high-ranked experts and extends adaptive decay after 512 tokens (+3.3–6.0% sustained hit rate). |
-| **CPU Q8 AVX2 & pool** | `STRATA_Q8_CPU_PAIR=1`, `STRATA_POOL_FUSE_QH=1` | Fuses Q8_0 gate/up activation loads on AVX2/FMA and fuses Q/H quantization into pool tasks (updated for v0.2.16 `STRATA_OWN_CPU_QUANT=1`). |
-| **Turing CUDA decode & verify** | `STRATA_Q8_LOADX=1`, `STRATA_EXPERT_Q8_V2=1`, `STRATA_PRECAPTURE_MAX_T=6`, `STRATA_COMBINE_DIRECT=1`, `STRATA_TSUM=1`, `STRATA_GR_Q8_PFS=1`, `STRATA_GR_Q32_G=2`, `STRATA_FUSE_HEAD_GR=1`, `STRATA_QFUSE=1`, `STRATA_PA_V2T=1` | Multi-column Q8_0 activation reuse across `ROWS` (`STRATA_Q8_LOADX=1`, from `Strata-2080TI` `c9b001b`, MIT: `T=4` dense/head GEMVs −21% to −37%, bitwise identical), grouped Q8 GPU weight reuse, pre-captured verify graphs, direct combine without intermediate copy, register-staged Turing QSA prefill attention, and fused Q8 head/GR kernels. |
-| **Cold startup I/O** | `STRATA_UNBUFFERED_LOAD=1` | Uses Linux kernel AIO + `O_DIRECT` during startup fills/RAM copy instead of page-cache-thrashing `mmap`, cutting cold startup from **~220 s → 133 s** with zero runtime impact (all experts stay resident). |
+| **Expert cache hit rate & prefill warming** | `STRATA_ADAPT_PREFILL=1`, `STRATA_CACHE_PIN_FRAC=0`, peer-aware `--expert-profile-save` | Feeds prefill prompt routing counts (`m.cnt[0..511]`) into `drive.d.usage` for one overlapped `adapt()` round before decode window 1 on prompts `≥64` tokens; disables false `<25%` tiny-cache pinning of 689 GPU 0 slots when peer GPU 1 is active; includes peer GPU 1 residency in `--expert-profile-save` so adapted state survives restarts. Paired with `--vram-reserve-mib 450 --peer-reserve-mib 950` (`6,976` GPU slots, +121) and `--adapt-every 2 --adapt-swaps 48 --peer-adapt-swaps 32 --adapt-decay 0.92` (`0.21 ms/win` overlap wait). |
+| **Cross-request rolling suffix cache** | `STRATA_SUFFIX_CACHE=1` | Ported from `zongxinqian/strata-ampere` (MIT `c97837249` / `a60ca2164`). Persistent 262K-token ring-compacted trigram index (~24 MiB RAM, 0 MiB VRAM, filters `kImagePad` on multimodal turns) feeding lossless target-verified `T=12` lookup drafts across requests (+23% to +42% on warm cross-request code/boilerplate reuse, 0% overhead on misses). |
+| **Peer GPU residency** | `STRATA_PEER_RESIDENT=1`, `STRATA_PEER_HOT_FIT=1` | Excludes GPU 1's 4,149 cached experts from the 104 GiB RAM complement (keeping all 24,576 experts resident across GPU 0 + GPU 1 + 93.06 GiB pinned RAM with **0.0 MB** file-tier reads) and interleaves hot pairs cleanly across both cards. |
+| **v0.2.16+ fused peer prefill** | `STRATA_PF_PEER_OWN=1`, `STRATA_PF_PEER_FIT=1`, `STRATA_PF_PEER_ROUTED=1`, `STRATA_PF_PEER_RING=16`, `STRATA_PF_PEER_STREAM=0.35` | Runs GPU 1's compact peer groups directly on Strata's own fused native int8 prompt kernels (`fused::quantize_act_native` + `group_bounds` + `experts_native`, ring-bounded streamed groups, no MMQ gather buffers) while GPU 0 runs `fz_staged` concurrently over NVLink P2P. |
+| **Exchange & async overlap** | `STRATA_EXCHANGE_ROTATE=1`, `STRATA_ADAPT_ASYNC_D2H=1`, `STRATA_PEER_ASYNC=1`, `STRATA_ADAPT_OVERLAP=1`, `STRATA_ADAPT_OVERLAP_RESIDENT=1` | Soft-commit exchange rotation avoids host memcpy on adaptive swaps (25–28 GB avoided per session); async D2H and async peer submit thread drop `peer submit` from `1.4–2.2` → `0.01 ms/win`, `peer wait` to `0.05–0.41 ms/win`, and `adapt join` from `0.8–1.0` → `0.00–0.02 ms/win`. |
+| **Adaptive cache retention** | `STRATA_ADAPT_RANK_PRIOR=4`, `STRATA_ADAPT_LONG_DECAY=0.98` | Preserves Zipf-head profile experts during topic switches and extends adaptive decay after 512 generated tokens. |
+| **CPU Q8 AVX2 & pool** | `STRATA_Q8_CPU_PAIR=1`, `STRATA_KQ256=1`, `STRATA_POOL_FUSE_QH=1` | Fuses Q8_0 gate/up activation loads on AVX2/FMA (`STRATA_KQ256=1` adds +5.2% 16T / +15.2% 1T DRAM bandwidth at `nt=4` over `STRATA_Q8_CPU_PAIR=1`, +20.8% over `dot_x4`) and fuses Q/H quantization into pool tasks. |
+| **Turing CUDA decode & verify** | `STRATA_EXP_MODE=8`, `STRATA_Q8_LOADX=1`, `STRATA_PRECAPTURE_MAX_T=6`, `STRATA_COMBINE_DIRECT=1`, `STRATA_TSUM=1`, `STRATA_GR_Q8_PFS=1`, `STRATA_GR_Q32_G=2`, `STRATA_FUSE_HEAD_GR=1`, `STRATA_QFUSE=1`, `STRATA_PA_V2T=1` | `STRATA_EXP_MODE=8` cuts `T=4` Q8_0 GPU expert kernel latency by −19.1% vs `STRATA_EXPERT_Q8_V2=1` (`123.2 µs`, 473 GB/s); `STRATA_Q8_LOADX=1` (`Strata-2080TI` `c9b001b`, MIT) cuts `T=4` Q8_0 dense/head GEMVs by −21% to −37% (bitwise identical); plus pre-captured verify graphs, direct combine, register-staged Turing QSA prefill attention, and fused Q8 head/GR kernels. |
+| **Cold startup I/O** | `STRATA_UNBUFFERED_LOAD=1` | Uses Linux kernel AIO + `O_DIRECT` during startup fills/RAM copy instead of page-cache-thrashing `mmap`, cutting cold startup from **~220 s → 129–131 s** with zero runtime impact. |
 
 ## Measured End-to-End Results
 
@@ -48,7 +50,25 @@ All measurements taken on the dual RTX 2080 Ti 22 GB rig above with Qwen3.8-Flas
 | **Xeon CPU throttle delta (`long9k`+`long15k`)** | — | 0 | **0** (`62°C / 47°C` GPU) |
 | **Expert file-tier reads (warm/long)** | 0.0 MB | **0.0 MB** (`92.78 GiB` RAM) | **0.0 MB** (`93.06 GiB` pinned RAM) |
 
-### Why `STRATA_PF_PEER_OWN=1` Mattered on v0.2.16
+### Expert Cache Hit-Rate Upgrade (2026-11-27, greedy `temp=0`, 5-prompt topic-switch + 19.5K stress suite)
+
+| Prompt | Control (`6,855` slots, `pin=689`, `adapt 8/24/16/0.70`) | Live Optimized (`6,976` slots, `pin=0`, `adapt 2/48/32/0.92` + `STRATA_ADAPT_PREFILL=1`) | Decode Gain |
+| --- | --- | --- | --- |
+| `P1_cold_10k` (12.6K pp) | `51.2%` GPU 0 / `69.0%` combined · `41.3 tok/s` | **`69.5%` GPU 0 / `82.3%` combined · `50.0 tok/s`** | **+21.1%** |
+| `P2_code_switch` (Python+SQL) | `44.3%` GPU 0 / `63.0%` combined · `42.8 tok/s` | **`70.5–71.7%` GPU 0 / `81.0–83.0%` combined · `58.8 tok/s`** | **+37.4%** |
+| `P3_code_followup` (pytest, 320t) | `41.6%` GPU 0 / `60.5%` combined · `41.4 tok/s` | **`77.8%` GPU 0 / `87.6%` combined · `63.5 tok/s`** *(Arm 1 320t ref)* | **+53.4%** |
+| `P4_prose_switch` (essay) | `44.6%` GPU 0 / `63.3%` combined · `34.2 tok/s` | **`68.3%` GPU 0 / `80.5%` combined · `43.5 tok/s`** | **+27.2%** |
+| `P5_peak_16k_vram` (19.5K pp) | `49.7%` GPU 0 / `68.3%` combined · `37.1 tok/s` | `50.8%` GPU 0 / `69.8%` combined · `36.9 tok/s` (**`241 / 127 MiB` free VRAM**) | `0.21 ms/win` overlap wait |
+
+### Persistent Rolling Suffix Cache (`STRATA_SUFFIX_CACHE=1`, 2026-11-26, greedy `temp=0`, default `--lookup-max-t 12`)
+
+| Prompt | Control (per-request suffix only) | `STRATA_SUFFIX_CACHE=1` | Gain |
+| --- | --- | --- | --- |
+| `T1_seed_schema` (miss / empty cache) | `33.7 tok/s` | `34.1 tok/s` (`0.00 ms/win` overhead) | +0% (no penalty) |
+| `T2_cross_req_reuse` (independent code rewrite) | `32.9 tok/s` (`3.71 tok/win`) | **`33.9 tok/s`** (1st cross-req hit) → **`40.6 tok/s`** → **`46.7 tok/s`** (`10.46 tok/win`, `265/266` acc) | **+3% to +41.9%** |
+| `T3_novel_prose` (zero overlap) | `48.5 tok/s` | `48.6 tok/s` (`stage 0.02 ms/win`) | +0% (no penalty) |
+
+### Why `STRATA_PF_PEER_OWN=1` Mattered on v0.2.16+
 
 Without `STRATA_PF_PEER_OWN=1`, v0.2.16 (`STRATA_PF_OWN_ONLY`) declined peer prefill on `--peer-device 1`, causing GPU 1's 4,170 excluded experts to fall back to NVMe mmap reads during every prompt:
 
@@ -65,6 +85,9 @@ Without `STRATA_PF_PEER_OWN=1`, v0.2.16 (`STRATA_PF_OWN_ONLY`) declined peer pre
 - `git diff --check` — clean
 - `./build/nv_defaults_test` — **ok**
 - `./build/adapt_history_test` — **passed**
+- `./build/suffix_drafter_test` — **OK** (including `RollingSuffixSource` cross-request persistence + ring compaction)
+- `native_expert_bench` (real Q8_0 shard 4 layer 0, `G=10`, bitwise equal `0 differing`) — `STRATA_EXP_MODE=8`: `T=1` `110.8 µs` (−7.0%), `T=2` `119.4 µs` (−6.1%), `T=4` `123.2 µs` (−19.1%, 473 GB/s vs `STRATA_EXPERT_Q8_V2=1`)
+- `kq_cpu_bench` (`q8_0/q8_0`, 1 GiB DRAM streaming, `nt=4`) — `STRATA_Q8_CPU_PAIR=1 + STRATA_KQ256=1`: `50.5 GB/s` 16T / `5.3 GB/s` 1T (+20.8% vs `dot_x4`, +5.2% 16T / +15.2% 1T vs `Q8_CPU_PAIR` alone)
 - `STRATA_Q8_CPU_PAIR=1 STRATA_POOL_FUSE_QH=1 ./build/native_arithmetic_parity` & `STRATA_POOL_FUSE_QH=0` (`STRATA_POOL_DEP=1`) — **4,948,992 finite bitwise comparisons passed** each
 - `./build/file_expert_source_test --rotation-gpu` — **PASS**
 - `./build/file_expert_source_test --resident-gpu` — **PASS**
@@ -105,30 +128,35 @@ Example `strata-qwen.json` (replace `<...>` placeholders with your local paths):
     "--kv-resident", "32768",
     "--pack", "<q8-pack-dir>",
     "--native", "<models-dir>/Qwen3.8-Flash-Next-Q8_0-00001-of-00006.gguf",
-    "--expert-profile", "<profile-dir>/learned.bin",
+    "--expert-profile", "<profile-dir>/learned-live.bin",
+    "--expert-profile-save", "<profile-dir>/learned-live.bin",
+    "--expert-profile-save-every", "10",
     "--expert-cache", "auto",
     "--resident-budget-gib", "104",
     "--kv", "int8",
     "--max-context", "262144",
-    "--vram-reserve-mib", "800",
+    "--vram-reserve-mib", "450",
     "--prefill", "auto:16384",
-    "--adapt-every", "8",
-    "--adapt-swaps", "24",
-    "--peer-adapt-swaps", "16",
+    "--adapt-every", "2",
+    "--adapt-swaps", "48",
+    "--peer-adapt-swaps", "32",
+    "--adapt-decay", "0.92",
     "--peer-device", "1",
-    "--peer-reserve-mib", "1200",
-    "--mtp", "<mtp-dir>/rt",
+    "--peer-reserve-mib", "950",
+    "--mtp", "<mtp-dir>/rt-tuned",
     "--draft", "mtp",
-    "--aux-cpus", "auto"
+    "--aux-cpus", "auto",
+    "--vision"
   ],
   "env": {
     "STRATA_UNBUFFERED_LOAD": "1",
+    "STRATA_EXP_MODE": "8",
+    "STRATA_KQ256": "1",
     "STRATA_Q8_LOADX": "1",
     "STRATA_Q8_CPU_PAIR": "1",
     "STRATA_PEER_HOT_FIT": "1",
     "STRATA_ADAPT_OVERLAP": "1",
     "STRATA_ADAPT_OVERLAP_RESIDENT": "1",
-    "STRATA_EXPERT_Q8_V2": "1",
     "STRATA_PREFILL_ROUTED_STREAM": "1",
     "STRATA_PA_V2T": "1",
     "STRATA_PF_PEER_OWN": "1",
@@ -158,7 +186,10 @@ Example `strata-qwen.json` (replace `<...>` placeholders with your local paths):
     "STRATA_FUSE_HEAD_GR": "1",
     "STRATA_SMALL_UNR": "3",
     "STRATA_MMVF_ROWS": "1",
-    "STRATA_ADAPT_LONG_DECAY": "0.98"
+    "STRATA_ADAPT_LONG_DECAY": "0.98",
+    "STRATA_SUFFIX_CACHE": "1",
+    "STRATA_CACHE_PIN_FRAC": "0",
+    "STRATA_ADAPT_PREFILL": "1"
   },
   "sampling": {
     "temperature": 1.0,
@@ -168,6 +199,17 @@ Example `strata-qwen.json` (replace `<...>` placeholders with your local paths):
     "presence_penalty": 0.0,
     "repetition_penalty": 1.0
   },
+  "vision": {
+    "exe": "<strata-dir>/build-vision/bin/strata-vision",
+    "mmproj": "<models-dir>/mmproj-BF16.gguf",
+    "model": "<models-dir>/Qwen3.8-Flash-Next-Q8_0-00001-of-00006.gguf",
+    "gpu": false,
+    "threads": 18,
+    "max_tokens": 1024,
+    "elastic": true,
+    "elastic_idle_s": 120
+  },
+  "reasoning_close_retry": true,
   "host": "127.0.0.1"
 }
 ```

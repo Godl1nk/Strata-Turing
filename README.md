@@ -1,29 +1,30 @@
 > **Fork Highlights — Dual RTX 2080 Ti 22 GB (`sm_75`) · Qwen3.8-Flash-Next Q8_0 (v0.2.20 / engine `0.1.66`)**
 >
-> All changes in this fork are **opt-in** via environment variables (default upstream Strata v0.2.20 path stays unchanged when unset). Full benchmarks, parity tests, flags, and sanitized config: **[docs/DUAL_2080TI_Q8_BENCHMARKS.md](docs/DUAL_2080TI_Q8_BENCHMARKS.md)** · Full experiment log: **[TO_TEST.md](TO_TEST.md)**.
+> All engine changes in this fork are **opt-in** via environment variables or flags (default upstream Strata v0.2.20 path stays unchanged when unset). Full benchmarks, parity tests, flags, and sanitized config: **[docs/DUAL_2080TI_Q8_BENCHMARKS.md](docs/DUAL_2080TI_Q8_BENCHMARKS.md)** · Full experiment log: **[TO_TEST.md](TO_TEST.md)**.
 
 ### Rig Setup & Workload
-- **Hardware:** 2× RTX 2080 Ti 22 GB (symmetric PCIe Gen3 x16 + NVLink `NV2` P2P), 1× Xeon E5-2696 v3 (18C/36T, AVX2/FMA), Huananzhi X99-TF, 128 GB quad-channel DDR3-1866, Kingston NV1 500 GB NVMe, CachyOS Linux, CUDA 13.4 (`sm_75`).
-- **Model & settings:** Qwen3.8-Flash-Next **Q8_0** (Unsloth, ~119.5 GiB experts), **MTP 4** (`--spec 4 --spec-min-p 0.45`), **all-INT8 K/V** (`--kv int8 --kv-resident 32768`), **256K context** (`--max-context 262144`), `--peer-device 1`, `--resident-budget-gib 104`, thinking sampler (`temperature=1.0`, `top_p=0.95`, `top_k=20`, `reasoning_effort="xhigh"`).
+- **Hardware:** 2× RTX 2080 Ti 22 GB (symmetric PCIe Gen3 x16 + NVLink `NV2` P2P), 1× Xeon E5-2696 v3 (18C/36T, AVX2/FMA, all-core turbo + undervolt), Huananzhi X99-TF, 128 GB quad-channel DDR3-1866, Kingston NV1 500 GB NVMe, CachyOS Linux, CUDA 13.4 (`sm_75`).
+- **Model & settings:** Qwen3.8-Flash-Next **Q8_0** (Unsloth, ~119.5 GiB experts), **MTP 4** (`--spec 4 --spec-min-p 0.45 --mtp-window 4096`), **all-INT8 K/V** (`--kv int8 --kv-resident 32768`), **256K context** (`--max-context 262144`), `--peer-device 1`, `--resident-budget-gib 104`, `--prefill auto:16384`, elastic CPU vision (`--vision`, 0 MiB VRAM), thinking sampler (`temperature=1.0`, `top_p=0.95`, `top_k=20`, `reasoning_effort="xhigh"`).
 
-### Measured Results (Same Rig & Quality Settings)
+### Measured Results (Same Rig & Q8_0 Quality Settings)
 
-| Metric | Pre-Wave 1/2 (v0.2.13) | This Fork (v0.2.20 + opt-in flags) |
+| Metric | Pre-Wave 1/2 (v0.2.13) | This Fork (v0.2.20 + opt-in stack) |
 | --- | --- | --- |
-| **Cold startup (ready / first reply)** | ~219–222 s (`183 s` RAM pin+copy) | **130.8 s first reply** (−41%; `O_DIRECT` AIO) |
-| **Free VRAM at 16K auto chunk (GPU 0 / GPU 1)** | ~645 / ~205 MiB (8K chunk) | **591 / 373 MiB** (`--vram-reserve-mib 800 --peer-reserve-mib 1200`; +141/+142 MiB vs v0.2.17) |
-| **`warm` TTFT / decode** | 7.34 s / 29.7 tok/s | **0.755 s / 50.9–54.5 tok/s** (`20/22` = 90.9% accepted on v0.2.20) |
-| **`agent2k` (2048t) decode / wall** | 42.2 tok/s (50.9 s) | **47.7 tok/s** (**45.3 s** on v0.2.17; 48.7 thinking, 1,628/1,647 handoff reused in 277 ms) |
-| **`long9k` (9,338t, 1 chunk) prefill / decode** | — (`721.9` at 8K chunk) | **1,197.6 pp (7.85 s TTFT) / 45.5–48.2 dec tok/s** |
-| **`long15k` (15,027t, 1 chunk) prefill / decode** | — (`1,135.6` / `47.7` at 8K chunk) | **1,350.3 pp (11.18 s TTFT) / 51.5–55.1 dec tok/s** |
-| **Expert file-tier reads (warm / long)** | 0.0 MB | **0.0 MB** (100% resident across VRAM + 93.06 GiB pinned RAM) |
+| **Cold startup (ready / first reply)** | ~219–222 s (`183 s` RAM pin+copy) | **129–131 s** (−41%; `O_DIRECT` AIO) |
+| **GPU expert residency & free VRAM (16K chunk)** | ~645 / ~205 MiB (8K chunk) | **6,976 / 24,576 slots (28.4%)** (`2,827` GPU 0 + `4,149` GPU 1); **241 / 127 MiB** free (`--vram-reserve-mib 450 --peer-reserve-mib 950`) |
+| **Expert cache hit rate (topic-switch suite, greedy)** | `41.6–51.2%` GPU 0 / `60.5–69.0%` combined *(v0.2.20 pre-cacheopt)* | **68.3–77.8% GPU 0 / 80.5–87.6% combined** (+18 to +36 pp GPU 0) |
+| **Decode speed (topic-switch suite, greedy)** | `34.2–42.8 tok/s` *(v0.2.20 pre-cacheopt)* | **43.5–63.5 tok/s** (`P1` 12.6K cold **50.0**, `P2` code **58.8**, `P3` follow-up **63.5**, `P4` prose **43.5**) |
+| **Cross-request code boilerplate (`STRATA_SUFFIX_CACHE=1`)** | `32.9 tok/s` (`3.71 tok/win`) | **40.6–46.7 tok/s** (+23% to +42%, up to `10.46 tok/win` at `T=12`, 0% miss overhead) |
+| **`long9k` / `long15k` (16K auto chunk, `xhigh`)** | — (`721.9` / `1,135.6` at 8K chunk) | **1,197.6 pp (`7.85 s`) / 1,350.3 pp (`11.18 s`)** · **51.5–52.9 dec tok/s** |
+| **Expert file-tier reads (warm / long)** | 0.0 MB | **0.0 MB** (100% resident across VRAM + 93.06 GiB pinned RAM; `KV` 99.3–99.8% VRAM hit) |
 
 ### What Changed (Opt-In)
-- **Fused peer prefill on MMQ-free builds (`STRATA_PF_PEER_OWN=1`):** Runs GPU 1 directly on Strata's own fused native int8 prompt kernels alongside GPU 0 (`165 → 1,096–1,121 tok/s` prefill, 0 MB NVMe reads, +95 MiB extra free VRAM on GPU 1).
-- **Zero-file-read dual-GPU residency & placement:** `STRATA_PEER_RESIDENT=1`, `STRATA_PEER_HOT_FIT=1`, `STRATA_PF_PEER_FIT=1`, `STRATA_PF_PEER_ROUTED=1`.
-- **Async decode & zero-copy swap overlap:** `STRATA_EXCHANGE_ROTATE=1` (soft-commit rotation avoids 25–28 GB host memcpy), `STRATA_ADAPT_ASYNC_D2H=1`, `STRATA_PEER_ASYNC=1` (`peer submit` `1.4–2.2 → 0.01 ms/win`, `adapt join` `0.8–1.0 → 0.00–0.02 ms/win`), `STRATA_ADAPT_RANK_PRIOR=4`, `STRATA_ADAPT_LONG_DECAY=0.98`.
-- **Turing CUDA & AVX2 CPU optimizations:** `STRATA_Q8_LOADX=1` (from [Strata-2080TI](https://github.com/fushengss/Strata-2080TI) `c9b001b`, MIT: loads multi-column Q8_1 activations once per block, cutting `T=4` Q8_0 dense/head GEMVs by 21–37% and live `GPU-reach wait` by `0.54–1.09 ms/win`), `STRATA_EXPERT_Q8_V2=1`, `STRATA_PA_V2T=1`, `STRATA_PRECAPTURE_MAX_T=6`, `STRATA_COMBINE_DIRECT=1`, `STRATA_TSUM=1`, `STRATA_GR_Q8_PFS=1`, `STRATA_GR_Q32_G=2`, `STRATA_FUSE_HEAD_GR=1`, `STRATA_Q8_CPU_PAIR=1`, `STRATA_POOL_FUSE_QH=1`, plus `STRATA_UNBUFFERED_LOAD=1` for fast `O_DIRECT` AIO cold starts.
-- **Verification:** Passed on CUDA `sm_75` + local Python (`ThinkingBudget` 26/26, `nv_defaults_test`, `adapt_history_test`, `mmvq_multi_parity` 148,480 bitwise checks with `STRATA_Q8_LOADX=1` + `STRATA_TSUM=1`, `native_arithmetic_parity` 4.95M bitwise checks on both `STRATA_POOL_FUSE_QH=1` and `STRATA_POOL_DEP=1`, `file_expert_source_test --rotation-gpu / --resident-gpu / --peer-gpu`, `native_multi_parity`, `gr_parity`, `kv_window_parity`, live end-to-end serving). HIP/SYCL/Metal builds were not run.
+- **Expert cache hit-rate & adaptive warming (`STRATA_ADAPT_PREFILL=1`, `STRATA_CACHE_PIN_FRAC=0`, peer-aware `--expert-profile-save`):** Prefill routing counts seed `drive.d.usage` for one overlapped `adapt()` round before decode window 1 (`STRATA_ADAPT_PREFILL=1`); unpins falsely locked `<25%` GPU 0 slots when peer GPU 1 is present; pairs with `--adapt-every 2 --adapt-swaps 48 --peer-adapt-swaps 32 --adapt-decay 0.92` (`0.21 ms/win` overlap wait), tighter reserves (`+121` permanent GPU slots), and peer-aware `--expert-profile-save` so adapted GPU 0 + GPU 1 residency persists across restarts.
+- **Persistent cross-request rolling suffix cache (`STRATA_SUFFIX_CACHE=1`):** Ported from [strata-ampere](https://github.com/zongxinqian/strata-ampere) (`c97837249` / `a60ca2164`, MIT). 262K-token ring-compacted trigram index (~24 MiB RAM, 0 MiB VRAM, filters `kImagePad` on vision turns), lossless target-verified `T=12` lookup drafts across requests.
+- **Fused peer prefill on MMQ-free builds (`STRATA_PF_PEER_OWN=1`):** Runs GPU 1 directly on Strata's own fused native int8 prompt kernels alongside GPU 0 (`165 → 1,096–1,350 tok/s` prefill, 0 MB NVMe reads, +95 MiB extra free VRAM on GPU 1).
+- **Zero-file-read dual-GPU residency & async swap overlap:** `STRATA_PEER_RESIDENT=1`, `STRATA_PEER_HOT_FIT=1`, `STRATA_PF_PEER_FIT=1`, `STRATA_PF_PEER_ROUTED=1`, `STRATA_EXCHANGE_ROTATE=1` (avoids 25–28 GB host memcpy), `STRATA_ADAPT_ASYNC_D2H=1`, `STRATA_PEER_ASYNC=1` (`peer submit` `0.01 ms/win`, `adapt join` `0.00–0.02 ms/win`), `STRATA_ADAPT_RANK_PRIOR=4`, `STRATA_ADAPT_LONG_DECAY=0.98`.
+- **Turing CUDA & AVX2 CPU kernels + elastic CPU vision:** `STRATA_EXP_MODE=8` (−19.1% `T=4` Q8_0 GPU expert kernel vs `STRATA_EXPERT_Q8_V2=1`), `STRATA_KQ256=1` (+5.2% 16T / +15.2% 1T AVX2 Q8_0 CPU experts over `STRATA_Q8_CPU_PAIR=1`), `STRATA_Q8_LOADX=1` (from [Strata-2080TI](https://github.com/fushengss/Strata-2080TI) `c9b001b`, MIT: −21–37% `T=4` Q8_0 dense/head GEMVs), `STRATA_PA_V2T=1`, `STRATA_PRECAPTURE_MAX_T=6`, `STRATA_COMBINE_DIRECT=1`, `STRATA_TSUM=1`, `STRATA_GR_Q8_PFS=1`, `STRATA_GR_Q32_G=2`, `STRATA_FUSE_HEAD_GR=1`, `STRATA_POOL_FUSE_QH=1`, `STRATA_UNBUFFERED_LOAD=1`, plus elastic CPU `strata-vision` (0 MiB VRAM).
+- **Verification:** Passed on CUDA `sm_75` + local Python (`ThinkingBudget` 26/26, `nv_defaults_test`, `adapt_history_test`, `suffix_drafter_test`, `mmvq_multi_parity` 148,480 bitwise checks, `native_arithmetic_parity` 4.95M bitwise checks on both `STRATA_POOL_FUSE_QH=1` and `STRATA_POOL_DEP=1`, `file_expert_source_test --rotation-gpu / --resident-gpu / --peer-gpu`, `native_multi_parity`, `gr_parity`, `kv_window_parity`, live `llama-swap` end-to-end serving). HIP/SYCL/Metal builds were not run.
 
 ---
 
