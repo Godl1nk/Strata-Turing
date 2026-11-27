@@ -1332,6 +1332,10 @@ sampler `temperature=1.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0,
       - `P1_cold_10k`: GPU 0 **`69.5%`** (+18.3 pp vs control) / combined **`82.3%`**, **`50.0 tok/s`** (**+21.1%** vs control, `CPU 26.97 ms/win`, `4.64` CPU exp)
       - `P2_code_switch`: **`58.8 tok/s`** (+37.4%); `P4_prose_switch`: **`43.5 tok/s`** (+27.2%); `P5_peak_16k_vram`: `36.9 tok/s`, **`241 / 127 MiB` free VRAM**.
   - **Deployed live (`strata-qwen.json.bak-pre-cacheopt-20261127`, `strata-0220-opt-v1.bak-pre-cacheopt-20261127`):** Arm 2 settings + `--expert-profile / --expert-profile-save learned-live.bin` (seeded from `learned.bin`, saved every 10 min + on QUIT). Passed: CUDA `sm_75` build + live `llama-swap` check. Not run: HIP, SYCL, Metal builds.
+  - **Follow-up frontier sweep (rejected vs Arm 2):**
+    - **Arm 3 (`--adapt-swaps 96 --peer-adapt-swaps 64 --adapt-min-gain 1.0`, `STRATA_ADAPT_RANK_PRIOR=2.0`, `STRATA_ADAPT_MIN_U=1.5`, 3 prefill rounds):** hit rates climbed (`P1 70.6%`, `P2 76.1%`, `P4 71.4%`), but `96` swaps exceeded the 1-window PCIe 3.0 x16 overlap budget (`adapt overlap` wait `106 ms → 1,824 ms`), slowing decode (`P1 50.0 → 44.6`, `P4 43.5 → 41.5 tok/s`).
+    - **Arm 4 (Arm 3 + `--pcie-frac 0.22`):** collided with adaptive swaps on PCIe 0 (`adapt overlap` wait `3,068 ms`, `P1 37.2`, `P2 52.2 tok/s`).
+    - **Arm 5 (`48/44` swaps + `prior=2.0`, `min_gain=1.0`, `min_u=1.5`, 3 prefill rounds):** peaked at `67.2 tok/s` (`80.6%` GPU 0 / `89.3%` combined) on sustained same-topic `P3`, but over-evicted general experts on cold/switch prompts and raised overlap wait to `570 ms` (`P1 47.3`, `P2 57.6`, `P4 41.4`, `P5 33.0 tok/s`). Kept Arm 2 live.
 
 ## 8. Passed locally already (no rig needed)
 
