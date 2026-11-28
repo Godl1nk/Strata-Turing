@@ -25,7 +25,7 @@ All fork additions are **opt-in** behind environment flags; when unset, the defa
 
 | Area | Flag(s) | What it does |
 | --- | --- | --- |
-| **Expert cache hit rate & prefill warming** | `STRATA_ADAPT_PREFILL=1`, `STRATA_CACHE_PIN_FRAC=0`, peer-aware `--expert-profile-save` | Feeds prefill prompt routing counts (`m.cnt[0..511]`) into `drive.d.usage` for one overlapped `adapt()` round before decode window 1 on prompts `≥64` tokens; disables false `<25%` tiny-cache pinning of 689 GPU 0 slots when peer GPU 1 is active; includes peer GPU 1 residency in `--expert-profile-save` so adapted state survives restarts. Paired with `--vram-reserve-mib 450 --peer-reserve-mib 950` (`6,976` GPU slots, +121) and `--adapt-every 2 --adapt-swaps 48 --peer-adapt-swaps 32 --adapt-decay 0.92` (`0.21 ms/win` overlap wait). |
+| **Expert cache hit rate & prefill warming** | `STRATA_ADAPT_PREFILL=1`, `STRATA_ADAPT_CONT_KEEP=1`, `STRATA_CACHE_PIN_FRAC=0`, peer-aware `--expert-profile-save` | Feeds prefill prompt routing counts (`m.cnt[0..511]`) into `drive.d.usage` for one overlapped `adapt()` round on cold starts / major resets (`resume == 0` or `new_prompt_tok > resume`), while preserving long-horizon `AdaptHistory` usage across incremental multi-turn agent continuations (`STRATA_ADAPT_CONT_KEEP=1`, preventing `-87.5%` usage wipe on `≥512`-token replies + tool outputs); disables false `<25%` tiny-cache pinning of 689 GPU 0 slots when peer GPU 1 is active; includes peer GPU 1 residency in `--expert-profile-save`. Paired with `--vram-reserve-mib 450 --peer-reserve-mib 950` (`6,976` GPU slots, +121) and `--adapt-every 2 --adapt-swaps 48 --peer-adapt-swaps 32 --adapt-decay 0.92` (`0.21 ms/win` overlap wait). |
 | **Cross-request rolling suffix cache** | `STRATA_SUFFIX_CACHE=1` | Ported from `zongxinqian/strata-ampere` (MIT `c97837249` / `a60ca2164`). Persistent 262K-token ring-compacted trigram index (~24 MiB RAM, 0 MiB VRAM, filters `kImagePad` on multimodal turns) feeding lossless target-verified `T=12` lookup drafts across requests (+23% to +42% on warm cross-request code/boilerplate reuse, 0% overhead on misses). |
 | **Peer GPU residency** | `STRATA_PEER_RESIDENT=1`, `STRATA_PEER_HOT_FIT=1` | Excludes GPU 1's 4,149 cached experts from the 104 GiB RAM complement (keeping all 24,576 experts resident across GPU 0 + GPU 1 + 93.06 GiB pinned RAM with **0.0 MB** file-tier reads) and interleaves hot pairs cleanly across both cards. |
 | **v0.2.16+ fused peer prefill** | `STRATA_PF_PEER_OWN=1`, `STRATA_PF_PEER_FIT=1`, `STRATA_PF_PEER_ROUTED=1`, `STRATA_PF_PEER_RING=16`, `STRATA_PF_PEER_STREAM=0.35` | Runs GPU 1's compact peer groups directly on Strata's own fused native int8 prompt kernels (`fused::quantize_act_native` + `group_bounds` + `experts_native`, ring-bounded streamed groups, no MMQ gather buffers) while GPU 0 runs `fz_staged` concurrently over NVLink P2P. |
@@ -191,7 +191,8 @@ Example `strata-qwen.json` (replace `<...>` placeholders with your local paths):
     "STRATA_ADAPT_LONG_DECAY": "0.98",
     "STRATA_SUFFIX_CACHE": "1",
     "STRATA_CACHE_PIN_FRAC": "0",
-    "STRATA_ADAPT_PREFILL": "1"
+    "STRATA_ADAPT_PREFILL": "1",
+    "STRATA_ADAPT_CONT_KEEP": "1"
   },
   "sampling": {
     "temperature": 1.0,

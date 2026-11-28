@@ -22018,15 +22018,21 @@ int main(int argc, char** argv) {
             strata::spec::HostExpertPressure expert_pressure;
             int64_t pressured_windows = 0;
             if (hybrid_cost) mtp.set_chain_rule({});
-            if (adapt_history.enabled()) {
+            static const bool adapt_cont_keep = [] {
+                const char* e = std::getenv("STRATA_ADAPT_CONT_KEEP");
+                return e != nullptr && e[0] == '1';
+            }();
+            const int64_t new_prompt_tok = std::max<int64_t>(0, n - resume);
+            const bool is_continuation = resume > 0 && new_prompt_tok <= resume;
+            if (adapt_history.enabled() && !(adapt_cont_keep && is_continuation)) {
                 const float scale = adapt_history.restart();
                 if (scale != 1.0f) for (float& v : drive.d.usage) v *= scale;
             }
             if (adapt_prefill_on && pf_route_tok > 0) {
-                if (!cancelled && pf_route_tok >= 64 && !drive.d.usage.empty() && !ajob &&
+                if (!cancelled && !is_continuation && pf_route_tok >= 64 && !drive.d.usage.empty() && !ajob &&
                     !aflipped && pending.empty() && !(peer.valid() && peer.has_pending())) {
                     if (pf_route_tok >= 256) {
-                        for (float& v : drive.d.usage) v *= 0.5f;   // dampen stale prior-topic counts on long topic switches
+                        for (float& v : drive.d.usage) v *= 0.5f;   // dampen stale prior-topic counts on cold start / major switch
                     }
                     const float pf_scale = 64.0f / (float) pf_route_tok;
                     for (size_t i = 0; i < drive.d.usage.size(); ++i) {

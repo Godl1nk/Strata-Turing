@@ -1343,6 +1343,16 @@ sampler `temperature=1.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0,
     - `./build/nv_defaults_test`, `./build/adapt_history_test`, `./build/suffix_drafter_test` — **OK**
     - `native_arithmetic_parity` (both `STRATA_POOL_FUSE_QH=1` and `STRATA_POOL_DEP=1`), `mmvq_multi_parity` (`STRATA_TSUM=1 STRATA_Q8_LOADX=1`), `file_expert_source_test` (`--rotation-gpu`, `--resident-gpu`, `--peer-gpu`), `native_multi_parity`, `gr_parity`, `kv_window_parity` — **ALL PASS**
     - **Live `llama-swap` verification (`source-0220/` + `.bak-pre0222-20261128` backups kept):** `engine 0.1.69`, `6,976` GPU slots (`2,827 + 4,149`), `241 / 127 MiB` free VRAM (`58°C / 47°C`), `P1_cold_10k` `1,299.3 pp` / `45.3 dec` (`learned-live.bin`), `P2` `50.1 dec` (`65.3% / 77.5%`), `P3` **`62.8 dec`** (`76.3% / 85.9%`), `stage 0.01–0.02 ms/win`, `adapt overlap` `62.56 ms` across 161 windows (`0.39 ms/win`). Not run: HIP, SYCL, Metal builds.
+- **2026-11-28 Multi-turn continuous agent-mode cache hit-rate fix (`STRATA_ADAPT_CONT_KEEP=1` + continuation guard on `STRATA_ADAPT_PREFILL=1`):**
+  - **Root cause reproduced on 12-turn agent loop (`750` tok/turn, `~3.1K` tool output/turn, `2.8K → 37K` ctx, `temp=1.0`):** on every incremental turn (`resume > 0`), `AdaptHistory::restart()` multiplied `drive.d.usage *= 0.25` after `≥512`-token replies and `STRATA_ADAPT_PREFILL=1` multiplied by another `0.50` (`0.125×` = `−87.5%` wipe) + overwrote VRAM with raw tool-log prefill experts, keeping GPU 0 hit rate trapped at `63.4–70.7%` (`14–17 swaps/win`, `41.6–46.7 tok/s`).
+  - **Fix (`engine/src/program/generate.cpp`, opt-in):** guard `STRATA_ADAPT_PREFILL=1` to run only on cold starts / major resets (`!is_continuation`, where `is_continuation = resume > 0 && (n - resume) <= resume`), and add opt-in `STRATA_ADAPT_CONT_KEEP=1` to keep `AdaptHistory` long-horizon decay (`0.98`) across incremental continuations.
+  - **Measured A/B (same 12-turn agent loop on live `llama-swap`, `strata-0222-opt-v1`, backups `.bak-pre-contkeep-20261128`):**
+    - `T03` (9K): `68.3% → 73.1%` GPU 0 (`83.1% → 85.7%` comb), `46.3 → 48.7 tok/s`, swaps `13.9 → 6.6/win`
+    - `T05` (15K): `70.0% → 73.6%`, `44.2 → 49.0 tok/s` (+10.9%), swaps `14.3 → 7.0/win`
+    - `T07` (21K): `63.4% → 71.3%` (+7.9 pp, `79.5% → 84.6%` comb), `44.2 → 46.1 tok/s`, swaps `17.3 → 6.8/win`
+    - `T09` (27K): `66.2% → 70.7%` (+4.5 pp), `41.6 → 47.7 tok/s` (+14.7%), swaps `15.1 → 7.3/win`
+    - `T10` (31K): `66.3% → 75.9%` (+9.6 pp, `82.2% → 88.0%` comb, `2.28` CPU exp/layer), `43.8 → 51.1 tok/s` (+16.7%), swaps `15.1 → 6.4/win`
+    - Total swaps across 12 turns dropped `91,548 → 61,636` (−33%), `0` file-tier reads, KV VRAM hit `99.84%`. Passed: CUDA `sm_75` build + live 12-turn check. Not run: HIP, SYCL, Metal builds.
 
 ## 8. Passed locally already (no rig needed)
 

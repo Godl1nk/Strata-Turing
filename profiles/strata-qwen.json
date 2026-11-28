@@ -72,7 +72,8 @@
     "STRATA_KQ256": "1",
     "STRATA_SUFFIX_CACHE": "1",
     "STRATA_CACHE_PIN_FRAC": "0",
-    "STRATA_ADAPT_PREFILL": "1"
+    "STRATA_ADAPT_PREFILL": "1",
+    "STRATA_ADAPT_CONT_KEEP": "1"
   },
   "sampling": {
     "temperature": 1.0,
