@@ -6,11 +6,12 @@ All fork additions are **opt-in** behind environment flags; when unset, the defa
 
 | Component | Spec |
 | --- | --- |
-| **GPUs** | 2× NVIDIA RTX 2080 Ti 22 GB (Turing `sm_75`, symmetric PCIe Gen3 x16 + x16, active NVLink `NV2` 2×25.78 GB/s P2P) |
-| **CPU** | 1× Intel Xeon E5-2696 v3 (18C / 36T, AVX2/FMA) |
-| **Motherboard / RAM** | Huananzhi X99-TF, 128 GB quad-channel DDR3-1866 (~45–55 GB/s real read bandwidth) |
-| **Storage** | Kingston NV1 500 GB NVMe (`KINGSTON SNVS500G`) |
-| **OS / Toolchain** | CachyOS Linux, CUDA 13.4, GCC 16.2.1, Ninja Release build (`-DCMAKE_CUDA_ARCHITECTURES=75`) |
+| **GPUs** | 2× NVIDIA GeForce RTX 2080 Ti 22 GB (modded VRAM, Turing `sm_75`, VBIOS `90.02.42.00.F9`, symmetric PCIe Gen3 x16 + x16, active NVLink `NV2` 2×25.78 GB/s P2P) |
+| **CPU** | 1× Intel Xeon E5-2696 v3 (Haswell-EP, 18C / 36T, 45 MiB L3, AVX2/FMA, all-core turbo unlock up to 3.8 GHz + undervolt) |
+| **Motherboard / RAM** | Huananzhi X99-TF, 128 GB (4× 32 GiB) Samsung `M386B4G70DM0-CMA4` DDR3-1866 ECC quad-channel (~45–55 GB/s real read bandwidth) |
+| **Storage** | Kingston NV1 500 GB NVMe (`KINGSTON SNVS500G`, PCIe Gen3) |
+| **OS / Toolchain** | CachyOS Linux (`7.3.1-1-cachyos`), NVIDIA driver `615.78.08`, CUDA 13.4 (`13.4.92`), GCC 16.2.1, Ninja Release build (`-DCMAKE_CUDA_ARCHITECTURES=75`) |
+| **Included Profile** | [profiles/qwen3.8-flash-next-q8-dual2080ti-learned.bin](../profiles/qwen3.8-flash-next-q8-dual2080ti-learned.bin) + [profiles/strata-qwen.json](../profiles/strata-qwen.json) |
 
 ## Model & Fixed Quality Settings
 

@@ -1,10 +1,20 @@
 > **Fork Highlights — Dual RTX 2080 Ti 22 GB (`sm_75`) · Qwen3.8-Flash-Next Q8_0 (v0.2.22 / engine `0.1.69`)**
 >
+> **Disclaimer & Credits:** All credit for Strata goes to the original Strata developer ([Niko1221/Strata](https://github.com/Niko1221/Strata)) and upstream contributors. The Turing / dual-RTX 2080 Ti fork optimizations here were written with AI coding models (**Astra**, **Neon**, and **Opus**) — I steered the direction, set the goals, and ran hardware validation on my rig.
+>
 > All engine changes in this fork are **opt-in** via environment variables or flags (default upstream Strata v0.2.22 path stays unchanged when unset). Full benchmarks, parity tests, flags, and sanitized config: **[docs/DUAL_2080TI_Q8_BENCHMARKS.md](docs/DUAL_2080TI_Q8_BENCHMARKS.md)** · Full experiment log: **[TO_TEST.md](TO_TEST.md)**.
 
-### Rig Setup & Workload
-- **Hardware:** 2× RTX 2080 Ti 22 GB (symmetric PCIe Gen3 x16 + NVLink `NV2` P2P), 1× Xeon E5-2696 v3 (18C/36T, AVX2/FMA, all-core turbo + undervolt), Huananzhi X99-TF, 128 GB quad-channel DDR3-1866, Kingston NV1 500 GB NVMe, CachyOS Linux, CUDA 13.4 (`sm_75`).
-- **Model & settings:** Qwen3.8-Flash-Next **Q8_0** (Unsloth, ~119.5 GiB experts), **MTP 4** (`--spec 4 --spec-min-p 0.45 --mtp-window 4096`), **all-INT8 K/V** (`--kv int8 --kv-resident 32768`), **256K context** (`--max-context 262144`), `--peer-device 1`, `--resident-budget-gib 104`, `--prefill auto:16384`, elastic CPU vision (`--vision`, 0 MiB VRAM), thinking sampler (`temperature=1.0`, `top_p=0.95`, `top_k=20`, `reasoning_effort="xhigh"`).
+### Rig Specs & Strata Profile
+- **GPUs:** 2× NVIDIA GeForce RTX 2080 Ti 22 GB (modded VRAM, Turing `sm_75`, VBIOS `90.02.42.00.F9`), symmetric PCIe Gen3 x16 + x16, active NVLink bridge (`NV2`, 2× 25.78 GB/s P2P)
+- **CPU:** Intel Xeon E5-2696 v3 (Haswell-EP, 18 cores / 36 threads, 45 MiB L3 cache, AVX2 + FMA, all-core turbo unlock up to 3.8 GHz + undervolt)
+- **Motherboard:** Huananzhi X99-TF (single-socket LGA2011-3)
+- **RAM:** 128 GB (4× 32 GiB) Samsung `M386B4G70DM0-CMA4` DDR3-1866 ECC (quad-channel, ~45–55 GB/s real read bandwidth)
+- **Storage:** Kingston NV1 500 GB NVMe (`KINGSTON SNVS500G`, PCIe Gen3)
+- **OS & Toolchain:** CachyOS Linux (kernel `7.3.1-1-cachyos`), NVIDIA driver `615.78.08`, CUDA `13.4` (`nvcc 13.4.92`), GCC `16.2.1`
+- **Model & Quality Settings:** Qwen3.8-Flash-Next **Q8_0** (Unsloth, ~119.5 GiB experts), **MTP 4** (`--spec 4 --spec-min-p 0.45 --mtp-window 4096`), **all-INT8 K/V** (`--kv int8 --kv-resident 32768`), **256K context** (`--max-context 262144`), `--peer-device 1`, `--resident-budget-gib 104`, `--prefill auto:16384`, elastic CPU vision (`--vision`, 0 MiB VRAM), thinking sampler (`temperature=1.0`, `top_p=0.95`, `top_k=20`, `reasoning_effort="xhigh"`)
+- **Ready-to-Use Strata Profile & Config:**
+  - Expert profile (48×512 ranked Q8_0 pairs, 193 KB): **[profiles/qwen3.8-flash-next-q8-dual2080ti-learned.bin](profiles/qwen3.8-flash-next-q8-dual2080ti-learned.bin)** (pass to `--expert-profile` and `--expert-profile-save`)
+  - Sanitized server config (all live opt-in flags + vision + sampler): **[profiles/strata-qwen.json](profiles/strata-qwen.json)**
 
 ### Measured Results (Same Rig & Q8_0 Quality Settings)
 
