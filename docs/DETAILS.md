@@ -1229,6 +1229,9 @@ Windows by default, which is a little faster). Use it when sharing the machine m
 
 ### Route tail skip (`STRATA_ROUTE_TAIL_SKIP`): off by default since 0.2.17
 
+(Inkling-2-Mini has its own, separate opt-in tail skip, `strata launch --turbo` and `--turbo-max`, also off by default: see
+[INKLING_TURBO.md](INKLING_TURBO.md).)
+
 A missed expert (one that is not on the card) that every token of a verify window routes at rank 7 or lower is neither copied nor
 computed: its weight is dropped. It applies on CUDA and on HIP gfx1200/gfx1201, with one GPU or a layer split. It does not apply
 when every expert is in VRAM, with `--batch` slots, with a peer tier or helper GPU, on other HIP and SYCL, or when 90% or more of
@@ -1343,17 +1346,18 @@ streamed for a 2K prompt and 4% fewer at 32K (8,192-token chunks); a 1,790-token
 conversation took 18% less time and fresh 2K, 4K and 32K reads ran 20%, 8% and 5% faster (4 pairs), with byte-identical
 replies in a deterministic lane at 1K to 32K.
 
-### RTX 20 (Turing, sm_75) kernels: on by default
+### RTX 20 (Turing, sm_75) kernels (on by default since 0.2.23)
 
 Kernels by rafatxf (#2069-#2072, #2093, #2220-#2222), imanu86 (#2081) and xrip (#1821) for compute capability 7.5 are bitwise
-equal to the ones they replace. Their authors measured them on an RTX 2080 Ti and a CMP 50HX. Nobody on the team has an sm_75
-card to confirm them here, so the table stands on those measurements. A CUDA rig whose visible cards are all 7.5 turns them on at
-start (`include/strata/core/nv_defaults.hpp`); `STRATA_SM75_PERF=0` turns the series off and `STRATA_DEFAULTS=026` leaves it out.
-Each has its own variable that wins in both directions: `STRATA_SM75_IL`, `STRATA_SM75_EXP`, `STRATA_GR_UP75` / `STRATA_GR_DOWN_TG`,
-`STRATA_SCORES_HALVE`, `STRATA_TOPK_SPLIT`, `STRATA_TOPK_SAMPLE`, `STRATA_ATTN_V3`, `STRATA_Q2_WARP`, `STRATA_FUSE_WAIT=2`,
-`STRATA_QIL`, `STRATA_TC_SM75`, `STRATA_PA_V1_PREFETCH`, `STRATA_SCORES_THREAD` (a thread-per-head block scorer; `=1` works on any
-CUDA card). The same table also sets `STRATA_EXPDEC=1` (exact; +1.1% decode at 131k on the 2080 Ti) and `STRATA_QSA_ROWS=1`
-(exact; measured on the 2080 Ti); [EXPERTDEC.md](EXPERTDEC.md) and [QSAROWS.md](QSAROWS.md) have those runs.
+equal to the ones they replace. Until 0.2.22 nobody on the team had an sm_75 card to confirm them, so they were off until asked for;
+0.2.23 turns them on after a check on a real RTX 2080 Ti (identical ids, no speed change measured on that pack; #7041 reports +5% to +21%
+cold prefill from 32K to 207K tokens). `STRATA_SM75_PERF=0` turns the whole series off again; unset or `=1` it is on for a 7.5 card (no other card is affected). Each has its own variable
+that wins in both directions: `STRATA_SM75_IL`, `STRATA_SM75_EXP`, `STRATA_GR_UP75` / `STRATA_GR_DOWN_TG`, `STRATA_SCORES_HALVE`,
+`STRATA_TOPK_SPLIT`, `STRATA_TOPK_SAMPLE`, `STRATA_ATTN_V3`, `STRATA_Q2_WARP`, `STRATA_FUSE_WAIT=2`, `STRATA_QIL`,
+`STRATA_TC_SM75`, `STRATA_PA_V1_PREFETCH`, `STRATA_SCORES_THREAD` (a thread-per-head block scorer; `=1` works on any CUDA card).
+The Turing architecture table (`include/strata/core/nv_defaults.hpp`) also sets `STRATA_EXPDEC=1` (exact; +1.1% decode at 131k on
+the 2080 Ti) and `STRATA_QSA_ROWS=1` (exact; measured on the 2080 Ti); [EXPERTDEC.md](EXPERTDEC.md) and [QSAROWS.md](QSAROWS.md)
+have those runs.
 Options that change answers stay separate: `STRATA_SELECT_SIMT=1|2`, `STRATA_PA_V2T=1`, `STRATA_PF_FUSED=1 STRATA_PF_FUSED_SM75=1`
 (Q2_0 pack, 7.5 card only), `STRATA_PF_FUSED_Q2N=1` (the native Q2_0 pack's prompt experts on sm_80+, below) and
 `STRATA_BF16_TC=1` with `STRATA_XN_F16`.
