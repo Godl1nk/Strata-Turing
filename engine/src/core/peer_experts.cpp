@@ -576,8 +576,14 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
         const size_t nc = std::min(cand.size(), vict.size());
         std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
                           [](auto& a, auto& b) { return a.first < b.first; });
+        static const float adapt_mult_gain = [] {
+            const char* v = std::getenv("STRATA_ADAPT_MULT_GAIN");
+            const float x = v ? std::strtof(v, nullptr) : 0.0f;
+            return (std::isfinite(x) && x > 1.0f) ? x : 0.0f;
+        }();
         for (size_t i = 0; i < nc; ++i) {
             if (cand[i].first < vict[i].first + 1.5f) break;
+            if (adapt_mult_gain > 0.0f && cand[i].first < vict[i].first * adapt_mult_gain) break;
             swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second});
         }
     }

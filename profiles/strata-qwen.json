@@ -56,6 +56,8 @@
     "STRATA_QFUSE": "1",
     "STRATA_TSUM": "1",
     "STRATA_GR_Q8_PFS": "1",
+    "STRATA_GR_Q8_UP_COLS": "16",
+    "STRATA_GR_Q8_UP_MODE": "2",
     "STRATA_GR_Q32_G": "2",
     "STRATA_FUSE_HEAD_GR": "1",
     "STRATA_SMALL_UNR": "3",
@@ -73,7 +75,8 @@
     "STRATA_SUFFIX_CACHE": "1",
     "STRATA_CACHE_PIN_FRAC": "0",
     "STRATA_ADAPT_PREFILL": "1",
-    "STRATA_ADAPT_CONT_KEEP": "1"
+    "STRATA_ADAPT_CONT_KEEP": "1",
+    "STRATA_ADAPT_MULT_GAIN": "1.5"
   },
   "sampling": {
     "temperature": 1.0,

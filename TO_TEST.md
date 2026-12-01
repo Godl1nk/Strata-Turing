@@ -1394,3 +1394,16 @@ sampler `temperature=1.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0,
   default here or become opt-in first. One problem per PR; area tags; build every backend touched.
 - The KQ256 Q8_0 in-engine number is unmeasured — section 5 decides whether it is worth recommending
   on DDR3 boxes.
+
+## 2026-12-01 — AlphaLlama-inspired Turing `sm_75` Q8_0 A/B (v0.2.23 / engine `0.1.70`)
+
+- **CUDA `sm_75` microbench (`fused_gr` Q8_0, 97 calls/win, `STRATA_TSUM=1 STRATA_GR_Q8_PFS=1`):**
+  - Live baseline (`gr_up_q8_fast`): `T=1/2/3/4/6` = `33.31 / 37.28 / 41.83 / 51.32 / 67.32 us` (`3.23 / 3.62 / 4.06 / 4.98 / 6.53 ms/win`).
+  - Built-in Volta split-v2 (`STRATA_GR_Q8_UP_COLS=16 STRATA_GR_Q8_UP_MODE=2`, `gr_up_q8_split_v2`): `32.30 / 35.97 / 38.86 / 46.30 / 58.19 us` (**−7.1% at T=3, −9.8% at T=4 [−0.49 ms/win], −13.6% at T=6 [−0.89 ms/win]**; `gr_parity` 0 failures). **KEPT.**
+  - Clean-room 8-lane sub-warp (`UP_MODE=3`, 80 blocks): `30.44 / 36.13 / 40.81 / 50.74 / 65.22 us` (`gr_parity` 0 failures, but lost to 160-block `split_v2` at `T=2..6`). **REVERTED.**
+- **CUDA `sm_75` microbench (FP16-x Split-K Q8_0 dense GEMV vs `STRATA_Q8_LOADX=1` `dp4a`):**
+  - `T=4` raw kernel: `2560x2560` `19.87 vs 19.03 us`, `8192x2560` `53.75 vs 50.46 us`, `10240x2560` `65.18 vs 61.23 us`, `2560x6144` `37.39 vs 38.75 us`. Once counting `f32->f16` cast (~2–3 us) vs free `STRATA_QFUSE=1`, breaks even while altering rounding. **SKIPPED.**
+- **Live 3-arm paired 6-turn cross-domain greedy A/B (`C++ -> SQL -> Rust -> ZH -> K8s -> CUDA`, 600 tok/turn, `learned-live.bin` frozen):**
+  - **Arm A (control):** `53.55 tok/s` agg (`48.9 / 52.0 / 54.7 / 51.1 / 58.9 / 57.1`), `GPUw 16.07 ms`, `CPUw 20.43 ms`, `GPU0 74.7%`, `Comb 85.5%`, `8.8 sw/w`.
+  - **Arm B (`+STRATA_GR_Q8_UP_COLS=16 +STRATA_GR_Q8_UP_MODE=2`):** `54.56 tok/s` agg (+1.9%), `GPUw 15.49 ms` (**−0.58 ms/win**), `8.9 sw/w`. **KEPT.**
+  - **Arm C (`Arm B + STRATA_ADAPT_MULT_GAIN=1.5` across GPU 0 + peer GPU 1):** **`57.66 tok/s`** agg (**+7.7%**, `48.8 / 54.5 / 56.4 / 60.4 / 62.1 / 67.6`), `GPUw 15.81 ms`, `CPUw 19.90 ms`, **`GPU0 76.0%`** (peak **`81.4%` / `89.7%` comb** on `T4-zh`), `Comb 86.0%`, **`6.6 sw/w`** (`4.4–4.8` steady-state, **−38% swaps**). **KEPT & DEPLOYED.**
