@@ -4856,7 +4856,33 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             pool_hold.held = g_cpu_pool_busy.compare_exchange_strong(expect, true, std::memory_order_acq_rel);
         }
         const bool ps_on = stream_all && m.pp && m.pp->ps_frac > 0.0;
+        // STRATA_PF_PEER_STAGED_STREAM (opt-in, dual-GPU): extend peer PCIe streaming to staged (!stream_all)
+        // chunks after router readback and CPU share selection, putting GPU 0 PCIe, GPU 1 PCIe and CPU RAM to work
+        // together on medium prompts (128..3072 tokens).  1 = reuse STRATA_PF_PEER_STREAM; float in (0, 0.75] = share.
+        static const double ps_staged_env = [] {
+            const char* e = std::getenv("STRATA_PF_PEER_STAGED_STREAM");
+            if (e == nullptr || e[0] == '\0') return 0.0;
+            if (std::strcmp(e, "1") == 0) return -1.0;
+            return std::clamp(std::atof(e), 0.0, 0.75);
+        }();
+        const bool ps_staged_on = !stream_all && ps_staged_env != 0.0 && m.pp && m.pp->compact && m.pp->RP > 0 &&
+                                  m.pp->ps_frac > 0.0 && m.src != nullptr && lay0.native;
+        const double ps_staged_frac = ps_staged_env < 0.0 ? (m.pp ? m.pp->ps_frac : 0.0) : ps_staged_env;
         if (m.pp && !ps_on) m.pp->ps_flag.clear();
+        if (ps_staged_on) {
+            m.pp->pseq.clear();
+#ifdef STRATA_WITH_LOOP
+            m.pp->pseq_start.assign(loop_plan.size() + 1, 0);
+#else
+            m.pp->pseq_start.assign((size_t) g.n_layers + 1, 0);
+#endif
+            m.pp->p_issued = m.pp->pk = 0;
+            if (static bool said_pss = false; !said_pss) {
+                said_pss = true;
+                std::fprintf(stderr, "strata prefill: staged-chunk peer PCIe streaming ON (STRATA_PF_PEER_STAGED_STREAM=%.2f, ring %d)\n",
+                             ps_staged_frac, m.pp->RP);
+            }
+        }
         const bool peer_routed = ps_on &&
             routed_stream::enabled_from(std::getenv("STRATA_PF_PEER_ROUTED"));
         routed_stream::RouteGate peer_routes;
@@ -6443,6 +6469,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // multi-GPU: the rows of the experts the peer computes go last, as one block [peer_at, T*K)
                         std::vector<char> on_peer;
                         int64_t rows_local = T * K, rows_peer = 0;
+                        bool ps_staged_l = false;
                         if (m.pp && pre_peer) {
                             on_peer.assign((size_t) m.g->n_expert, 0);
                             for (int32_t e = 0; e < m.g->n_expert; ++e) {
@@ -6458,6 +6485,34 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 if (rows_peer + c > m.pp->cap_rows) { ++m.pp->over_cap; continue; }
                                 on_peer[(size_t) e] = 1;
                                 rows_peer += c;
+                            }
+                            if (ps_staged_on && (use_mmq || peer_own_l)) {
+#ifdef STRATA_WITH_LOOP
+                                const size_t ps_step = sidx;
+#else
+                                const size_t ps_step = (size_t) l;
+#endif
+                                m.pp->pseq_start[ps_step] = m.pp->pseq.size();
+                                double ps_acc = 0.0;
+                                for (int32_t e = 0; e < m.g->n_expert; ++e) {
+                                    const int32_t c = m.cnt[(size_t) e];
+                                    if (c == 0 || on_peer[(size_t) e] != 0) continue;
+                                    if (!on_cpu.empty() && on_cpu[(size_t) e]) continue;
+                                    if (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) continue;
+                                    if (rows_peer + c > m.pp->cap_rows) continue;
+                                    if (m.src->transient(l, e) || !m.src->pinned(l, e)) continue;
+                                    const uint8_t* b = m.src->blob_stable(l, e);
+                                    if (b == nullptr) continue;
+                                    ps_acc += ps_staged_frac;
+                                    if (ps_acc >= 1.0) {
+                                        ps_acc -= 1.0;
+                                        on_peer[(size_t) e] = 2;
+                                        rows_peer += c;
+                                        m.pp->pseq.push_back({(int32_t) l, e, b});
+                                    }
+                                }
+                                m.pp->pseq_start[ps_step + 1] = m.pp->pseq.size();
+                                ps_staged_l = m.pp->pseq_start[ps_step + 1] > m.pp->pseq_start[ps_step];
                             }
                             rows_local = T * K - rows_peer;
                         }
@@ -7025,6 +7080,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const cudaStream_t ps = P.s;
                             cudaStreamWaitEvent(ps, P.ev_in, 0);
                             if (P.out_pending) { cudaStreamWaitEvent(ps, P.ev_done, 0); P.out_pending = false; }
+                            if (ps_staged_l) p_issue_until(P.pk + (size_t) P.RP);
                             pe.mark(kPeMoeIn, ps);
                             if (peer_i8) {
                                 if (P.p2p) {
@@ -7066,8 +7122,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 {
                                     size_t g0 = 0;
                                     int64_t gr = 0;
-                                    size_t pk_scan = ps_on ? P.pseq_start[(size_t) l] : 0;
-                                    const size_t pk_end_l = ps_on ? P.pseq_start[(size_t) l + 1] : 0;
+#ifdef STRATA_WITH_LOOP
+                                    const size_t ps_step = sidx;
+#else
+                                    const size_t ps_step = (size_t) l;
+#endif
+                                    size_t pk_scan = (ps_on || ps_staged_l) ? P.pseq_start[ps_step] : 0;
+                                    const size_t pk_end_l = (ps_on || ps_staged_l) ? P.pseq_start[ps_step + 1] : 0;
                                     const size_t max_ps_span = P.RP > 1 ? (size_t) std::max(1, P.RP / 2) : 1;
                                     bool g_is_ps = false;
                                     size_t g_ps_first = 0;
@@ -7469,7 +7530,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             P.experts += (int64_t) n;
                             P.rows += rows_peer;
                         }
-                        if (ps_on) {   // multi-GPU: this layer's peer-ring entries the routing did not pick give their slots back
+                        if (ps_on || ps_staged_l) {   // multi-GPU: this layer's peer-ring entries the routing did not pick give their slots back
                             int pd = 0;
                             cudaGetDevice(&pd);
                             cudaSetDevice(m.pp->dev);
