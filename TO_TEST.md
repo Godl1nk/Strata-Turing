@@ -1467,3 +1467,25 @@ Tested 4 code patches + 1 existing upstream flag (`STRATA_PEER_HEAD_SPLIT=1`) on
     - `=0.25` (interleaved across 3 runs vs 3 baseline runs): mean `51.79` (`53.71 / 50.05 / 51.61`) vs `50.72 tok/s` (`51.37 / 50.52 / 50.26`, +2.1%, within sampled run-to-run overlap), swaps/win `17.2` vs `18.9` (−9%), **combined GPU 0+1 cache hit rate flat (`83.6%` vs `83.6%`)**. Not strong enough to justify extra cache-path complexity. **REVERTED.**
   - **Deferred / skipped by static audit (not built):** redundant greedy argmax removal in `verify.cpp` (~0.3–0.6 ms/win ceiling, risks GPU 0's `241 MiB` free VRAM with a 2nd graph), multi-phase expert profiles (bounded by 1-window PCIe swap cap `48+32`), 2-chunk fused prefill (OOMs 22 GB VRAM at `16K` chunk).
 - **Passed:** CUDA `sm_75` build + `suffix_drafter_test`, `nv_defaults_test`, `native_arithmetic_parity`, `mmvq_multi_parity`, `native_multi_parity`, `kv_window_parity`, `gr_parity`, `file_expert_source_test`. **Not run:** HIP, SYCL, Metal builds.
+
+## 2026-12-05 — Embedded Layer-Streamed GPU Vision (`STRATA_VISION_GPU_STREAM=1`, `strata-0227-opt-v4`)
+
+- **Measured CPU vision baseline (`strata-vision` 18T AVX2, `mmproj-BF16.gguf` 866 MB, 27 layers `D=1152, F=4304, HD=72`, `1920×1080` → `4,032` patches / `1,008` tokens):**
+  - Cold load: `1.0 s`. Encode: `6,410–6,854 ms` (`36T` HT flat at `6,724 ms`).
+  - Stage breakdown (`STRATA_VIT_PROF=1`): **Attention `2,648.6 ms` (41.3%)**, FFN `up+down` `2,287.6 ms` (35.7%), `ln+qkv` `897.6 ms` (14.0%), `o-proj` `296.0 ms` (4.6%), `rope+KT` `141.2 ms` (2.2%), `post+merger` `74.8 ms` (1.2%), `read+decode+prepare` `44.9 ms` (0.7%), `patch+pos` `15.2 ms` (0.2%).
+- **Why CPU BF16 panel reuse & prep optimizations were skipped (audited & rejected before coding):**
+  - `vit_cpu.cpp:106-110` (`NR=16, PW=32, target=72`) already runs `mslabs=1` on `qkv` (`npan=108`) and `up` (`npan=135`), and `conv16` on `o`/`down` (`mslabs=2`) is `< 15 ms` (`< 0.3%` ceiling); pre-expanding FP32 doubles DDR3 bandwidth. `read+decode+prepare` is `44.9 ms` (`0.7%`).
+  - A separate `strata-vision --gpu` process pays ~`250–350 MiB` CUDA/cuBLAS context overhead and cannot fit in GPU 1's `127 MiB` or GPU 0's `241 MiB` free VRAM.
+- **Implemented & deployed (`STRATA_VISION_GPU_STREAM=1` in `engine/include/strata/vision/vit_gpu_stream.hpp`, `engine/src/vision/vit_gpu_stream.cu`, `Prefill::vision_scratch`, `generate.cpp` `VENC` command, `terminal/serve/server.py`, binary `strata-0227-opt-v4`, backup `strata-qwen.json.bak-preoptv4-20261205`):**
+  - Embeds `VitGpuStream` directly inside `strata` (NVIDIA CUDA builds only, 100% opt-in, default path byte-identical when unset), reusing `PeerPrefill`'s already-allocated idle GPU 1 `Dm_b[0..1]` scratch (`160 + 160 MiB` at `16K` chunk) with `8 MiB` cuBLAS workspace inside `buf1`, precomputed 2D RoPE cos/sin table, and `847.1 MiB` `K_HF` F16 weights pinned in host RAM (`cudaHostRegisterPortable`) double-buffered over PCIe 3.0 x16 (`s_cp`) overlapped with GPU 1 compute (`s_comp`).
+  - **Measured speed & cosine parity vs CPU `strata-vision` (`18T`, `0` permanent expert slots lost, GPU 1 VRAM delta `+18 MiB` for cuBLAS handle only: `127 → 109 MiB` free):**
+    - `512×512` (`256t` / `1,024` patches): `1,197 → 87.8 ms` (**13.6×**), cosine `min 0.999890 / mean 0.999998` (`0/256 < 0.99`).
+    - `1920×1080` (`1,008t` / `4,032` patches, warm): `6,499 → 352.9 ms` (**18.4×**; `prep 77.7, ln+qkv 23.1, attn 163.8, o 12.5, ffn 51.9, merger 7.7, d2h 4.8 ms`; 1st cold image `1,763.7 ms` incl. `1.31 s` lazy `mmproj` load), cosine `min 0.999879 / mean 0.999999` (`0/1008 < 0.99`).
+    - `1080×1920` (`1,008t` / `4,032` patches, warm): `6,972 → 350.3 ms` (**19.9×**), cosine `min 0.999662 / mean 0.999998` (`0/1008 < 0.99`).
+  - **Live `llama-swap` HTTP multimodal + `19K` post-`VENC` stress test (`strata-0227-opt-v4`, `0` external `strata-vision` processes spawned):**
+    - `IMG1` (cold boot + lazy load + `1080p` + `128t` gen): `137.77 s`, coherent color recognition.
+    - `IMG2` (fresh `1080p` warm `VENC` + `1,075t` prefill + `128t` gen): **`5.38 s`** total wall clock.
+    - `IMG2_FOLLOWUP` (cached `.sve` + `1,070/1,103` KV reused): **`1.74 s`** (`340 ms` prefill, **`54.9 tok/s`** decode, reply `'Magenta'`).
+    - `LONG15K_POST_VENC` (`19,329` prompt tokens, full `16,384` chunk + `2,945` chunk after `VENC`): `18,126 ms` prefill (`1,066.4 tok/s`), `44.1 tok/s` decode, **`0` file-tier blobs**, **`0` major faults**, GPU 0 `227 MiB` free (`60°C`), GPU 1 `109 MiB` free (`51°C`).
+  - **Future Phase 2 note:** Warm `1080p` GPU encode spends `163.8 ms` (`46.5%` of `352.6 ms`, `60%` of GPU time) in 3-pass cuBLAS attention (`QK + softmax + PV`); a fused `sm_75` WMMA `HD=72` attention kernel would shave another `~80–100 ms` (`~350 → ~250 ms`).
+  - **Passed:** CUDA `sm_75` build (`strata_vit_stream` + `strata-0227-opt-v4`), `python -m py_compile terminal/serve/server.py`, 3-image cosine parity (`0/2,272 < 0.99`), `GENI` + `4K` + live `19K` post-`VENC` stress test, `git diff --check`. **Not run:** HIP, SYCL, Metal builds (`strata_vit_stream` is CUDA-only).

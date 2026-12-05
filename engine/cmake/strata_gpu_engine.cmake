@@ -559,6 +559,29 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   strata_utf8_manifest(strata)
   target_include_directories(strata PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(strata PRIVATE strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
+  if(STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
+    set(_vit_own_dir "${CMAKE_CURRENT_SOURCE_DIR}/../terminal/tools/vision/own")
+    if(EXISTS "${_vit_own_dir}/gguf_lite.cpp")
+      add_library(strata_vit_stream STATIC
+        src/vision/vit_gpu_stream.cu
+        "${_vit_own_dir}/gguf_lite.cpp"
+        "${_vit_own_dir}/vit_geometry.cpp"
+        "${_vit_own_dir}/image_prep.cpp"
+        "${_vit_own_dir}/image_resize.cpp")
+      if(MSVC)
+        set_source_files_properties("${_vit_own_dir}/image_resize.cpp" PROPERTIES COMPILE_OPTIONS "/fp:precise")
+      else()
+        set_source_files_properties("${_vit_own_dir}/image_resize.cpp" PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+      endif()
+      target_include_directories(strata_vit_stream
+        PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/include
+        PRIVATE "${_vit_own_dir}" ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb ${_strata_gpu_include_directories})
+      target_link_libraries(strata_vit_stream PRIVATE CUDA::cublas CUDA::cudart)
+      set_target_properties(strata_vit_stream PROPERTIES CUDA_STANDARD 17 CUDA_SEPARABLE_COMPILATION OFF)
+      target_link_libraries(strata PRIVATE strata_vit_stream)
+      target_compile_definitions(strata PRIVATE STRATA_HAVE_VIT_STREAM=1)
+    endif()
+  endif()
   if(WIN32 AND STRATA_ENABLE_HIP)
     # 0.2.1.2: the ROCm math libraries live in <package>\rocm\bin, which is on PATH only when the launcher starts the engine; load them on first
     # use (main() adds that folder to the DLL search first) so `strata.exe --version` works from the package folder.  amdhip64_7.dll and the

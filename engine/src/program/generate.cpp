@@ -122,6 +122,9 @@
 #include "strata/prefill/kva.hpp"
 #include "strata/prefill/kva_floor.hpp"
 #include "strata/prefill/prefill.hpp"
+#if defined(STRATA_HAVE_VIT_STREAM)
+#include "strata/vision/vit_gpu_stream.hpp"
+#endif
 #include "strata/prefill/pf_fused_override.hpp"
 #include "strata/prefill/own_only_switches.hpp"
 #include "strata/prefill/gp100_prompt_default.hpp"
@@ -17152,7 +17155,32 @@ int main(int argc, char** argv) {
         const char* stop_bound_env = std::getenv("STRATA_SERVE_STOP_BOUND");
         const bool exact_limit = stop_bound_env && std::strcmp(stop_bound_env, "1") == 0 &&
             o.batch == 0 && n_stages == 1 && !pipe;
-        std::printf("READY %lld stop hold holdb%s\n", (long long) o.max_context, exact_limit ? " exact_limit" : "");   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
+#if defined(STRATA_HAVE_VIT_STREAM)
+        std::unique_ptr<strata::vision::VitGpuStream> vit_stream;
+        std::string vit_mmproj;
+        bool vit_stream_ok = false;
+        {
+            const char* ven = std::getenv("STRATA_VISION_GPU_STREAM");
+            const char* vmm = std::getenv("STRATA_VISION_MMPROJ");
+            int vdev = -1; void *vb0 = nullptr, *vb1 = nullptr; size_t vs0 = 0, vs1 = 0;
+            if (ven != nullptr && ven[0] == '1' && vmm != nullptr && vmm[0] != '\0' &&
+                o.vision && o.batch == 0 && sp.vision_scratch(vdev, vb0, vs0, vb1, vs1)) {
+                vit_mmproj = vmm;
+                vit_stream = std::make_unique<strata::vision::VitGpuStream>();
+                vit_stream_ok = true;
+                std::fprintf(stderr, "strata serve: embedded GPU vision streaming ON (STRATA_VISION_GPU_STREAM=1, GPU%d idle scratch %zu + %zu MiB, lazy load %s)\n",
+                             vdev, vs0 >> 20, vs1 >> 20, vit_mmproj.c_str());
+            }
+        }
+#endif
+        std::printf("READY %lld stop hold holdb%s%s\n", (long long) o.max_context,
+                    exact_limit ? " exact_limit" : "",
+#if defined(STRATA_HAVE_VIT_STREAM)
+                    vit_stream_ok ? " venc" : ""
+#else
+                    ""
+#endif
+        );   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold); "venc": embedded GPU vision encoder
         std::fflush(stdout);
         std::string line;
         int64_t rounds = 0;
@@ -19271,6 +19299,50 @@ int main(int argc, char** argv) {
                 if (batch_on()) verr = "VRAM: not while batch slots are decoding";
                 else vram_command(line, verr);
                 if (!verr.empty()) std::printf("ERR %s\n", verr.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            if (line.rfind("VENC ", 0) == 0) {   // Opt-in STRATA_VISION_GPU_STREAM=1: VENC <max_tokens> <image_path> <out_path>
+#if defined(STRATA_HAVE_VIT_STREAM)
+                std::string verr;
+                int vdev = -1; void *vb0 = nullptr, *vb1 = nullptr; size_t vs0 = 0, vs1 = 0;
+                if (!vit_stream_ok || !vit_stream) {
+                    verr = "VENC: embedded GPU vision streaming is not enabled";
+                } else if (batch_on()) {
+                    verr = "VENC: not while batch slots are decoding";
+                } else if (!sp.vision_scratch(vdev, vb0, vs0, vb1, vs1)) {
+                    verr = "VENC: idle GPU vision scratch unavailable";
+                } else {
+                    const std::string rest = line.substr(5);
+                    const size_t sp1 = rest.find(' ');
+                    const size_t sp2 = rest.rfind(' ');
+                    if (sp1 == std::string::npos || sp2 == std::string::npos || sp2 <= sp1 + 1 || sp2 + 1 >= rest.size()) {
+                        verr = "VENC: expected VENC <max_tokens> <image_path> <out_path>";
+                    } else {
+                        const int vmax = std::atoi(rest.substr(0, sp1).c_str());
+                        const std::string vimg = rest.substr(sp1 + 1, sp2 - sp1 - 1);
+                        const std::string vout = rest.substr(sp2 + 1);
+                        if (!ver.wait_commit(verr)) {
+                            verr = "VENC: " + verr;
+                        } else {
+                            adapt_quiesce();
+                            if (!vit_stream->loaded() && !vit_stream->load(vit_mmproj, verr)) {
+                                verr = "VENC: " + verr;
+                            } else {
+                                int vn = 0, vnx = 0, vny = 0; double vms = 0.0;
+                                if (vit_stream->encode_file(vimg, vout, 0, vmax, vdev, vb0, vs0, vb1, vs1, vn, vnx, vny, vms, verr)) {
+                                    std::printf("OK %d %d %d %.0f\n", vn, vnx, vny, vms);
+                                    std::fflush(stdout);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                std::printf("ERR %s\n", verr.c_str());
+#else
+                std::printf("ERR VENC: not supported in this build\n");
+#endif
                 std::fflush(stdout);
                 continue;
             }

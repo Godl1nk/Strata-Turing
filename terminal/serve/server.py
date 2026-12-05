@@ -899,6 +899,7 @@ class StrataEngine:
         self.exact_limit = False         # the native engine commits only the output cap's input rows
         self.can_hold = False            # the engine takes GEN hold=N:ID (READY <ctx> ... hold)
         self.can_hold_batch = False      # ... and its --batch slots end at the hold too, BDONE hold (READY ... holdb)
+        self.can_venc = False            # opt-in STRATA_VISION_GPU_STREAM=1: embedded GPU vision via VENC (READY ... venc)
         self.last = {}
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
         self.terminal_stages: list[dict] = []  # final layer ranges from this engine start's bounded stderr log
@@ -987,6 +988,7 @@ class StrataEngine:
                 self.exact_limit = "exact_limit" in f[2:]
                 self.can_hold = "hold" in f[2:]
                 self.can_hold_batch = "holdb" in f[2:]
+                self.can_venc = "venc" in f[2:]
                 break
         loading.set()
         if self.max_context <= 0:
@@ -1496,6 +1498,28 @@ class StrataEngine:
                 return out
             if time.time() > deadline:
                 raise EngineDied("the engine did not answer the VRAM command")
+
+    def venc(self, img_path: str, out_path: str, max_tokens: int = 0, timeout: float = VISION_ENCODE_S) -> str:
+        """Opt-in STRATA_VISION_GPU_STREAM=1: encode an image via the engine's embedded streamed GPU vision tower."""
+        with self._exclusive_control():
+            if not self.alive():
+                raise EngineDied("the engine is not running")
+            self.proc.stdin.write(f"VENC {int(max_tokens)} {img_path} {out_path}\n")
+            self.proc.stdin.flush()
+            deadline = None if timeout <= 0 else time.time() + timeout
+            while True:
+                left = None if deadline is None else max(0.1, deadline - time.time())
+                try:
+                    line = self.lines.get(timeout=left)
+                except queue.Empty:
+                    raise RuntimeError(f"the image could not be read: engine VENC silent for {timeout:.0f} s") from None
+                if line is None:
+                    raise EngineDied("the engine ended during VENC")
+                s = line.strip()
+                if s.startswith(("OK ", "ERR ")):
+                    return s
+                if deadline is not None and time.time() > deadline:
+                    raise RuntimeError(f"the image could not be read: engine VENC silent for {timeout:.0f} s")
 
     def pen_from_key(self, orig_len: int, prompt_len: int) -> str:
         """` pen_from=N` for a leg that continues a request (prompt + what it generated): where the reply began, Strata's penalty window start. The all-cards split engine
@@ -3773,25 +3797,35 @@ class Vision:
             if key in self.cache:
                 self.cache[key] = self.cache.pop(key)                  # most recently used last
                 return self.cache[key]
-            if self.proc is None or self.proc.stdin is None:           # an elastic encoder not started yet, or one that was unloaded
+            eng = getattr(self, "engine", None)
+            use_venc = bool(eng is not None and getattr(eng, "can_venc", False) and hasattr(eng, "alive") and eng.alive())
+            if not use_venc and (self.proc is None or self.proc.stdin is None):   # an elastic encoder not started yet, or one that was unloaded
                 raise ValueError("the picture reader is not running")
             img, out = self.dir / f"{key}.img", self.dir / f"{key}.sve"
             img.write_bytes(data)
             try:
-                self.proc.stdin.write(f"ENC {img.name} {out.name}\n")      # relative to the encoder's cwd (#480)
-                self.proc.stdin.flush()
-                try:
-                    line = self._readline(VISION_ENCODE_S, "the image could not be read").strip()
+                if use_venc:
+                    line = eng.venc(str(img), str(out), getattr(self, "max_tokens", 0) or 0)
                     if line.startswith("ERR cannot read the image"):
                         converted = self.normalize(data, force=True)
                         if converted != data:
                             img.write_bytes(converted)
-                            self.proc.stdin.write(f"ENC {img.name} {out.name}\n")
-                            self.proc.stdin.flush()
-                            line = self._readline(VISION_ENCODE_S, "the image could not be read").strip()
-                except RuntimeError as e:                 # silent for VISION_ENCODE_S: the encoder was ended (#1317)
-                    self.stopped = True                   # alive() is False, so the next request starts it again
-                    raise ValueError(str(e)) from None
+                            line = eng.venc(str(img), str(out), getattr(self, "max_tokens", 0) or 0)
+                else:
+                    self.proc.stdin.write(f"ENC {img.name} {out.name}\n")      # relative to the encoder's cwd (#480)
+                    self.proc.stdin.flush()
+                    try:
+                        line = self._readline(VISION_ENCODE_S, "the image could not be read").strip()
+                        if line.startswith("ERR cannot read the image"):
+                            converted = self.normalize(data, force=True)
+                            if converted != data:
+                                img.write_bytes(converted)
+                                self.proc.stdin.write(f"ENC {img.name} {out.name}\n")
+                                self.proc.stdin.flush()
+                                line = self._readline(VISION_ENCODE_S, "the image could not be read").strip()
+                    except RuntimeError as e:                 # silent for VISION_ENCODE_S: the encoder was ended (#1317)
+                        self.stopped = True                   # alive() is False, so the next request starts it again
+                        raise ValueError(str(e)) from None
             finally:                                                   # #352: also when the encoder's pipe is gone
                 img.unlink(missing_ok=True)
             if not line.startswith("OK"):
@@ -4447,6 +4481,13 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
         auto = hip_auto_devices(cfg, env)
         if auto:
             env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in auto)
+    if env.get("STRATA_VISION_GPU_STREAM") == "1" and "STRATA_VISION_MMPROJ" not in env:
+        vis = cfg.get("vision")
+        if isinstance(vis, dict) and vis.get("mmproj"):
+            mp = Path(vis["mmproj"])
+            if not mp.is_absolute() and cfg.get("cwd"):
+                mp = Path(cfg["cwd"]) / mp
+            env["STRATA_VISION_MMPROJ"] = str(mp)
     return env
 
 
@@ -4572,6 +4613,8 @@ class Service:
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = True):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
+        if vision is not None:
+            vision.engine = engine
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
         self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
@@ -5138,6 +5181,8 @@ class Service:
         the encoder starts anyway, as a non-elastic one would.  A CPU reader (no "gpu" in the vision section) uses no VRAM:
         it just starts, and the cache is not asked."""
         v = self.vision
+        if getattr(self.engine, "can_venc", False) and self.loaded():
+            return
         if not getattr(v, "elastic", False) or v.alive():
             return
         if getattr(v, "cpu_only", False):               # a CPU reader needs no VRAM, so the cache is not asked

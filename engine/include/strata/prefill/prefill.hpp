@@ -237,6 +237,9 @@ public:
     /// rows per layer; the rest of the peer's experts are read by this GPU over P2P).  Allocates the peer's buffers for
     /// chunks of up to init's `chunk` tokens.  Needs P2P between the two cards.
     bool set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& err);
+    /// Expose idle peer prefill scratch buffers (`Dm_b[0..1]`) for opt-in embedded GPU vision streaming
+    /// (`STRATA_VISION_GPU_STREAM=1`). Only safe to use when no prefill is running.
+    bool vision_scratch(int& dev, void*& buf0, size_t& bytes0, void*& buf1, size_t& bytes1) const;
 
     /// Plan v0.3 P6: called after every chunk with the chunk's final multi-stream residual rows (device,
     /// T x hc*n_embd, valid until the next chunk) and the chunk's first position; the MTP draft layer builds its

@@ -3393,6 +3393,18 @@ bool peer_layer_i8_ok(int64_t l) {
 }
 }  // namespace
 
+bool Prefill::vision_scratch(int& dev, void*& buf0, size_t& bytes0, void*& buf1, size_t& bytes1) const {
+    const Impl& m = *impl_;
+    if (!m.pp || m.pp->dev < 0 || !m.pp->Dm_b[0] || !m.pp->Dm_b[1] || m.pp->G <= 0 || !m.g) return false;
+    const size_t sz = (size_t) m.pp->G * (size_t) m.g->n_embd * sizeof(float);
+    dev = m.pp->dev;
+    buf0 = m.pp->Dm_b[0];
+    bytes0 = sz;
+    buf1 = m.pp->Dm_b[1];
+    bytes1 = sz;
+    return true;
+}
+
 bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& err) {
     impl_->pp.reset();
     bool retry_without_stream = false;
