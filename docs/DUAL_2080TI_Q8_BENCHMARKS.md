@@ -1,6 +1,6 @@
 # Dual RTX 2080 Ti 22 GB (Turing `sm_75`) — Qwen3.8-Flash-Next Q8_0 Benchmarks & Fork Notes
 
-All fork additions are **opt-in** behind environment flags; when unset, the default upstream Strata v0.2.22 (engine `0.1.69`) path is unchanged.
+All fork additions are **opt-in** behind environment flags; when unset, the default upstream Strata v0.2.27 (engine `0.1.74.2`) path is unchanged.
 
 ## Test Rig
 
@@ -28,7 +28,7 @@ All fork additions are **opt-in** behind environment flags; when unset, the defa
 | **Expert cache hit rate & prefill warming** | `STRATA_ADAPT_PREFILL=1`, `STRATA_ADAPT_CONT_KEEP=1`, `STRATA_CACHE_PIN_FRAC=0`, peer-aware `--expert-profile-save` | Feeds prefill prompt routing counts (`m.cnt[0..511]`) into `drive.d.usage` for one overlapped `adapt()` round on cold starts / major resets (`resume == 0` or `new_prompt_tok > resume`), while preserving long-horizon `AdaptHistory` usage across incremental multi-turn agent continuations (`STRATA_ADAPT_CONT_KEEP=1`, preventing `-87.5%` usage wipe on `≥512`-token replies + tool outputs); disables false `<25%` tiny-cache pinning of 689 GPU 0 slots when peer GPU 1 is active; includes peer GPU 1 residency in `--expert-profile-save`. Paired with `--vram-reserve-mib 450 --peer-reserve-mib 950` (`6,976` GPU slots, +121) and `--adapt-every 2 --adapt-swaps 48 --peer-adapt-swaps 32 --adapt-decay 0.92` (`0.21 ms/win` overlap wait). |
 | **Cross-request rolling suffix cache** | `STRATA_SUFFIX_CACHE=1` | Ported from `zongxinqian/strata-ampere` (MIT `c97837249` / `a60ca2164`). Persistent 262K-token ring-compacted trigram index (~24 MiB RAM, 0 MiB VRAM, filters `kImagePad` on multimodal turns) feeding lossless target-verified `T=12` lookup drafts across requests (+23% to +42% on warm cross-request code/boilerplate reuse, 0% overhead on misses). |
 | **Peer GPU residency** | `STRATA_PEER_RESIDENT=1`, `STRATA_PEER_HOT_FIT=1` | Excludes GPU 1's 4,149 cached experts from the 104 GiB RAM complement (keeping all 24,576 experts resident across GPU 0 + GPU 1 + 93.06 GiB pinned RAM with **0.0 MB** file-tier reads) and interleaves hot pairs cleanly across both cards. |
-| **v0.2.16+ fused peer prefill** | `STRATA_PF_PEER_OWN=1`, `STRATA_PF_PEER_FIT=1`, `STRATA_PF_PEER_ROUTED=1`, `STRATA_PF_PEER_RING=16`, `STRATA_PF_PEER_STREAM=0.35` | Runs GPU 1's compact peer groups directly on Strata's own fused native int8 prompt kernels (`fused::quantize_act_native` + `group_bounds` + `experts_native`, ring-bounded streamed groups, no MMQ gather buffers) while GPU 0 runs `fz_staged` concurrently over NVLink P2P. |
+| **v0.2.16+ fused & staged peer prefill** | `STRATA_PF_PEER_OWN=1`, `STRATA_PF_PEER_FIT=1`, `STRATA_PF_PEER_ROUTED=1`, `STRATA_PF_PEER_RING=16`, `STRATA_PF_PEER_STREAM=0.38`, `STRATA_PF_PEER_STAGED_STREAM=0.50`, `STRATA_PF_PEER_CPU=1`, `STRATA_PREFILL_CPU_SHARE_NT=32` | Runs GPU 1's compact peer groups directly on Strata's own fused native int8 prompt kernels (`STRATA_PF_PEER_OWN=1`) alongside GPU 0 (`fz_staged`) over NVLink P2P; `STRATA_PF_PEER_STAGED_STREAM=0.50` + `STRATA_PF_PEER_CPU=1` (`NT=32`) extend peer PCIe streaming and CPU RAM offload into the `65–3,071` token staged prefill zone (**2.0×–3.2× faster medium-prompt TTFT**, bit-identical when `STRATA_PF_PEER_STAGED_STREAM` runs alone, zero decode regression). |
 | **Exchange & async overlap** | `STRATA_EXCHANGE_ROTATE=1`, `STRATA_ADAPT_ASYNC_D2H=1`, `STRATA_PEER_ASYNC=1`, `STRATA_ADAPT_OVERLAP=1`, `STRATA_ADAPT_OVERLAP_RESIDENT=1` | Soft-commit exchange rotation avoids host memcpy on adaptive swaps (25–28 GB avoided per session); async D2H and async peer submit thread drop `peer submit` from `1.4–2.2` → `0.01 ms/win`, `peer wait` to `0.05–0.41 ms/win`, and `adapt join` from `0.8–1.0` → `0.00–0.02 ms/win`. |
 | **Adaptive cache retention** | `STRATA_ADAPT_RANK_PRIOR=4`, `STRATA_ADAPT_LONG_DECAY=0.98` | Preserves Zipf-head profile experts during topic switches and extends adaptive decay after 512 generated tokens. |
 | **CPU Q8 AVX2 & pool** | `STRATA_Q8_CPU_PAIR=1`, `STRATA_KQ256=1`, `STRATA_POOL_FUSE_QH=1` | Fuses Q8_0 gate/up activation loads on AVX2/FMA (`STRATA_KQ256=1` adds +5.2% 16T / +15.2% 1T DRAM bandwidth at `nt=4` over `STRATA_Q8_CPU_PAIR=1`, +20.8% over `dot_x4`) and fuses Q/H quantization into pool tasks. |
@@ -69,6 +69,23 @@ All measurements taken on the dual RTX 2080 Ti 22 GB rig above with Qwen3.8-Flas
 | `T1_seed_schema` (miss / empty cache) | `33.7 tok/s` | `34.1 tok/s` (`0.00 ms/win` overhead) | +0% (no penalty) |
 | `T2_cross_req_reuse` (independent code rewrite) | `32.9 tok/s` (`3.71 tok/win`) | **`33.9 tok/s`** (1st cross-req hit) → **`40.6 tok/s`** → **`46.7 tok/s`** (`10.46 tok/win`, `265/266` acc) | **+3% to +41.9%** |
 | `T3_novel_prose` (zero overlap) | `48.5 tok/s` | `48.6 tok/s` (`stage 0.02 ms/win`) | +0% (no penalty) |
+
+### Medium-Prompt Prefill Optimization (`STRATA_PF_PEER_STAGED_STREAM=0.50` + `STRATA_PF_PEER_CPU=1`, 2026-12-05, `v0.2.27`)
+
+Same-day A/B (`strata-0227-opt-v1` vs `strata-0227-opt-v2` with `STRATA_PF_PEER_STAGED_STREAM=0.50`, `STRATA_PF_PEER_CPU=1`, `STRATA_PREFILL_CPU_SHARE_NT=32`, `STRATA_PF_PEER_STREAM=0.38`, non-repetitive source code prompts, `0` file-tier blobs):
+
+| Case | Baseline (`opt-v1`) | Optimized (`opt-v2`) | Speedup |
+| --- | ---: | ---: | ---: |
+| Fresh `192t` | 2,616 ms | **986 ms** | **2.65×** |
+| Fresh `512t` | 4,170 ms | **1,550 ms** | **2.69×** |
+| Fresh `1,024t` | 5,760 ms | **2,303 ms** | **2.50×** |
+| Fresh `1,536t` | 6,847 ms | **2,773 ms** | **2.47×** |
+| Fresh `2,560t` | 7,532 ms | **3,694 ms** | **2.04×** |
+| Warm `4,096t` | 5,817 ms | **5,632 ms** | **1.03×** |
+| Warm `4,096t + 192t` TTFT | 3,603 ms | **1,190 ms** | **3.03×** |
+| Warm `128t` decode (`--spec 4`) | 25.5 tok/s | **26.5 tok/s** | +3.9% |
+
+Full length sweep (same binary/env): `fresh_64` unchanged (`579 → 579 ms`), `fresh_96..2560` **2.30×–3.18× faster**, `fresh_8192` unchanged (`7,248 → 7,259 ms`). Live `llama-swap` smoke test: fresh `210t` `1,261 ms` (`47.1 tok/s`), warm `+~150t` `646 ms` (`50.8 tok/s`), fresh `2,364t` `3,845 ms` (`622.3 pp` / `49.5 dec`), warm `2,406t` (`2,359` reused + `47` read) `492 ms` (`60.5 tok/s`). 40-round `strata_soak.py` (`v0.2.24`, `34–37K` ctx, `19,098` cum tokens): zero collapse, median **`56.3 tok/s`** (max `67.6`), flat quartiles (`55.5 / 57.2 / 55.1 / 54.9`), `0` file-tier reads.
 
 ### Why `STRATA_PF_PEER_OWN=1` Mattered on v0.2.16+
 
@@ -171,7 +188,10 @@ Example `strata-qwen.json` (replace `<...>` placeholders with your local paths):
     "STRATA_PEER_RESIDENT": "1",
     "STRATA_ADAPT_RANK_PRIOR": "4",
     "STRATA_PF_PEER_RING": "16",
-    "STRATA_PF_PEER_STREAM": "0.35",
+    "STRATA_PF_PEER_STREAM": "0.38",
+    "STRATA_PF_PEER_STAGED_STREAM": "0.50",
+    "STRATA_PF_PEER_CPU": "1",
+    "STRATA_PREFILL_CPU_SHARE_NT": "32",
     "STRATA_ROUTE_TAIL_SKIP": "0",
     "STRATA_DECODE_TIMING": "1",
     "STRATA_SERVE_STOP_BOUND": "1",
