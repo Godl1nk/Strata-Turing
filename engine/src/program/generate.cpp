@@ -24605,15 +24605,27 @@ int main(int argc, char** argv) {
                         (long long) (sp.chain_experts_streamed() - streamed0));
             std::fflush(stdout);
             if (rolling_sfx != nullptr && !sfx.history().empty()) {
-                // Skip <|image_pad|> (kImagePad) runs so multimodal vision prompts never pollute the rolling suffix cache.
+                // STRATA_SUFFIX_DELTA=1 (opt-in): commit only the new delta (+ 3-token trigram overlap) on resumed
+                // continuations so repeated 30K prefixes do not churn the rolling 262K suffix ring.
+                static const bool sfx_delta = [] {
+                    const char* v = std::getenv("STRATA_SUFFIX_DELTA");
+                    return v != nullptr && v[0] == '1';
+                }();
                 const auto& h = sfx.history();
-                if (req_imgs.empty()) {
-                    rolling_sfx->commit_turn(h.data(), h.size());
-                } else {
-                    std::vector<int32_t> clean;
-                    clean.reserve(h.size());
-                    for (int32_t tok : h) if ((int64_t) tok != kImagePad) clean.push_back(tok);
-                    if (!clean.empty()) rolling_sfx->commit_turn(clean.data(), clean.size());
+                const size_t start = (sfx_delta && resume > 0 && rolling_sfx->size() > 0)
+                    ? (size_t) std::max<int64_t>(0, std::min<int64_t>(resume, (int64_t) h.size()) - 3)
+                    : 0;
+                // Skip <|image_pad|> (kImagePad) runs so multimodal vision prompts never pollute the rolling suffix cache.
+                if (start < h.size()) {
+                    if (req_imgs.empty()) {
+                        rolling_sfx->commit_turn(h.data() + start, h.size() - start);
+                    } else {
+                        std::vector<int32_t> clean;
+                        clean.reserve(h.size() - start);
+                        for (size_t i = start; i < h.size(); ++i)
+                            if ((int64_t) h[i] != kImagePad) clean.push_back(h[i]);
+                        if (!clean.empty()) rolling_sfx->commit_turn(clean.data(), clean.size());
+                    }
                 }
             }
             if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
