@@ -125,6 +125,9 @@ node_modules/
 /terminal/.venv-build/
 /.venv-build/
 
+# scratch folder of local audit scripts (never committed)
+_tmp_audit/
+
 # Fork privacy, local runner configs, keys, backups and model files
 .env
 .env.*
