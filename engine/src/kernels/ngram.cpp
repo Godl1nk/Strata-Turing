@@ -17,8 +17,11 @@
 #include <fstream>
 #include <limits>
 #if !defined(_WIN32)
+#include <chrono>
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <unistd.h>
 #endif
 #include <algorithm>
 #include <atomic>
@@ -279,6 +282,8 @@ static_assert(PLE_ROW_BYTES_MAX >= PLE_ROW_BYTES && PLE_ROW_BYTES_MAX >= PLE_ROW
 
 struct PleTable::Impl {
     GgufFile* file = nullptr;
+    void* ram_map = nullptr;
+    uint64_t ram_map_bytes = 0;
     const uint8_t* data = nullptr;
     uint64_t n_rows = 0;
     const PleFormatInfo* fmt = &ple_format_info(PleFormat::IQ4_NL);   // the table's format (#296: Q5_0 is one of them)
@@ -490,28 +495,138 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
             (void) sink;
         }
 #else
+        bool thp_staged = false;
+        const char* thp_env = std::getenv("STRATA_PLE_RAM_THP");
+        if (thp_env != nullptr && std::atoi(thp_env) != 0 && impl_->file != nullptr) {
+            constexpr uint64_t kHuge = 2ull << 20;
+            constexpr uint64_t kAlign = 4096;
+            constexpr uint64_t kChunk = 16ull << 20;
+            constexpr uint64_t kMaxWorkers = 4;
+            const uint64_t table_offset = impl_->file->data_start() + t->offset;
+            const uint64_t map_bytes = (need + kHuge - 1) & ~(kHuge - 1);
+            const uint64_t alloc_bytes = map_bytes + kHuge;
+            void* raw = mmap(nullptr, alloc_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (raw != MAP_FAILED) {
+                const uintptr_t base = (uintptr_t) raw;
+                const uintptr_t aligned = (base + kHuge - 1) & ~(uintptr_t) (kHuge - 1);
+                const size_t lead = aligned - base;
+                const size_t trail = (base + alloc_bytes) - (aligned + map_bytes);
+                if (lead > 0) munmap((void*) base, lead);
+                if (trail > 0) munmap((void*) (aligned + map_bytes), trail);
+                void* dst = (void*) aligned;
+                (void) madvise(dst, map_bytes, MADV_HUGEPAGE);
+
+                auto pread_all = [](int fd, uint8_t* buf, uint64_t len, uint64_t off) -> bool {
+                    uint64_t done = 0;
+                    while (done < len) {
+                        const ssize_t r = pread(fd, buf + done, (size_t) (len - done), (off_t) (off + done));
+                        if (r < 0) {
+                            if (errno == EINTR) continue;
+                            return false;
+                        }
+                        if (r == 0) return false;
+                        done += (uint64_t) r;
+                    }
+                    return true;
+                };
+
+                const auto t0 = std::chrono::steady_clock::now();
+                const int bfd = ::open(gguf_path.c_str(), O_RDONLY);
+                const bool align_ok = (table_offset % kAlign) == 0;
+                const uint64_t bulk_bytes = align_ok ? (need / kAlign * kAlign) : need;
+                const uint64_t tail_bytes = need - bulk_bytes;
+#if defined(O_DIRECT)
+                const int ufd = (bfd >= 0 && align_ok && bulk_bytes >= kAlign)
+                                    ? ::open(gguf_path.c_str(), O_RDONLY | O_DIRECT)
+                                    : -1;
+#else
+                const int ufd = -1;
+#endif
+                bool read_ok = (bfd >= 0);
+                std::atomic<bool> direct_ok{ufd >= 0};
+                std::atomic<bool> any_direct{false};
+                std::atomic<bool> failed{!read_ok};
+                const uint64_t n_chunks = (bulk_bytes + kChunk - 1) / kChunk;
+                std::atomic<uint64_t> next_chunk{0};
+                if (read_ok && n_chunks > 0) {
+                    const unsigned hw = std::thread::hardware_concurrency();
+                    const uint64_t n_workers = std::min<uint64_t>({kMaxWorkers, n_chunks, hw > 0 ? (uint64_t) hw : 1ull});
+                    auto worker = [&] {
+                        for (;;) {
+                            if (failed.load(std::memory_order_relaxed)) break;
+                            const uint64_t c = next_chunk.fetch_add(1, std::memory_order_relaxed);
+                            if (c >= n_chunks) break;
+                            const uint64_t pos = c * kChunk;
+                            const uint64_t step = std::min(kChunk, bulk_bytes - pos);
+                            bool ok = false;
+                            if (direct_ok.load(std::memory_order_acquire)) {
+                                if (pread_all(ufd, static_cast<uint8_t*>(dst) + pos, step, table_offset + pos)) {
+                                    any_direct.store(true, std::memory_order_relaxed);
+                                    ok = true;
+                                } else {
+                                    direct_ok.store(false, std::memory_order_release);
+                                }
+                            }
+                            if (!ok) {
+                                if (!pread_all(bfd, static_cast<uint8_t*>(dst) + pos, step, table_offset + pos)) {
+                                    failed.store(true, std::memory_order_release);
+                                    break;
+                                }
+                                (void) posix_fadvise(bfd, (off_t) (table_offset + pos), (off_t) step, POSIX_FADV_DONTNEED);
+                            }
+                        }
+                    };
+                    std::vector<std::thread> pool;
+                    for (uint64_t w = 1; w < n_workers; ++w) pool.emplace_back(worker);
+                    worker();
+                    for (auto& th : pool) th.join();
+                }
+                read_ok = !failed.load(std::memory_order_acquire);
+                if (read_ok && tail_bytes > 0) {
+                    read_ok = pread_all(bfd, static_cast<uint8_t*>(dst) + bulk_bytes, tail_bytes, table_offset + bulk_bytes);
+                    (void) posix_fadvise(bfd, (off_t) (table_offset + bulk_bytes), (off_t) tail_bytes, POSIX_FADV_DONTNEED);
+                }
+                if (ufd >= 0) ::close(ufd);
+                if (bfd >= 0) ::close(bfd);
+                if (read_ok) {
+                    delete impl_->file;
+                    impl_->file = nullptr;
+                    impl_->ram_map = dst;
+                    impl_->ram_map_bytes = map_bytes;
+                    impl_->data = static_cast<const uint8_t*>(dst);
+                    thp_staged = true;
+                    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    std::fprintf(stderr, "strata: PLE table %.2f GiB staged in anonymous 2 MiB THP RAM (%s, %.1f s)\n",
+                                 (double) need / (double) (1ull << 30), any_direct.load() ? "O_DIRECT" : "buffered", sec);
+                } else {
+                    munmap(dst, map_bytes);
+                }
+            }
+        }
         const uint64_t page = 4096;
         const uintptr_t a0 = (uintptr_t) impl_->data & ~(uintptr_t) (page - 1);
-        const uintptr_t a1 = (uintptr_t) impl_->data + (uintptr_t) need;
-        madvise((void*) a0, a1 - a0, MADV_WILLNEED);
-        // Fault the table in with several threads first: mlock (and a single toucher) brings it in one page at a time
-        // from one thread, ~0.5 GB/s from a cold file - 106 s for a 54 GB Q8_0 table.  The pages are then resident
-        // and mlock only pins them.
-        {
-            constexpr uintptr_t kPiece = 64ull << 20;
-            const uintptr_t pieces = (a1 - a0 + kPiece - 1) / kPiece;
-            const unsigned threads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
-            std::atomic<uintptr_t> next{0};
-            auto touch = [&] {
-                volatile uint8_t sink = 0;
-                for (uintptr_t i; (i = next.fetch_add(1)) < pieces;)
-                    for (uintptr_t p = a0 + i * kPiece, e = std::min(a1, p + kPiece); p < e; p += page)
-                        sink = sink + *(const volatile uint8_t*) p;
-                (void) sink;
-            };
-            std::vector<std::thread> pool;
-            for (unsigned t = 0; t < threads; ++t) pool.emplace_back(touch);
-            for (auto& t : pool) t.join();
+        const uintptr_t a1 = (uintptr_t) impl_->data + (uintptr_t) (thp_staged ? impl_->ram_map_bytes : need);
+        if (!thp_staged) {
+            madvise((void*) a0, a1 - a0, MADV_WILLNEED);
+            // Fault the table in with several threads first: mlock (and a single toucher) brings it in one page at a time
+            // from one thread, ~0.5 GB/s from a cold file - 106 s for a 54 GB Q8_0 table.  The pages are then resident
+            // and mlock only pins them.
+            {
+                constexpr uintptr_t kPiece = 64ull << 20;
+                const uintptr_t pieces = (a1 - a0 + kPiece - 1) / kPiece;
+                const unsigned threads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+                std::atomic<uintptr_t> next{0};
+                auto touch = [&] {
+                    volatile uint8_t sink = 0;
+                    for (uintptr_t i; (i = next.fetch_add(1)) < pieces;)
+                        for (uintptr_t p = a0 + i * kPiece, e = std::min(a1, p + kPiece); p < e; p += page)
+                            sink = sink + *(const volatile uint8_t*) p;
+                    (void) sink;
+                };
+                std::vector<std::thread> pool;
+                for (unsigned t = 0; t < threads; ++t) pool.emplace_back(touch);
+                for (auto& t : pool) t.join();
+            }
         }
         // #4671: a systemd service without LimitMEMLOCK may lock 8 MiB (soft and hard), a login shell far more.  Raise the soft limit
         // to what the hard limit allows first (no privilege needed); if the table still does not fit, say what to set.
@@ -590,6 +705,13 @@ void PleTable::close() {
     impl_->mode = PleIo::Mmap;
     delete impl_->file;
     impl_->file = nullptr;
+#if !defined(_WIN32)
+    if (impl_->ram_map != nullptr) {
+        munmap(impl_->ram_map, impl_->ram_map_bytes);
+        impl_->ram_map = nullptr;
+        impl_->ram_map_bytes = 0;
+    }
+#endif
     impl_->data = nullptr;
     impl_->n_rows = 0;
     impl_->rb = PLE_ROW_BYTES;

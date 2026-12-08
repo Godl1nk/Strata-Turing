@@ -9,6 +9,7 @@
 #include <immintrin.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 namespace strata::kernels::cpu::kqd {
@@ -129,8 +130,47 @@ void q5_1_dot_nt(const block_q5_1* x, int nb, const void* const* act, int nt, fl
 // ============================================================================================================================================
 // Q8_0 x Q8_0
 // ============================================================================================================================================
+template <int NT>
+void q8_0_dot_t(const uint8_t* xr, int nb, const void* const* act, float* res) {
+    const __m256i ones = _mm256_set1_epi16(1);
+    __m256 acc[NT];
+    for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* xb = xr + (size_t)i * 34;
+        const __m256i w = ld256(xb + 2);
+        const __m256i aw = _mm256_sign_epi8(w, w);
+        const float dw = h2f(ld16(xb));
+        for (int t = 0; t < NT; ++t) {
+            const uint8_t* yb = (const uint8_t*)act[t] + (size_t)i * 34;
+            const __m256i sy = _mm256_sign_epi8(ld256(yb + 2), w);
+            acc[t] = acc_step(acc[t], dw * h2f(ld16(yb)), _mm256_madd_epi16(_mm256_maddubs_epi16(aw, sy), ones));
+        }
+    }
+    for (int t = 0; t < NT; ++t) res[t] = tree8(acc[t]);
+}
+
 void q8_0_dot_nt(const block_q8_0* x, int nb, const void* const* act, int nt, float* res) {
     const uint8_t* xr = (const uint8_t*)x;
+    static const bool nt8 = [] {
+        const char* v = std::getenv("STRATA_Q8_NT8");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (nt8) {
+        for (int t0 = 0; t0 < nt; t0 += 8) {
+            const int n = (nt - t0) < 8 ? (nt - t0) : 8;
+            switch (n) {
+                case 1: q8_0_dot_t<1>(xr, nb, act + t0, res + t0); break;
+                case 2: q8_0_dot_t<2>(xr, nb, act + t0, res + t0); break;
+                case 3: q8_0_dot_t<3>(xr, nb, act + t0, res + t0); break;
+                case 4: q8_0_dot_t<4>(xr, nb, act + t0, res + t0); break;
+                case 5: q8_0_dot_t<5>(xr, nb, act + t0, res + t0); break;
+                case 6: q8_0_dot_t<6>(xr, nb, act + t0, res + t0); break;
+                case 7: q8_0_dot_t<7>(xr, nb, act + t0, res + t0); break;
+                case 8: q8_0_dot_t<8>(xr, nb, act + t0, res + t0); break;
+            }
+        }
+        return;
+    }
     const __m256i ones = _mm256_set1_epi16(1);
     for (int t0 = 0; t0 < nt; t0 += 4) {
         const int n = (nt - t0) < 4 ? (nt - t0) : 4;

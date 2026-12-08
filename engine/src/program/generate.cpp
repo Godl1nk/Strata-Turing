@@ -25087,6 +25087,21 @@ int main(int argc, char** argv) {
                 helper_bytes_before = bytes;
             }
         }
+        if (spill.enabled() && spill.persistent() && stages.empty()) {
+            const char* flush_env = std::getenv("STRATA_SPILL_ON_SHUTDOWN");
+            if (flush_env != nullptr && std::atoi(flush_env) != 0) {
+                if (conversations.enabled() && live_ok && !live.empty()) (void) park_current(0);
+                size_t flushed = 0;
+                while (conversations.evict_oldest()) ++flushed;
+                if (spill_writer) {
+                    spill_writer->wait_idle();
+                    (void) spill_reclaim();
+                }
+                if (flushed > 0)
+                    std::fprintf(stderr, "strata serve: conversation cache: flushed %zu conversation%s to persistent SSD tier on exit (on SSD %zu, %llu MiB)\n",
+                                 flushed, flushed == 1 ? "" : "s", spill.size(), (unsigned long long) (spill.bytes() >> 20));
+            }
+        }
         save_profile("exit");   // #477: QUIT, or the server closed stdin
 #if defined(STRATA_USE_HIP) && defined(__linux__)
         kfdq_exit::g_stop.store(nullptr);   // the flag goes with this scope

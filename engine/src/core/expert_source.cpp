@@ -5650,19 +5650,39 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         // STRATA_ADAPT_FETCH: the share is the layer's most-routed misses, and the ones the tier would swap in are copied
         // into a slot as they are fetched (ExpertDispatch::fetch_admit)
         const bool fetch_on = m > 0 && d.fetch_can(d.layers);
+        // STRATA_PCIE_BY_ROWS=1 (opt-in, Apex): pick the m pinned CPU misses hit by the most tokens in this window
+        // (PCIe transfer time is flat in nt while CPU DDR3 time grows with nt).
+        static const bool pcie_by_rows = [] { const char* v = std::getenv("STRATA_PCIE_BY_ROWS"); return v && std::atoi(v) != 0; }();
+        const bool custom_pick = fetch_on || (pcie_by_rows && m > 0);
         const float* use = d.usage.empty() ? nullptr : d.usage.data() + (size_t) d.layers * (size_t) d.n_expert;
         bool pick[kMaxWindowEntries];
-        if (fetch_on) {
+        if (custom_pick) {
             int mq[kMaxWindowEntries], nm = 0;
+            int rows_q[kMaxWindowEntries];
+            if (!fetch_on) {
+                for (int q = 0; q < nd; ++q) {
+                    const int64_t i0 = distinct[q];
+                    int r = 0;
+                    for (int64_t i = i0; i < n; ++i) r += (first_of[i] == i0);
+                    rows_q[q] = r;
+                }
+            }
             for (int q = 0; q < nd; ++q) {
                 pick[q] = false;
                 const int32_t e = ids[distinct[q]];   // a tail-skipped miss is not fetched
                 // (an unpinned blob cannot be fetched: under STRATA_PIN_BY_NEED a PCIe layer is pinned in part)
                 if (!skip_d[q] && e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
+                    (fetch_on || (!(d.peer != nullptr && d.peer->has(d.layers, e)) && !helper_holds(e))) &&
                     d.src->pinned(d.layers, e))
                     mq[nm++] = q;
             }
-            std::stable_sort(mq, mq + nm, [&](int a, int b) { return use[ids[distinct[a]]] > use[ids[distinct[b]]]; });
+            if (fetch_on) {
+                std::stable_sort(mq, mq + nm, [&](int a, int b) { return use[ids[distinct[a]]] > use[ids[distinct[b]]]; });
+            } else {
+                std::stable_sort(mq, mq + nm, [&](int a, int b) {
+                    return rows_q[a] != rows_q[b] ? rows_q[a] > rows_q[b] : a > b;
+                });
+            }
             for (int j = 0; j < m && j < nm; ++j) pick[mq[j]] = true;
         }
         for (int q = 0; q < nd; ++q) {
@@ -5689,7 +5709,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     kd = 0;                        // Foresight: a landed swap-space slot holds it - a GPU group like a hit
                 } else {
                     if (d.fs != nullptr) d.fs->note_miss(d.src, d.layers, e);
-                    if ((fetch_on ? pick[q] : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64) {
+                    if ((custom_pick ? pick[q] : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64) {
                         const uint8_t* src = d.src->pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
                         if (src != nullptr) {
                             kd = 1;
