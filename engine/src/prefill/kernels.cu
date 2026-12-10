@@ -1733,10 +1733,12 @@ struct GdnTcNorm {
 cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T,
                        cudaStream_t s, bool split = false, int np = 3, const GdnTcNorm* nm = nullptr, int tiles = 1) {
     if (T <= 0) return cudaSuccess;
+    bool sm75_single = false;
     {
-        int dev = 0, major = 0, sms = 0, smem = 0;
+        int dev = 0, major = 0, minor = 0, sms = 0, smem = 0;
         if (cudaGetDevice(&dev) != cudaSuccess ||
             cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
             cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) {
             cudaGetLastError();
@@ -1744,49 +1746,86 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
         }
         const GdnProbe* pr = gdn_probe_get();   // tests only: fewer SMs than value heads run the 48 blocks in several waves
         const bool any_sms = pr != nullptr && pr->any_sms;
-        if (strata::cc_major_of(major) < 8 || (!any_sms && sms < HV) ||
+        const int cc = strata::cc_of(major, minor);
+        sm75_single = (cc == 75);
+        if (sm75_single) {
+            if (!split || (!any_sms && sms < HV) ||
+                (size_t) strata::smem_optin_of(smem) < (nm ? kTcScanSmemSingleNorm : kTcScanSmemSingle))
+                return cudaErrorNotSupported;
+        } else if (strata::cc_major_of(major) < 8 || (!any_sms && sms < HV) ||
             (size_t) strata::smem_optin_of(smem) < (split ? (nm ? kTcScanSmemSplitNorm : kTcScanSmemSplit) : kTcScanSmem<false>))
             return cudaErrorNotSupported;
     }
     const GtcScratch sc = gdn_tc_scratch();
     if (sc.ti == nullptr) return cudaErrorMemoryAllocation;
     {   // once a device
-        static bool attrs[3][64] = {};
-        const int ai = nm && split ? 2 : (split ? 1 : 0);
+        static bool attrs[5][64] = {};
+        const int ai = sm75_single ? (nm ? 4 : 3) : (nm && split ? 2 : (split ? 1 : 0));
         int dev = 0;
         cudaGetDevice(&dev);
         if (dev >= 0 && dev < 64 && !attrs[ai][dev]) {
-            if (split) cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 3, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
-            if (split) cudaFuncSetAttribute(gdn_tc_scan_8c_kernel<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScan8cSmemSplit<4>);
-            if (ai == 2) {
-                cudaFuncSetAttribute(gdn_tc_scan_kernel<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplitNorm);
-                cudaFuncSetAttribute(gdn_tc_scan_kernel<true, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplitNorm);
-                cudaFuncSetAttribute(gdn_tc_scan_kernel<true, true, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplitNorm);
-            } else if (split) {
-                cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
-                cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
-                cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
+            if (sm75_single) {
+                cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 3, 2, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSingle);
+                if (ai == 4) {
+                    cudaFuncSetAttribute(gdn_tc_scan_kernel<true, true, 3, 1, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSingleNorm);
+                    cudaFuncSetAttribute(gdn_tc_scan_kernel<true, true, 2, 1, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSingleNorm);
+                    cudaFuncSetAttribute(gdn_tc_scan_kernel<true, true, 1, 1, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSingleNorm);
+                } else {
+                    cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 3, 1, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSingle);
+                    cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 2, 1, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSingle);
+                    cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 1, 1, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSingle);
+                }
+            } else {
+                if (split) cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 3, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
+                if (split) cudaFuncSetAttribute(gdn_tc_scan_8c_kernel<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScan8cSmemSplit<4>);
+                if (ai == 2) {
+                    cudaFuncSetAttribute(gdn_tc_scan_kernel<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplitNorm);
+                    cudaFuncSetAttribute(gdn_tc_scan_kernel<true, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplitNorm);
+                    cudaFuncSetAttribute(gdn_tc_scan_kernel<true, true, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplitNorm);
+                } else if (split) {
+                    cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
+                    cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
+                    cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
+                }
+                else cudaFuncSetAttribute(gdn_tc_scan_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmem<false>);
             }
-            else cudaFuncSetAttribute(gdn_tc_scan_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmem<false>);
             attrs[ai][dev] = true;
         }
     }
-    static int bin80_ok[64] = {};   // 0 = unchecked, 1 = ok, -1 = binary lacks sm_80+ code
+    static int bin_ok[64] = {};   // 0 = unchecked, 1 = ok, -1 = binary lacks code for this arch
     {
         int dev = -1;
         if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return cudaErrorNotSupported; }
-        if (bin80_ok[dev] == 0) {
+        if (bin_ok[dev] == 0) {
             cudaFuncAttributes fa{};
-            if (cudaFuncGetAttributes(&fa, gdn_tc_scan_8c_kernel<4>) == cudaSuccess && fa.binaryVersion >= 80) bin80_ok[dev] = 1;
-            else { cudaGetLastError(); bin80_ok[dev] = -1; }
+            const int need_ver = sm75_single ? 75 : 80;
+            const void* fn = sm75_single ? reinterpret_cast<const void*>(gdn_tc_scan_kernel<false, true, 3, 1, true>)
+                                         : reinterpret_cast<const void*>(gdn_tc_scan_8c_kernel<4>);
+            if (cudaFuncGetAttributes(&fa, fn) == cudaSuccess && fa.binaryVersion >= need_ver) bin_ok[dev] = 1;
+            else { cudaGetLastError(); bin_ok[dev] = -1; }
         }
-        if (bin80_ok[dev] < 0) return cudaErrorNotSupported;
+        if (bin_ok[dev] < 0) return cudaErrorNotSupported;
     }
-    const bool use_8c4 = tiles == 4 && split && !nm && np == 3 && ((reinterpret_cast<uintptr_t>(y) & 7u) == 0);
+    const bool use_8c4 = !sm75_single && tiles == 4 && split && !nm && np == 3 && ((reinterpret_cast<uintptr_t>(y) & 7u) == 0);
     for (int64_t t0 = 0; t0 < T; t0 += GSB) {
         const int nch = (int) ((std::min<int64_t>(GSB, T - t0) + GCH - 1) / GCH);
         gdn_tc_prep_kernel<<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
-        if (use_8c4) {   // 4 x HV blocks of GTC_CW8 / 4 = 4 warps (128 threads, 8 cols/warp): 512 active TC pipes on 128 SMs
+        if (sm75_single) {
+            if (tiles >= 2 && !nm && np == 3) {
+                gdn_tc_scan_kernel<false, true, 3, 2, true><<<HV * 2, GTC_CW * 16, kTcScanSmemSingle, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+            } else if (nm) {
+#define STRATA_TCN75(NPV) gdn_tc_scan_kernel<true, true, NPV, 1, true><<<HV, GTC_CW * 32, kTcScanSmemSingleNorm, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T, nm->z, nm->gamma, nm->eps, nm->y16, nm->ld16)
+                if (np == 2) STRATA_TCN75(2);
+                else if (np == 1) STRATA_TCN75(1);
+                else STRATA_TCN75(3);
+#undef STRATA_TCN75
+            } else if (np == 2)
+                gdn_tc_scan_kernel<false, true, 2, 1, true><<<HV, GTC_CW * 32, kTcScanSmemSingle, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+            else if (np == 1)
+                gdn_tc_scan_kernel<false, true, 1, 1, true><<<HV, GTC_CW * 32, kTcScanSmemSingle, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+            else
+                gdn_tc_scan_kernel<false, true, 3, 1, true><<<HV, GTC_CW * 32, kTcScanSmemSingle, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+        } else if (use_8c4) {   // 4 x HV blocks of GTC_CW8 / 4 = 4 warps (128 threads, 8 cols/warp): 512 active TC pipes on 128 SMs
             gdn_tc_scan_8c_kernel<4><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmemSplit<4>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
         } else if (tiles == 2 && split && !nm && np == 3) {
             gdn_tc_scan_kernel<false, true, 3, 2><<<HV * 2, GTC_CW * 16, kTcScanSmemSplit, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);

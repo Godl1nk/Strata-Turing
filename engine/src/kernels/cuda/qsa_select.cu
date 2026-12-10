@@ -2,6 +2,9 @@
 #include "strata/core/emulate.hpp"
 #include "strata/core/sm75_series.hpp"
 #include <cuda_runtime.h>
+#if !defined(__HIPCC__)
+#include <cuda_fp16.h>
+#endif
 #include "strata/core/nv8211.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/core/halo_env.hpp"
@@ -180,10 +183,16 @@ constexpr int TC_KS = IDX_DIM + 4;               // key row stride
 // TF32 conversion and MMA need sm_80: below it they compile to a trap and qsa_block_scores_tc refuses the device
 #if defined(__HIPCC__)          // AMD: no mma.sync / cp.async; the host keeps the warp kernel (below)
 #define STRATA_SEL_SM80 0
+#define STRATA_SEL_SM75 0
 #elif !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 #define STRATA_SEL_SM80 1
+#define STRATA_SEL_SM75 1
+#elif __CUDA_ARCH__ >= 750
+#define STRATA_SEL_SM80 0
+#define STRATA_SEL_SM75 1
 #else
 #define STRATA_SEL_SM80 0
+#define STRATA_SEL_SM75 0
 #endif
 __device__ __forceinline__ uint32_t tf32_hi(float x) {
 #if STRATA_SEL_SM80
@@ -208,9 +217,17 @@ __device__ __forceinline__ void mma_tf32(float* c, const uint32_t* a, const uint
 #if !defined(__HIPCC__)
 template <bool USE_BF16>
 __device__ __forceinline__ uint32_t pack_f16x2(float a, float b) {
-#if !STRATA_SEL_SM80
+#if !STRATA_SEL_SM75
     (void) a; (void) b;
     return 0u;
+#elif !STRATA_SEL_SM80
+    if constexpr (USE_BF16) {
+        (void) a; (void) b;
+        return 0u;
+    } else {
+        const __half2 h = __floats2half2_rn(a, b);
+        return *reinterpret_cast<const uint32_t*>(&h);
+    }
 #else
     uint32_t r;
     if constexpr (USE_BF16) {
@@ -226,9 +243,20 @@ __device__ __forceinline__ uint32_t pack_f16x2(float a, float b) {
 constexpr float kOzakiF16Scale = 2048.0f;
 constexpr float kOzakiF16InvScale = 1.0f / 2048.0f;
 __device__ __forceinline__ void pack_ozaki_fp16x2(float a, float b, uint32_t& hi, uint32_t& lo) {
-#if !STRATA_SEL_SM80
+#if !STRATA_SEL_SM75
     (void) a; (void) b;
     hi = 0u; lo = 0u;
+#elif !STRATA_SEL_SM80
+    const __half ha_h = __float2half_rn(a);
+    const __half hb_h = __float2half_rn(b);
+    const __half2 h2 = __halves2half2(ha_h, hb_h);
+    const float ha = __half2float(ha_h);
+    const float hb = __half2float(hb_h);
+    const float ra = (fabsf(ha) <= 65504.0f) ? (a - ha) * kOzakiF16Scale : 0.0f;
+    const float rb = (fabsf(hb) <= 65504.0f) ? (b - hb) * kOzakiF16Scale : 0.0f;
+    const __half2 l2 = __floats2half2_rn(ra, rb);
+    hi = *reinterpret_cast<const uint32_t*>(&h2);
+    lo = *reinterpret_cast<const uint32_t*>(&l2);
 #else
     uint32_t h;
     float ha, hb;
@@ -252,9 +280,21 @@ __device__ __forceinline__ void pack_ozaki_fp16x2(float a, float b, uint32_t& hi
 template <bool USE_BF16>
 __device__ __forceinline__ void mma_f16_k16(float* c, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                             uint32_t b0, uint32_t b1) {
-#if !STRATA_SEL_SM80
+#if !STRATA_SEL_SM75
     (void) c; (void) a0; (void) a1; (void) a2; (void) a3; (void) b0; (void) b1;
     __trap();
+#elif !STRATA_SEL_SM80
+    if constexpr (USE_BF16) {
+        (void) c; (void) a0; (void) a1; (void) a2; (void) a3; (void) b0; (void) b1;
+        __trap();
+    } else {
+        asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                     : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                     : "r"(a0), "r"(a1), "r"(b0));
+        asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                     : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                     : "r"(a2), "r"(a3), "r"(b1));
+    }
 #else
     if constexpr (USE_BF16) {
         asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
@@ -438,14 +478,25 @@ union SmemTcV2F16 {
 // 2x TC throughput (m16n8k16 vs m16n8k8 TF32) + 2x larger query tile (TCF_QT=32 -> 2x fewer pooled loads),
 // 20.5 KB SMEM -> 4 blocks/SM, STACK:0.
 template <bool USE_BF16>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+__global__ void __launch_bounds__(128, 2)
+#else
 __global__ void __launch_bounds__(128, 3)
+#endif
 block_scores_tc_v2_f16_kernel(const float* __restrict__ pooled, const float* __restrict__ q_idx,
                               const int32_t* __restrict__ steps, int64_t nq, int64_t max_blocks, int64_t reach,
                               float* __restrict__ out) {
-#if !STRATA_SEL_SM80
+#if !STRATA_SEL_SM75
     (void) pooled; (void) q_idx; (void) steps; (void) nq; (void) max_blocks; (void) reach; (void) out;
     __trap();
 #else
+#if !STRATA_SEL_SM80
+    if constexpr (USE_BF16) {
+        (void) pooled; (void) q_idx; (void) steps; (void) nq; (void) max_blocks; (void) reach; (void) out;
+        __trap();
+        return;
+    }
+#endif
     __shared__ __align__(16) SmemTcV2F16 U;
     const int t = threadIdx.x, lane = t & 31, h = t >> 5, gid = lane >> 2, tig = lane & 3;
     const int64_t q0 = (int64_t) blockIdx.x * TCF_QT;
@@ -551,13 +602,15 @@ union SmemTcV2Fp16x3 {
 // zero Q reconversion inside the tile loop, and 0-spill <=128-reg footprint (4 CTAs/SM on sm_120).
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
 __global__ void __launch_bounds__(128, 4)
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+__global__ void __launch_bounds__(128, 2)
 #else
 __global__ void __launch_bounds__(128, 3)
 #endif
 block_scores_tc_v2_fp16x3_kernel(const float* __restrict__ pooled, const float* __restrict__ q_idx,
                                  const int32_t* __restrict__ steps, int64_t nq, int64_t max_blocks, int64_t reach,
                                  float* __restrict__ out) {
-#if !STRATA_SEL_SM80
+#if !STRATA_SEL_SM75
     (void) pooled; (void) q_idx; (void) steps; (void) nq; (void) max_blocks; (void) reach; (void) out;
     __trap();
 #else
@@ -3482,6 +3535,55 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
             dev_cc[dev].store(dev_cc_val, std::memory_order_release);
         }
         if (dev_cc_val < 80) {
+            // Turing (sm_75) opt-in FP16 Tensor Core block scorer (STRATA_SELECT_F16=3 Ozaki 3xFP16 or =1 FP16).
+            // Default stays unchanged (returns false / SIMT) when STRATA_SELECT_F16 is unset.
+            static const int f16_sm75 = [] {
+                const char* v = std::getenv("STRATA_SELECT_F16");
+                if (v == nullptr || v[0] == '\0') return 0;
+                return v[0] == '3' ? 3 : (v[0] == '1' ? 1 : 0);
+            }();
+            if (dev_cc_val == 75 && (f16_sm75 == 3 || f16_sm75 == 1)) {
+                static std::atomic<int> f16_bin_ok75[64];
+                int ok75 = f16_bin_ok75[dev].load(std::memory_order_acquire);
+                if (ok75 == 0) {
+                    cudaFuncAttributes fa{};
+                    const bool good = cudaFuncGetAttributes(&fa, block_scores_tc_v2_fp16x3_kernel) == cudaSuccess &&
+                                      fa.binaryVersion >= 75;
+                    cudaGetLastError();
+                    ok75 = good ? 1 : -1;
+                    f16_bin_ok75[dev].store(ok75, std::memory_order_release);
+                }
+                if (ok75 > 0) {
+                    const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
+                    if (f16_sm75 == 3) {
+                        const int64_t per_v2 = (int64_t) TC_NB * TC2_ITER;
+                        const int64_t btiles_v2 = (reach + per_v2 - 1) / per_v2;
+                        if (btiles_v2 <= 65535 && (nq + TC_QT - 1) / TC_QT <= 65535) {
+                            const dim3 grid((unsigned) ((nq + TC_QT - 1) / TC_QT), (unsigned) btiles_v2);
+                            block_scores_tc_v2_fp16x3_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(
+                                pooled, q_idx, steps, nq, max_blocks, reach, scores);
+                            block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(
+                                dead, q_idx, steps, max_blocks, scores);
+                            const cudaError_t e = cudaGetLastError();
+                            if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_tc (sm75 fp16x3): %s\n", cudaGetErrorString(e)); std::exit(1); }
+                            return true;
+                        }
+                    } else {
+                        const int64_t per_f16 = (int64_t) TCF_NB * TCF_ITER;
+                        const int64_t btiles_f16 = (reach + per_f16 - 1) / per_f16;
+                        if (btiles_f16 <= 65535 && (nq + TCF_QT - 1) / TCF_QT <= 65535) {
+                            const dim3 grid((unsigned) ((nq + TCF_QT - 1) / TCF_QT), (unsigned) btiles_f16);
+                            block_scores_tc_v2_f16_kernel<false><<<grid, 128, 0, (cudaStream_t) stream>>>(
+                                pooled, q_idx, steps, nq, max_blocks, reach, scores);
+                            block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(
+                                dead, q_idx, steps, max_blocks, scores);
+                            const cudaError_t e = cudaGetLastError();
+                            if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_tc (sm75 f16): %s\n", cudaGetErrorString(e)); std::exit(1); }
+                            return true;
+                        }
+                    }
+                }
+            }
             // no TF32 tensor cores: the FP32 tiled kernel, opt-in (STRATA_SELECT_SIMT=1): its sum order differs from the
             // warp kernel's, so the default stays the caller's warp kernel and the output bytes stay the same
             // STRATA_SELECT_SIMT=2: block_scores_simt2_kernel (the same bits as =1, larger tiles)
