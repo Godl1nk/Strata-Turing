@@ -33,42 +33,104 @@ constexpr size_t LATENCY_RING = 65536;
 constexpr uint32_t WAYS = 8;
 constexpr uint32_t EMPTY = 0xFFFFFFFFu;
 
-/// Set-associative row cache: 8 ways per set, round-robin replacement inside a set. Bounded by construction.
+/// Set-associative row cache: 8 ways per set. Default: round-robin replacement.
+/// Opt-in STRATA_PLE_CACHE_OPT=1: 3-bit clock/frequency replacement + prefill-pollution guard (bulk prompt
+/// reads fill empty/cold ways only and never evict warm decode rows). Bounded by construction.
 struct RowCache {
     uint64_t sets = 0;
     uint32_t rb = ROW_BYTES;        // bytes per row
+    bool smart = false;
     std::vector<uint32_t> keys;     // sets * WAYS
     std::vector<uint8_t> data;      // sets * WAYS * rb
-    std::vector<uint8_t> next;      // per-set replacement pointer
+    std::vector<uint8_t> next;      // per-set clock hand / replacement pointer
+    std::vector<uint8_t> ref;       // per-slot saturating hit counter (0..7) when smart == true
     uint64_t used = 0;
+
+    static bool smart_enabled() {
+        static const bool on = [] {
+            const char* v = std::getenv("STRATA_PLE_CACHE_OPT");
+            return v != nullptr && v[0] == '1';
+        }();
+        return on;
+    }
 
     void init(uint64_t rows, uint32_t row_bytes = ROW_BYTES) {
         sets = rows / WAYS;
         rb = row_bytes;
+        smart = smart_enabled();
         keys.assign(sets * WAYS, EMPTY);
         data.assign(sets * WAYS * rb, 0);
         next.assign(sets, 0);
+        if (smart) ref.assign(sets * WAYS, 0);
+        else ref.clear();
         used = 0;
     }
     static uint64_t mix(uint32_t r) {
         uint64_t x = r * 0x9E3779B97F4A7C15ull;
         return x ^ (x >> 29);
     }
-    const uint8_t* find(uint32_t row) const {
+    const uint8_t* find(uint32_t row) {
         if (sets == 0) return nullptr;
         const uint64_t s = mix(row) % sets;
-        for (uint32_t w = 0; w < WAYS; ++w)
-            if (keys[s * WAYS + w] == row) return &data[(s * WAYS + w) * rb];
+        const uint64_t base = s * WAYS;
+        for (uint32_t w = 0; w < WAYS; ++w) {
+            if (keys[base + w] == row) {
+                if (smart && ref[base + w] < 7) ++ref[base + w];
+                return &data[(base + w) * rb];
+            }
+        }
         return nullptr;
     }
-    void insert(uint32_t row, const uint8_t* bytes) {
+    void insert(uint32_t row, const uint8_t* bytes, bool bulk = false) {
         if (sets == 0 || find(row) != nullptr) return;
         const uint64_t s = mix(row) % sets;
+        const uint64_t base = s * WAYS;
+        if (!smart) {
+            uint32_t w = next[s];
+            next[s] = (uint8_t) ((w + 1) % WAYS);
+            if (keys[base + w] == EMPTY) ++used;
+            keys[base + w] = row;
+            std::memcpy(&data[(base + w) * rb], bytes, rb);
+            return;
+        }
+        // Smart mode: prefer an EMPTY slot first.
+        for (uint32_t w = 0; w < WAYS; ++w) {
+            if (keys[base + w] == EMPTY) {
+                ++used;
+                keys[base + w] = row;
+                ref[base + w] = bulk ? 0 : 1;
+                std::memcpy(&data[(base + w) * rb], bytes, rb);
+                return;
+            }
+        }
+        // Bulk prefill reads never evict a referenced decode row; only replace a cold (ref == 0) slot.
+        if (bulk) {
+            uint32_t start = next[s];
+            for (uint32_t step = 0; step < WAYS; ++step) {
+                const uint32_t w = (start + step) % WAYS;
+                if (ref[base + w] == 0) {
+                    next[s] = (uint8_t) ((w + 1) % WAYS);
+                    keys[base + w] = row;
+                    ref[base + w] = 0;
+                    std::memcpy(&data[(base + w) * rb], bytes, rb);
+                    return;
+                }
+            }
+            return;
+        }
+        // Decode insert: second-chance clock sweep decrementing ref counters until a cold slot is found.
         uint32_t w = next[s];
-        next[s] = (uint8_t) ((w + 1) % WAYS);
-        if (keys[s * WAYS + w] == EMPTY) ++used;
-        keys[s * WAYS + w] = row;
-        std::memcpy(&data[(s * WAYS + w) * rb], bytes, rb);
+        for (;;) {
+            if (ref[base + w] == 0) {
+                next[s] = (uint8_t) ((w + 1) % WAYS);
+                keys[base + w] = row;
+                ref[base + w] = 1;
+                std::memcpy(&data[(base + w) * rb], bytes, rb);
+                return;
+            }
+            --ref[base + w];
+            w = (w + 1) % WAYS;
+        }
     }
 };
 
@@ -85,6 +147,7 @@ struct Job {
     std::vector<Use> uses;
     double issued_us = 0;
     bool keepalive = false;// no rows and no ticket: it only keeps the SSD awake (`set_keepalive`)
+    bool bulk = false;     // prompt chunk read (>64 rows): avoid evicting hot decode rows in smart cache
 };
 
 struct Miss {
@@ -252,7 +315,7 @@ struct PleReader::Impl {
         }
         for (const Use& u : j.uses) {
             std::memcpy(u.dst, buf + u.in_page, row_bytes);
-            cache.insert(u.row, buf + u.in_page);
+            cache.insert(u.row, buf + u.in_page, j.bulk);
         }
         auto it = tickets.find(j.ticket);
         if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
@@ -537,6 +600,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
             j.offset = first;
             j.length = length;
             j.ticket = id;
+            j.bulk = true;
             j.uses.push_back(Use{rows[i], (uint32_t) (at - first), dst});
             jobs.push_back(std::move(j));
         }

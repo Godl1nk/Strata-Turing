@@ -5653,6 +5653,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         // STRATA_PCIE_BY_ROWS=1 (opt-in, Apex): pick the m pinned CPU misses hit by the most tokens in this window
         // (PCIe transfer time is flat in nt while CPU DDR3 time grows with nt).
         static const bool pcie_by_rows = [] { const char* v = std::getenv("STRATA_PCIE_BY_ROWS"); return v && std::atoi(v) != 0; }();
+        static const int pcie_min_rows = [] {
+            const char* v = std::getenv("STRATA_PCIE_MIN_ROWS");
+            return v != nullptr && v[0] != '\0' ? std::max(1, std::atoi(v)) : 1;
+        }();
         const bool custom_pick = fetch_on || (pcie_by_rows && m > 0);
         const float* use = d.usage.empty() ? nullptr : d.usage.data() + (size_t) d.layers * (size_t) d.n_expert;
         bool pick[kMaxWindowEntries];
@@ -5673,6 +5677,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 // (an unpinned blob cannot be fetched: under STRATA_PIN_BY_NEED a PCIe layer is pinned in part)
                 if (!skip_d[q] && e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
                     (fetch_on || (!(d.peer != nullptr && d.peer->has(d.layers, e)) && !helper_holds(e))) &&
+                    (fetch_on || rows_q[q] >= pcie_min_rows) &&
                     d.src->pinned(d.layers, e))
                     mq[nm++] = q;
             }

@@ -67,6 +67,37 @@ void q8_0_dot_pair(const block_q8_0* gate, const block_q8_0* up, int nb, const v
     }
 }
 
+// STRATA_Q8_ROW2=1: 2-row interleaved Q8_0 down-proj dot for nt=1..2 (reuses loaded Q8_0 activation block
+// across 2 weight rows, breaks Haswell's 5-cycle FMA chain, bit-exact per row).
+template <int NT>
+void q8_0_dot_2rows(const block_q8_0* x0, const block_q8_0* x1, int nb, const void* const* act,
+                    float* res0, float* res1) {
+    __m256 acc0[NT]{}, acc1[NT]{};
+    for (int ib = 0; ib < nb; ++ib) {
+        if (ib + 4 < nb) {
+            _mm_prefetch((const char*) (x0 + ib + 4), _MM_HINT_T0);
+            _mm_prefetch((const char*) (x1 + ib + 4), _MM_HINT_T0);
+        }
+        const float d0 = h2f(x0[ib].d);
+        const __m256i w0 = _mm256_loadu_si256((const __m256i*) x0[ib].qs);
+        const __m256i aw0 = _mm256_sign_epi8(w0, w0);
+        const float d1 = h2f(x1[ib].d);
+        const __m256i w1 = _mm256_loadu_si256((const __m256i*) x1[ib].qs);
+        const __m256i aw1 = _mm256_sign_epi8(w1, w1);
+        for (int t = 0; t < NT; ++t) {
+            const block_q8_0* y = (const block_q8_0*) act[t] + ib;
+            const float yd = h2f(y->d);
+            const __m256i qy = _mm256_loadu_si256((const __m256i*) y->qs);
+            acc0[t] = _mm256_fmadd_ps(_mm256_set1_ps(d0 * yd), mul_sum_us8_pairs_float(aw0, _mm256_sign_epi8(qy, w0)), acc0[t]);
+            acc1[t] = _mm256_fmadd_ps(_mm256_set1_ps(d1 * yd), mul_sum_us8_pairs_float(aw1, _mm256_sign_epi8(qy, w1)), acc1[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) {
+        res0[t] = bf16_hsum8(acc0[t]);
+        res1[t] = bf16_hsum8(acc1[t]);
+    }
+}
+
 void dot_rows(int type, const uint8_t* row, int n, const void* const* act, int nt, float* res) {
     switch (type) {
         case 12: kqd::q4k_dot((const block_q4_K*) row, n / QK_K, act, nt, res); break;
@@ -131,17 +162,21 @@ void kq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
         const char* v = std::getenv("STRATA_Q8_CPU_PAIR");
         return v && v[0] == '1';
     }();
-    if (pair && type == 8 && nt >= 1 && nt <= 4) {
+    if (pair && type == 8 && nt >= 1 && nt <= MAXT) {
         const int nb = n / QK8_0;
         for (int r = r0; r < r1; ++r) {
             const auto* gate = (const block_q8_0*) (blob + (size_t) r * gu_row);
             const auto* up = (const block_q8_0*) (blob + up_off + (size_t) r * gu_row);
-            float g[4], u[4];
+            float g[MAXT], u[MAXT];
             switch (nt) {
                 case 1: q8_0_dot_pair<1>(gate, up, nb, act, g, u); break;
                 case 2: q8_0_dot_pair<2>(gate, up, nb, act, g, u); break;
                 case 3: q8_0_dot_pair<3>(gate, up, nb, act, g, u); break;
                 case 4: q8_0_dot_pair<4>(gate, up, nb, act, g, u); break;
+                case 5: q8_0_dot_pair<5>(gate, up, nb, act, g, u); break;
+                case 6: q8_0_dot_pair<6>(gate, up, nb, act, g, u); break;
+                case 7: q8_0_dot_pair<7>(gate, up, nb, act, g, u); break;
+                case 8: q8_0_dot_pair<8>(gate, up, nb, act, g, u); break;
             }
             for (int t = 0; t < nt; ++t) ff[t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
         }
@@ -161,6 +196,31 @@ void kq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
 
 void kq256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                 int r0, int r1) {
+    static const bool row2 = [] {
+        const char* v = std::getenv("STRATA_Q8_ROW2");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (row2 && type == 8 && (nt == 1 || nt == 2)) {
+        const int nb = n / QK8_0;
+        int r = r0;
+        for (; r + 1 < r1; r += 2) {
+            const auto* x0 = (const block_q8_0*) (w + (size_t) r * row_bytes);
+            const auto* x1 = (const block_q8_0*) (w + (size_t) (r + 1) * row_bytes);
+            float s0[2], s1[2];
+            if (nt == 1) q8_0_dot_2rows<1>(x0, x1, nb, act, s0, s1);
+            else q8_0_dot_2rows<2>(x0, x1, nb, act, s0, s1);
+            for (int t = 0; t < nt; ++t) {
+                out[t][r] = s0[t];
+                out[t][r + 1] = s1[t];
+            }
+        }
+        if (r < r1) {
+            float s[2];
+            dot_rows(type, w + (size_t) r * row_bytes, n, act, nt, s);
+            for (int t = 0; t < nt; ++t) out[t][r] = s[t];
+        }
+        return;
+    }
     for (int t0 = 0; t0 < nt; t0 += MAXT) {
         const int m = nt - t0 < MAXT ? nt - t0 : MAXT;
         float s[MAXT];

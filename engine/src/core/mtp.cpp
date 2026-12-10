@@ -2069,7 +2069,11 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     };
 
     int n = 0;
-    const bool halo_pipe_minp = strata::core::halo_q4_active() && min_p > 0.0f && !cp && !chain_rule_ &&
+    static const bool pipe_minp_env = [] {
+        const char* v = std::getenv("STRATA_MTP_PIPE_MINP");
+        return v != nullptr && v[0] == '1';
+    }();
+    const bool halo_pipe_minp = (strata::core::halo_q4_active() || pipe_minp_env) && min_p > 0.0f && !cp && !chain_rule_ &&
                                 max_steps > 0 && !g_dt.on && !g_mp.on;
     if ((min_p <= 0.0f || halo_pipe_minp) && !chain_rule_ && max_steps > 0) {
         if (cudaGraphLaunch(cp ? round_exec_c_[T] : round_exec_[T], cs_) != cudaSuccess) {

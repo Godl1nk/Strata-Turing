@@ -16064,15 +16064,32 @@ int main(int argc, char** argv) {
         }();
         std::vector<int64_t> pf_route_cnt;
         int64_t pf_route_tok = 0;
+        static const float adapt_prefill_decay = [] {
+            const char* e = std::getenv("STRATA_ADAPT_PREFILL_DECAY");
+            if (e == nullptr || e[0] == '\0') return 1.0f;
+            const float v = std::strtof(e, nullptr);
+            return (std::isfinite(v) && v > 0.0f && v <= 1.0f) ? v : 1.0f;
+        }();
+        static const int adapt_prefill_rounds = [] {
+            const char* e = std::getenv("STRATA_ADAPT_PREFILL_ROUNDS");
+            return (e != nullptr && e[0] != '\0') ? std::clamp(std::atoi(e), 1, 16) : 1;
+        }();
         if (adapt_prefill_on) {
             pf_route_cnt.assign((size_t) (g.n_layers * g.n_expert), 0);
             sp.on_layer_routing = [&](int64_t layer, const int32_t* counts, int64_t n_exp, int64_t tokens) {
                 if (layer < 0 || layer >= g.n_layers || counts == nullptr || n_exp != g.n_expert || tokens <= 0) return;
                 int64_t* dst = pf_route_cnt.data() + (size_t) layer * (size_t) g.n_expert;
-                for (int64_t e = 0; e < n_exp; ++e) dst[e] += counts[e];
-                if (layer == 0) pf_route_tok += tokens;
+                if (adapt_prefill_decay < 1.0f && pf_route_tok > 0) {
+                    for (int64_t e = 0; e < n_exp; ++e)
+                        dst[e] = (int64_t) ((float) dst[e] * adapt_prefill_decay) + counts[e];
+                    if (layer == 0) pf_route_tok = (int64_t) ((float) pf_route_tok * adapt_prefill_decay) + tokens;
+                } else {
+                    for (int64_t e = 0; e < n_exp; ++e) dst[e] += counts[e];
+                    if (layer == 0) pf_route_tok += tokens;
+                }
             };
-            std::fprintf(stderr, "strata serve: prefill-seeded expert cache warming ON (STRATA_ADAPT_PREFILL=1)\n");
+            std::fprintf(stderr, "strata serve: prefill-seeded expert cache warming ON (STRATA_ADAPT_PREFILL=1, rounds=%d, decay=%.2f)\n",
+                         adapt_prefill_rounds, adapt_prefill_decay);
         }
         std::vector<float> adapt_prior;
         if (adapt_rank_prior > 0.0f && peer.valid() && !profile_loaded.empty() && !drive.d.usage.empty()) {
@@ -23665,9 +23682,15 @@ int main(int argc, char** argv) {
                     for (size_t i = 0; i < drive.d.usage.size(); ++i) {
                         if (pf_route_cnt[i] > 0) drive.d.usage[i] += (float) pf_route_cnt[i] * pf_scale;
                     }
-                    if (!adapt(snapshot_usage())) {
-                        std::printf("ERR prefill-seeded adaptive refill failed\n");
-                        return 1;
+                    const std::vector<float> pf_snap = snapshot_usage();
+                    const int n_rounds = pf_route_tok >= 256 ? adapt_prefill_rounds : 1;
+                    for (int br = 0; br < n_rounds; ++br) {
+                        if (!adapt(pf_snap)) {
+                            std::printf("ERR prefill-seeded adaptive refill failed\n");
+                            return 1;
+                        }
+                        if (pending.empty() && !(peer.valid() && peer.has_pending())) break;
+                        if (br + 1 < n_rounds) apply_pending(true);
                     }
                 }
                 std::fill(pf_route_cnt.begin(), pf_route_cnt.end(), 0);
@@ -24759,6 +24782,20 @@ int main(int argc, char** argv) {
                                          : from_sfx ? sbuf[(size_t) i - 1]
                                                     : drafts[(size_t) i - 1];
                 for (int i = 0; i < chain_n; ++i) window[(size_t) (T_mtp + i)] = cbuf[(size_t) i];
+                static const bool ple_pf_opt = [] {
+                    const char* v = std::getenv("STRATA_PLE_PREFETCH_OPT");
+                    return v != nullptr && v[0] == '1';
+                }();
+                if (ple_pf_opt && (from_sfx || chain_n > 0) && ss.ple.ready() && ss.ple.table != nullptr) {
+                    int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
+                    for (int t = 0; t < T; ++t) {
+                        uint32_t rows16[strata::kernels::PLE_N_HEADS];
+                        strata::kernels::ngram_rows(&window[(size_t) t], prev, 1, ss.ple.consts, rows16);
+                        prev[0] = prev[1];
+                        prev[1] = window[(size_t) t];
+                        ss.ple.table->prefetch_rows(rows16);
+                    }
+                }
                 if (!keep_sync()) { std::printf("ERR %s\n", err.c_str()); return 1; }
                 drive.d.layers = 0;
                 drive.d.experts = 0;

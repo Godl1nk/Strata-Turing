@@ -301,7 +301,7 @@ struct PleTable::Impl {
     std::recursive_mutex mu;
     uint32_t rows[PLE_N_HEADS] = {};
     uint8_t raw[PLE_N_HEADS * PLE_ROW_BYTES_MAX] = {};
-    static constexpr size_t kMaxPrefetch = 16;
+    static constexpr size_t kMaxPrefetch = 32;
     size_t n_prefetch = 0;
     strata::ngram::PleReader::Ticket prefetch_tickets[kMaxPrefetch] = {};
     uint32_t prefetch_keys[kMaxPrefetch][PLE_N_HEADS] = {};
@@ -674,9 +674,14 @@ void PleTable::wait_prefetches() {
 void PleTable::prefetch_rows(const uint32_t* rows16) {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (impl_->mode == PleIo::Direct && impl_->reader.is_open()) {
+        static const bool pf_opt = [] {
+            const char* v = std::getenv("STRATA_PLE_PREFETCH_OPT");
+            return v != nullptr && v[0] == '1';
+        }();
+        const size_t max_pf = pf_opt ? Impl::kMaxPrefetch : 16;
         for (size_t i = 0; i < impl_->n_prefetch; ++i)
             if (std::memcmp(impl_->prefetch_keys[i], rows16, sizeof(uint32_t) * PLE_N_HEADS) == 0) return;
-        if (impl_->n_prefetch >= Impl::kMaxPrefetch) wait_prefetches();
+        if (impl_->n_prefetch >= max_pf) wait_prefetches();
         const size_t slot = impl_->n_prefetch++;
         std::memcpy(impl_->prefetch_keys[slot], rows16, sizeof(uint32_t) * PLE_N_HEADS);
         impl_->prefetch_tickets[slot] = impl_->reader.issue(impl_->prefetch_keys[slot], PLE_N_HEADS, impl_->prefetch_raw[slot]);
@@ -811,18 +816,44 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     if (impl_->mode == PleIo::Direct) {
         // Fast path: match each requested token to any in-flight/completed prefetch slot, then collect directly
         // without issuing a second PleReader ticket or copying through RowCache.
-        if (n_tokens <= Impl::kMaxPrefetch) {
+        // STRATA_PLE_PREFETCH_OPT=1: also handles partial matches (e.g., suffix-cache extensions), issuing one
+        // batched read for only the unmatched tokens while draining already-prefetched tickets in parallel.
+        static const bool partial_pf = [] {
+            const char* v = std::getenv("STRATA_PLE_PREFETCH_OPT");
+            return v != nullptr && v[0] == '1';
+        }();
+        const size_t max_pf = partial_pf ? Impl::kMaxPrefetch : 16;
+        if (n_tokens <= max_pf && (impl_->n_prefetch > 0 || partial_pf)) {
             size_t matched[Impl::kMaxPrefetch];
-            bool exact_match = true;
+            size_t unmatched_tok[Impl::kMaxPrefetch];
+            size_t n_matched = 0, n_unmatched = 0;
             for (size_t t = 0; t < n_tokens; ++t) {
                 size_t i = 0;
                 while (i < impl_->n_prefetch &&
                        std::memcmp(impl_->prefetch_keys[i], rows + t * PLE_N_HEADS,
                                    sizeof(uint32_t) * PLE_N_HEADS) != 0) ++i;
-                if (i == impl_->n_prefetch) { exact_match = false; break; }
-                matched[t] = i;   // duplicate requests may share one immutable prefetch slot
+                if (i < impl_->n_prefetch) {
+                    matched[t] = i;   // duplicate requests may share one immutable prefetch slot
+                    ++n_matched;
+                } else {
+                    matched[t] = Impl::kMaxPrefetch;
+                    unmatched_tok[n_unmatched++] = t;
+                }
             }
-            if (exact_match) {
+            if (n_unmatched == 0 || (partial_pf && n_matched > 0)) {
+                std::vector<uint32_t> miss_rows;
+                std::vector<uint8_t> miss_raw;
+                strata::ngram::PleReader::Ticket miss_ticket{};
+                if (n_unmatched > 0) {
+                    miss_rows.resize(n_unmatched * (size_t) PLE_N_HEADS);
+                    miss_raw.resize(n_unmatched * (size_t) PLE_N_HEADS * impl_->rb);
+                    for (size_t u = 0; u < n_unmatched; ++u) {
+                        std::memcpy(miss_rows.data() + u * PLE_N_HEADS,
+                                    rows + unmatched_tok[u] * PLE_N_HEADS,
+                                    sizeof(uint32_t) * PLE_N_HEADS);
+                    }
+                    miss_ticket = impl_->reader.issue(miss_rows.data(), miss_rows.size(), miss_raw.data());
+                }
                 bool collect_ok = true;
                 for (size_t i = 0; i < impl_->n_prefetch; ++i) {
                     std::string ignored;
@@ -830,14 +861,23 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
                         collect_ok = false;   // retain the first error, but drain every output buffer
                 }
                 impl_->n_prefetch = 0;
+                if (n_unmatched > 0) {
+                    std::string ignored;
+                    if (!impl_->reader.collect(miss_ticket, collect_ok ? err : ignored))
+                        collect_ok = false;
+                }
                 if (!collect_ok) return false;
+                size_t u_idx = 0;
                 for (size_t t = 0; t < n_tokens; ++t) {
+                    const uint8_t* src_tok = matched[t] < Impl::kMaxPrefetch
+                                                 ? impl_->prefetch_raw[matched[t]]
+                                                 : (miss_raw.data() + (u_idx++) * (size_t) PLE_N_HEADS * impl_->rb);
                     for (int h = 0; h < PLE_N_HEADS; ++h) {
-                        impl_->decode(impl_->prefetch_raw[matched[t]] + (size_t) h * impl_->rb,
+                        impl_->decode(src_tok + (size_t) h * impl_->rb,
                                       out + (t * PLE_N_HEADS + (size_t) h) * PLE_HEAD_DIM);
                         if (Impl::check_on())
                             impl_->check_row("gather_batch (prefetched)", rows[t * PLE_N_HEADS + (size_t) h],
-                                             impl_->prefetch_raw[matched[t]] + (size_t) h * impl_->rb,
+                                             src_tok + (size_t) h * impl_->rb,
                                              out + (t * PLE_N_HEADS + (size_t) h) * PLE_HEAD_DIM);
                     }
                 }
