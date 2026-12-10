@@ -752,7 +752,7 @@ bool PeerExperts::finish(float* out, std::string& err) {
 }
 
 bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, std::string& err, const float* prior,
-                        bool async_d2h) {
+                        bool async_d2h, float mult_gain_override) {
     if (!pending_.empty() || max_swaps <= 0) return true;
     const auto& lay = strata::kernels::cpu::expert_layout();
     struct Swap { float gain; int32_t layer, in, out; };
@@ -775,11 +775,12 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
         const size_t nc = std::min(cand.size(), vict.size());
         std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
                           [](auto& a, auto& b) { return a.first < b.first; });
-        static const float adapt_mult_gain = [] {
+        static const float adapt_mult_gain_env = [] {
             const char* v = std::getenv("STRATA_ADAPT_MULT_GAIN");
             const float x = v ? std::strtof(v, nullptr) : 0.0f;
             return (std::isfinite(x) && x > 1.0f) ? x : 0.0f;
         }();
+        const float adapt_mult_gain = mult_gain_override >= 0.0f ? mult_gain_override : adapt_mult_gain_env;
         for (size_t i = 0; i < nc; ++i) {
             if (cand[i].first < vict[i].first + 1.5f) break;
             if (adapt_mult_gain > 0.0f && cand[i].first < vict[i].first * adapt_mult_gain) break;

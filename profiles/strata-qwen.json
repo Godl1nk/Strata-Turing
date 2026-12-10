@@ -81,7 +81,8 @@
     "STRATA_CACHE_PIN_FRAC": "0",
     "STRATA_ADAPT_PREFILL": "1",
     "STRATA_ADAPT_CONT_KEEP": "1",
-    "STRATA_ADAPT_MULT_GAIN": "1.5"
+    "STRATA_ADAPT_MULT_GAIN": "1.5",
+    "STRATA_ADAPT_SHIFT": "1"
   },
   "sampling": {
     "temperature": 1.0,

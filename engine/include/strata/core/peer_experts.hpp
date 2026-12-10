@@ -89,7 +89,7 @@ public:
     /// or -1) nor the peer holds into the peer's least-used slots.  Copies run on the peer's refill stream; a
     /// swapped-in expert becomes resident at `apply_pending`.  Call only between verify windows.
     bool adapt(const float* usage, const int32_t* res0, int max_swaps, std::string& err, const float* prior = nullptr,
-               bool async_d2h = false);
+               bool async_d2h = false, float mult_gain_override = -1.0f);
     /// Opt-in RAM complement: preserve evicted peer blobs in the shared source. The caller reserves a disjoint
     /// exchange range for this tier and commits only after BOTH tiers' pending copies have landed.
     void set_resident_source(FileExpertSource& src, int64_t exchange_base, int64_t exchange_count) {

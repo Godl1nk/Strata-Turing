@@ -137,6 +137,7 @@
 #include "strata/core/native_dense.hpp"
 #include "strata/program/adapt_decay.hpp"
 #include "strata/program/adapt_history.hpp"
+#include "strata/program/adapt_shift.hpp"
 #include "strata/program/batch_read.hpp"
 #include "strata/program/logits_selection.hpp"
 #include "strata/program/conv_cache.hpp"
@@ -16459,17 +16460,27 @@ int main(int argc, char** argv) {
         }());
         if (adapt_history.enabled())
             std::fprintf(stderr, "strata serve: longer adaptive cache history after 512 generated tokens\n");
+        const float adapt_mult_gain_env = [] {
+            const char* v = std::getenv("STRATA_ADAPT_MULT_GAIN");
+            const float x = v ? std::strtof(v, nullptr) : 0.0f;
+            return (std::isfinite(x) && x > 1.0f) ? x : 0.0f;
+        }();
+        strata::program::AdaptShift adapt_shift([&] {
+            const char* e = std::getenv("STRATA_ADAPT_SHIFT");
+            return e != nullptr && e[0] == '1';
+        }(), adapt_mult_gain_env, g.n_layers * g.n_expert_used, o.adapt_every);
+        if (adapt_shift.enabled())
+            std::fprintf(stderr, "strata serve: shift-aware adaptive cache ON (STRATA_ADAPT_SHIFT=1: token-normalized decay + miss-storm recovery)\n");
         // #6560: request thread owns drive.d.usage exclusively (no race with expert_pool_dispatch_multi's += 1.0f
         // under --pipeline-windows 2); snapshot + heat + decay run on the request thread before spawning adapt().
         auto snapshot_usage = [&]() -> std::vector<float> {
-            std::vector<float> snap = drive.d.usage;
-            for (size_t i = 0; i < heat.size(); ++i) heat[i] += (double) snap[i];
-            const float dec = adapt_history.decay();
-            for (float& v : drive.d.usage) v *= dec;
-            return snap;
+            const int64_t gpu_hits = drive.d.cache_hits + drive.d.peer_entries;
+            const int64_t routed = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused +
+                                   drive.d.offload_entries + drive.d.tail_skipped;
+            return adapt_shift.step(drive.d.usage, heat, adapt_history.decay(), gpu_hits, routed);
         };
         // the VRAM tier follows the conversation (the same rule as the speculative loop below)
-        auto adapt = [&](const std::vector<float>& usage_snap) -> bool {
+        auto adapt = [&](const std::vector<float>& usage_snap, float mult_gain_override = -1.0f) -> bool {
             if (!pending.empty() || (peer.resident_complement() && peer.has_pending())) return true;
             if (remote_opt && !remote_opt->adapt(usage_snap, host_res, pending, o.adapt_swaps, *srcp)) return false;
             struct Swap { float gain; int32_t layer, in, out; };
@@ -16495,11 +16506,7 @@ int main(int argc, char** argv) {
                 const size_t nc = std::min(cand.size(), vict.size());
                 std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
                                   [](auto& a, auto& b) { return a.first < b.first; });
-                static const float adapt_mult_gain = [] {
-                    const char* v = std::getenv("STRATA_ADAPT_MULT_GAIN");
-                    const float x = v ? std::strtof(v, nullptr) : 0.0f;
-                    return (std::isfinite(x) && x > 1.0f) ? x : 0.0f;
-                }();
+                const float adapt_mult_gain = mult_gain_override >= 0.0f ? mult_gain_override : adapt_mult_gain_env;
                 for (size_t i = 0; i < nc; ++i) {
                     if (cand[i].first < vict[i].first + o.adapt_min_gain) break;
                     if (adapt_mult_gain > 0.0f && cand[i].first < vict[i].first * adapt_mult_gain) break;
@@ -16686,7 +16693,8 @@ int main(int argc, char** argv) {
                 std::string perr;
                 if (!peer.adapt(usage_snap.data(), r0.data(),
                                 o.peer_adapt_swaps >= 0 ? o.peer_adapt_swaps : o.adapt_swaps, perr,
-                                adapt_prior.empty() ? nullptr : adapt_prior.data(), stream_d2h)) {
+                                adapt_prior.empty() ? nullptr : adapt_prior.data(), stream_d2h,
+                                mult_gain_override)) {
                     std::fprintf(stderr, "strata serve: %s\n", perr.c_str());
                     return false;
                 }
@@ -18780,7 +18788,8 @@ int main(int argc, char** argv) {
             } adapt_run;
             if (!drive.d.usage.empty() && !ajob && !in_prompt_read && (++ba_window % o.adapt_every) == 0 && pending.empty()) {
                 auto usnap = snapshot_usage();
-                adapt_run.th = std::thread([&, u = std::move(usnap)] { adapt_run.ok = adapt(u); });
+                const float mg = adapt_shift.mult_gain();
+                adapt_run.th = std::thread([&, u = std::move(usnap), mg] { adapt_run.ok = adapt(u, mg); });
             }
             // Accept the proposal only when the target picked it and there is room to emit both tokens.
             std::vector<int> keep(bs.size(), 0);
@@ -19996,7 +20005,7 @@ int main(int argc, char** argv) {
                 pa_last = pa_windows;
                 if (pending.empty()) {
                     const auto usnap = snapshot_usage();
-                    if (!adapt(usnap)) {
+                    if (!adapt(usnap, adapt_shift.mult_gain())) {
                         std::printf("ERR an adaptive refill failed\n");
                         return false;
                     }
@@ -23670,22 +23679,27 @@ int main(int argc, char** argv) {
             const bool is_continuation = resume > 0 && new_prompt_tok <= resume;
             if (adapt_history.enabled() && !(adapt_cont_keep && is_continuation)) {
                 const float scale = adapt_history.restart();
-                if (scale != 1.0f) for (float& v : drive.d.usage) v *= scale;
+                if (scale != 1.0f) {
+                    for (float& v : drive.d.usage) v *= scale;
+                    adapt_shift.rescale(scale);
+                }
             }
             if (adapt_prefill_on && pf_route_tok > 0) {
                 if (!cancelled && !is_continuation && pf_route_tok >= 64 && !drive.d.usage.empty() && !ajob &&
                     !aflipped && pending.empty() && !(peer.valid() && peer.has_pending())) {
                     if (pf_route_tok >= 256) {
                         for (float& v : drive.d.usage) v *= 0.5f;   // dampen stale prior-topic counts on cold start / major switch
+                        adapt_shift.rescale(0.5f);
                     }
                     const float pf_scale = 64.0f / (float) pf_route_tok;
                     for (size_t i = 0; i < drive.d.usage.size(); ++i) {
                         if (pf_route_cnt[i] > 0) drive.d.usage[i] += (float) pf_route_cnt[i] * pf_scale;
                     }
                     const std::vector<float> pf_snap = snapshot_usage();
+                    const float pf_mg = adapt_shift.mult_gain();
                     const int n_rounds = pf_route_tok >= 256 ? adapt_prefill_rounds : 1;
                     for (int br = 0; br < n_rounds; ++br) {
-                        if (!adapt(pf_snap)) {
+                        if (!adapt(pf_snap, pf_mg)) {
                             std::printf("ERR prefill-seeded adaptive refill failed\n");
                             return 1;
                         }
@@ -23726,6 +23740,7 @@ int main(int argc, char** argv) {
             double dt_adapt_wait = 0, dt_adapt_join = 0;   // the tier's wait before a window / join after the draft (ms, summed)
             const int64_t dt_sw0 = ajob ? a_swapped : adapt_nswaps;
             int64_t dec_windows = 0, dec_T = 0;
+            adapt_shift.begin_request();
             const int64_t decode_hits0 = drive.d.cache_hits;
             // CS-T: the RAM and file tiers of this request (the mmap source; 0 with the arena)
             const int64_t ram0 = src.ram_reads(), files0 = src.file_reads();
@@ -23990,8 +24005,9 @@ int main(int argc, char** argv) {
                     if (!drive.d.usage.empty() && o.adapt_every > 0 && (rounds % o.adapt_iv(rounds)) == 0 && pending.empty() &&
                         !exch_wait) {
                         auto usnap = snapshot_usage();
+                        const float mg = adapt_shift.mult_gain();
                         pl_adapt_done = false;
-                        pl_adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); pl_adapt_ok = adapt(u); pl_adapt_done = true; });
+                        pl_adapt_thr = std::thread([&, u = std::move(usnap), mg] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); pl_adapt_ok = adapt(u, mg); pl_adapt_done = true; });
                     }
                     return true;
                 };
@@ -25078,7 +25094,8 @@ int main(int argc, char** argv) {
                 // (--adapt-async 1: the asynchronous tier above instead, ticked before the window)
                 if (!drive.d.usage.empty() && !ajob && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
                     auto usnap = snapshot_usage();
-                    adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
+                    const float mg = adapt_shift.mult_gain();
+                    adapt_thr = std::thread([&, u = std::move(usnap), mg] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u, mg); });
                 }
                 if (!ver.commit(a + 1, err)) {
                     exit_if_gpu_fatal(err);
@@ -25430,6 +25447,12 @@ int main(int argc, char** argv) {
                 if (aov)
                     std::fprintf(stderr, "strata decode adapt overlap: %lld windows took swaps still landing, a layer waited %.2f ms in all so far\n",
                                  (long long) aov_flips, ver.ms_gate);
+                if (adapt_shift.enabled() && adapt_shift.req_rounds() > 0)
+                    std::fprintf(stderr, "strata decode adapt shift: %lld/%lld rounds in recovery (h_base %.1f%%, min h_comb %.1f%%, last mult %.2f)\n",
+                                 (long long) adapt_shift.req_shift_rounds(), (long long) adapt_shift.req_rounds(),
+                                 100.0 * (double) adapt_shift.baseline_hit(),
+                                 100.0 * (double) adapt_shift.req_min_hit(),
+                                 (double) (adapt_shift.mult_gain() > 1.0f ? adapt_shift.mult_gain() : 1.0f));
                 for (int st = 0; st < n_stages; ++st) {   // every stage's GPU profile, not only the first card's
                     const std::string pr = stage_ver(st).profile_report();
                     if (pr.empty()) continue;
