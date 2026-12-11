@@ -1489,3 +1489,85 @@ Tested 4 code patches + 1 existing upstream flag (`STRATA_PEER_HEAD_SPLIT=1`) on
     - `LONG15K_POST_VENC` (`19,329` prompt tokens, full `16,384` chunk + `2,945` chunk after `VENC`): `18,126 ms` prefill (`1,066.4 tok/s`), `44.1 tok/s` decode, **`0` file-tier blobs**, **`0` major faults**, GPU 0 `227 MiB` free (`60°C`), GPU 1 `109 MiB` free (`51°C`).
   - **Future Phase 2 note:** Warm `1080p` GPU encode spends `163.8 ms` (`46.5%` of `352.6 ms`, `60%` of GPU time) in 3-pass cuBLAS attention (`QK + softmax + PV`); a fused `sm_75` WMMA `HD=72` attention kernel would shave another `~80–100 ms` (`~350 → ~250 ms`).
   - **Passed:** CUDA `sm_75` build (`strata_vit_stream` + `strata-0227-opt-v4`), `python -m py_compile terminal/serve/server.py`, 3-image cosine parity (`0/2,272 < 0.99`), `GENI` + `4K` + live `19K` post-`VENC` stress test, `git diff --check`. **Not run:** HIP, SYCL, Metal builds (`strata_vit_stream` is CUDA-only).
+
+
+## 2026-12-08 — Zero-SSD-Wear Prompt Persistence, Stability Guardrails & Upstream `v0.2.29` Merge
+
+### 1. Instant Resume Across `llama-swap` Model Swaps (`STRATA_SPILL_ON_SHUTDOWN=1`, `9d77ab797`)
+- **Problem:** Unloading a model in `llama-swap` discarded the live KV cache, forcing a full cold re-prefill on the next turn. Writing snapshots to `/mnt/nvme` (Kingston SNVS500G QLC at 72% full) measured only **`16.4 MB/s`** sustained `O_DIRECT` write speed — too slow for clean unload timeouts and unnecessary SSD wear.
+- **Solution:** Added opt-in `STRATA_SPILL_ON_SHUTDOWN=1` in `generate.cpp` (parks the active conversation once on `QUIT` if `>= 4096` tokens) and pointed `--conversation-spill-dir` to `/dev/shm/strata-spill` (`4 GiB` cap on the 63 GiB `tmpfs` RAM disk, `--conversation-spill-persist`).
+- **Result (22,295-token `Qwen3.8-Flash` chat across full unload + reload):**
+  - Cold Turn 1: `17,840 ms` prefill (`1,249.1 tok/s`), `0 MiB` spilled while chatting.
+  - Short 26-token side prompt skipped parking (`< 4096` min tokens).
+  - Unload flushed `662.8 MiB` to `/dev/shm` in **`399.7 ms`** (**0 bytes** written to SSD).
+  - Reload + Turn 2: restored `22,295` tokens in **`441 ms`** (`389 ms` read + `52 ms` live restore); prompt step finished in **`964 ms`** (**18.5× faster** than cold prefill) with exact recall.
+
+### 2. Quality-Preserving Stability & Dispatch Tweaks (`9d77ab797`)
+- **Kept:**
+  - `STRATA_PREFILL_CPU_SHARE=0`: avoids CPU/GPU float accumulation drift (`mean KL ~0.011`) on 1K–3K prompts.
+  - `--vram-reserve-mib 600` (up from `450`): keeps `~396–506 MiB` GPU 0 headroom after CUDA graph capture to prevent NVIDIA driver paging cliffs at 128K–256K context.
+  - `STRATA_Q8_NT8=1` (`kq_dots_avx2.cpp`) and `STRATA_PLE_RAM_THP=1` (`ngram.cpp`, used on `Qwen4-Mini` where PLE locks `20.27 GiB` into 2 MiB hugepages in `12.6 s`).
+  - `STRATA_PCIE_BY_ROWS=1` (`expert_source.cpp`): picks the highest-row-count misses when PCIe offload is enabled (`+8.6%` avg in 3-prompt A/B, `40.5 → 44.0 tok/s`, lowering CPU `entries/expert` across code, prose, and structured text).
+- **Rejected:** `--prefill auto:32768 --peer-prefill-rows 163840` — 28.9K chunk buffers overflowed GPU 1's 950 MiB reserve and disabled peer prefill (`-26.3%` at 47.5K, `-13.8%` at 95K). Kept `--prefill auto:16384`.
+
+### 3. Upstream `v0.2.29` Merge (`0bbb8c1a4`, engine `0.1.77`)
+- Merged upstream `v0.2.29` (`3f72fa282`), resolved 7 conflicted files with zero duplicate fork env vars, and rebuilt both `build/strata` (`flash_next`) and `build-q4lite/strata` (`q4_lite`) on `sm_75`.
+- **Checks passed:** `suffix_drafter_test`, `nv_defaults_test`, `window_rule_test`, Python `test_qwen4_*` + `test_cache_drop` (`85 passed, 1 skipped`); live cold smoke: `Qwen4-Mini` **`136.3 tok/s`** (`stage 0.03 ms`), `Qwen3.8-Flash` **`45.5 tok/s`** (`stage 0.09 ms`).
+
+## 2026-12-10 — Turing `sm_75` FP16 Tensor-Core Prefill (`b11a0d5df`)
+
+- **Bottlenecks found with `STRATA_PREFILL_TIMING=1`:** On Turing (`sm_75`), BF16 projections (`hc read`) fell back to slow SIMT `magma_sgemmEx` (22% of prefill), QSA block scoring ran FP32 SIMT (15–20%+ at 120K–200K), and GDN recurrence ran FP32 SIMT.
+- **Implemented (opt-in, default path unchanged):**
+  - `engine/src/kernels/cuda/qsa_select.cu`: lowered `mma_f16_k16` to `2× m16n8k8` + `__floats2half2_rn` on `sm_75`, enabling **`STRATA_SELECT_F16=3`** (Ozaki 3×FP16, 22-bit mantissa) and `=1`.
+  - `engine/src/prefill/gdn_tc.cuh` + `kernels.cu`: added single-buffered `sm_75` Ozaki 3×FP16 Tensor-Core GDN scan (`62.5–63.5 KB` SMEM ≤ 64 KB Turing cap), enabling **`STRATA_GDN_TC=1`**.
+- **Measured results (2× RTX 2080 Ti, all 50%-depth needles PASS):**
+  - **`Qwen4-Mini` (Q8_0, 1M ctx, `--kv int8`):**
+    - Matched 35.7K: `4,167.6 → 5,329.3 tok/s` (**+27.9%**; `hc` `173 → 27 ms` [6.4×], `gdn_rec` `39 → 21 ms` [1.86×], `qsa_sel` `134 → 86 ms` at 212K [~1.8×]).
+    - Peak 67.6K: **`5,609.6 tok/s`** (**+34.7%**, exceeding 4-bit vLLM on 2× 2080 Ti at `5,354 tok/s`).
+    - Long 220K: **`5,355.6 tok/s`** (**+34.4%** vs `3,985.8` baseline at 244K).
+  - **`Qwen3.8-Flash` (Q8_0, dual-GPU peer):**
+    - Matched 35.7K (`BF16_TC=1 + SELECT_F16=3`): `1,313.2 → 1,644.8 tok/s` (**+25.3%**), decode `46.1 → 61.8 tok/s`.
+    - 4× 16K chunks (65K): `1,332.1 → 1,865.4 tok/s` (**+40.0%**); 76K cold prompt reached **`1,930 tok/s`**.
+    - `STRATA_GDN_TC=1` was neutral (`1,642.9 tok/s`) on `Qwen3.8-Flash` because GDN overlaps with PCIe peer streaming, so it is enabled on `Qwen4-Mini` only.
+
+## 2026-12-10 — Decode Stability, Linux `io_uring` PLE I/O & CPU Pool Fusion (`c210cb099`)
+
+- **Implemented (opt-in, bit-exact, default path unchanged):**
+  - `STRATA_IO_URING=1` (`direct_file.cpp`): raw-syscall Linux `io_uring` backend (zero extra link deps, removes 16 `pread` threads). On the real 51 GB Q8_0 PLE shard (`--direct-only --rows 8000`): **`1,163.5 → 520.0 µs/token` (2.24× faster)**, submit time **`22.41 → 0.71 ms` (31.7× lower)**, `aux_cpus` threads **`23 → 7`**.
+  - `STRATA_PLE_CACHE_OPT=1` (`ple_reader.cpp`): 3-bit Clock/frequency `RowCache` + prefill-pollution guard (bulk prompts fill cold ways only and never evict warm decode rows).
+  - `STRATA_PLE_PREFETCH_OPT=1` (`ngram.cpp`, `generate.cpp`): 32-slot prefetch window, partial-match reuse, and suffix-cache PLE prefetching.
+  - `STRATA_POOL_DEP_FUSE=1` (`pool.hpp`, `pool.cpp`): fuses blockwise L1-hot quantization into `dep_task`, halving 17-thread barriers (`96 → 48/window`) for **−3% to −5%** CPU ms/expert.
+  - Extended `STRATA_Q8_CPU_PAIR=1` (`kq_avx2.cpp`) to `nt <= 8`, and cleared `copy_used_` in `verify.cpp` `fetch_dma` once `cudaStreamQuery` completes.
+- **Config winners verified & deployed (`strata-qwen.json`):** `--ple-row-cache 8388608` (`1.36 GiB` RAM), `--pcie-frac 0` (eliminates `1.53 ms` `waitB` and DDR3/PCIe contention), plus `STRATA_SIDE_MIXER=2`, `STRATA_GU_SWIGLU=1`, `STRATA_HC_UPMIX=1`, `STRATA_L2_PF=1`, `STRATA_L2_PF_MIB=4`, `STRATA_SH_STREAM=1`, `STRATA_P2P_DECODE_SCATTER=1` (NVLink `NV2`), `STRATA_FUSE_WAIT=2`.
+- **Measured A/B & stress results:**
+  - Parity: `ple_reader_test --selftest` (default + `IO_URING=1 PLE_CACHE_OPT=1`) **OK**; `native_expert_parity --synthetic q8_0/q8_0` (`DEP_FUSE + PAIR + NT8`) **0 / 36 differ, 0 failures**.
+  - Frozen-profile A/B: `GPU-reach wait` `14.60–16.81 → 14.23–15.80 ms/win`, CPU `5.83–6.01 → 5.49–5.74 ms/exp` (−4.5% to −5.8%), NVLink `peer wait` `0.62–0.88 → 0.39–0.60 ms/win` (−35% to −50%), `code` `53.2 → 56.1–56.7 tok/s`, `prose` `58.8 → 62.5 tok/s`, `16K` `53.6 → 61.4 tok/s`.
+  - 76K cold-cliff stress test: **`50.9 / 52.5 tok/s`** PASS with `stage = 0.08 / 0.02 ms/win` (prior cliffs were `8.33–144.00 ms/win`).
+- **Rejected in the same sweep (left OFF — do NOT re-test):**
+  - `STRATA_MTP_PIPE_MINP=1` (`draft +0.6–0.9 ms` on early `min_p` stop).
+  - `STRATA_ADAPT_PREFILL_ROUNDS=4` (−3–6% hit rate from evicting decode experts for prompt boilerplate).
+  - `--adapt-swaps 96/64` (`+1.2–2.5 ms/win` `adapt_gate_wait`).
+  - `STRATA_VERIFY_DEVICE_HITS=1` (disables `ADAPT_OVERLAP`, `+7.6 ms/win`).
+  - `STRATA_Q80_ROWS1=1`, `STRATA_NO_MMVQ_ROWS2=1`, `STRATA_ATTN_DAILY=1`, `STRATA_GR_NORM_FAST=1`, `STRATA_GDN_SPLIT=1` (`+0.4–1.1 ms` slower on `sm_75`).
+  - `STRATA_Q8_ROW2=1` and `STRATA_PCIE_BALANCE=1` (neutral; DDR3-1866 already saturated).
+
+## 2026-12-10 — 145-Request Coding Session Audit & Shift-Aware Adaptive Cache (`STRATA_ADAPT_SHIFT=1`, `f3e72f5fc`)
+
+- **Real-world failure found in a 145-request (`42K → 203K` context) coding session:**
+  - PLE `stage` (`0.02 ms/win`) and KV streaming (`14.7–15.5 ms/win` GPU-reach wait, `95.2–99.4%` VRAM hits up to 203K) were completely flat — zero context cliff.
+  - However, **22 of 23 (95.7%)** live `< 22 tok/s` slowdowns (`14–21 tok/s` for 4–11 s, hit rate plunging to `31.5–39.2%`) occurred right after long, suffix-drafted `edit/write` turns (`avgT = 5.9–8.3`), and the same dip happened in reverse mid-request on `thinking → edit`.
+  - **Root cause (two bugs in the adaptive policy):**
+    1. `d.usage` added `+1.0` per token across wide `T=6–12` suffix windows while decay ran per 2 windows, inflating `edit` scores `3–4×` above `<think>`.
+    2. With `STRATA_ADAPT_CONT_KEEP=1` latching decay at `0.98` and `STRATA_ADAPT_MULT_GAIN=1.5`, stale code victims blocked new reasoning experts — leaving **57–72%** of the 48-swap primary budget idle even at `31.5%` hit rate.
+  - *(Hardware note: the session also hit Xeon E5-2696 v3 package thermal throttling during back-to-back runs — `4.86–5.20 ms/exp` cool vs `6.50–7.50 ms/exp` heat-soaked — which compounded the miss storms.)*
+- **Fix implemented & deployed (`STRATA_ADAPT_SHIFT=1` in `adapt_shift.hpp`, `generate.cpp`, `peer_experts.{hpp,cpp}`):**
+  - Token-normalized continuous-time EMA (`d^k`, weight `min(1, (1 - d^k) / (k(1 - d)))`) makes scores invariant to window width `T`.
+  - Tracks 2-round smoothed combined GPU0+GPU1 hit rate against a symmetric rolling baseline (`kBaseAlpha = 0.04`). Steady state (`drop <= 5 pp`) keeps full `0.98` decay and `1.5×` hysteresis; on a real phase shift (`5–16+ pp` drop), untouched experts decay down to `0.72/round` while active/shared experts retain full history and `mult_gain` relaxes toward `1.0` on both GPUs. A `6`-round streak cap prevents continuous thrashing on naturally lower-locality wide-`T` code edits.
+- **v1 lesson (fixed before deployment):** v1 used an asymmetric EMA (`alpha_up=0.08 / alpha_down=0.015`) that ratcheted `h_base` to `92–94%`, over-triggering recovery (`34/34` rounds) on wide-`T` code edits (`66.7 → 56.1 tok/s`). Switching to symmetric `kBaseAlpha = 0.04`, 2-round `h_short` smoothing, `kStaleFloor = 0.72`, and `kMaxShiftStreak = 6` completely fixed it.
+- **Verified v2 paired 6-turn live A/B (`edit ↔ thinking` + steady-state continuation, greedy `temp=0`, frozen profile):**
+  - `T2` wide-`T` C++ edit: `58.4 → 61.3 tok/s` (**+2.9 tok/s**, hit `49.1% → 58.2%` [**+9.1 pp**], CPU experts `22.1 → 13.1`, only `6/45` recovery rounds).
+  - `T3` `edit → thinking` switch #1: `43.9 → 45.1 tok/s`, hit `54.5% → 64.3%` (**+9.8 pp**), CPU experts `6.2 → 4.1`.
+  - `T4` steady `thinking → thinking`: hit `71.6% → 76.2%` (**+4.6 pp**), CPU experts `3.6 → 2.9` (`55.6` vs `55.0 tok/s` with Arm B +4°C warmer).
+  - `T6` `edit → thinking` switch #2: **`39.7 → 47.8 tok/s` (+20.4%)**, live min `25.9 → 29.7 tok/s`, hit `50.2% → 60.6%` (**+10.4 pp**).
+  - **Aggregate:** `51.34 → 53.01 tok/s` (**+3.25%**) despite Arm B starting 1–4°C warmer on every turn.
+- **Passed:** `adapt_shift_test` + `adapt_history_test` (`-Wall -Wextra -Werror`), CUDA `sm_75` builds (`build/strata`, `build-q4lite/strata`), paired live A/B. **Not run:** HIP, SYCL, Metal builds.
