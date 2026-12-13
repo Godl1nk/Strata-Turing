@@ -296,7 +296,8 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
 }
 
 bool NativeHead::to_host(std::string& err) {
-    if (is_split() || weights_ == nullptr || host_ != nullptr || (type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) || (type_ == 8 && std::getenv("STRATA_Q8_SM60") != nullptr)) return false;   // (repacked/split stays in VRAM)
+    if (is_split() || weights_ == nullptr || host_ != nullptr || (type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) ||
+        (type_ == 8 && (std::getenv("STRATA_Q8_SM60") != nullptr || strata::kernels::native_q8_0_inplace_enabled()))) return false;   // (repacked/split stays in VRAM)
     if (bitplane_) { strata::kernels::vhead_bitplane_destroy(bitplane_); bitplane_ = nullptr; }
     { int d = 0; cudaDeviceProp pr{}; if (cudaGetDevice(&d) != cudaSuccess || cudaGetDeviceProperties(&pr, d) != cudaSuccess || !strata::spill_allowed(strata::kSpillMetalBuild, pr.integrated != 0)) { (void) cudaGetLastError(); return false; } }   // (Q6_K / Q8_0 may be repacked in place: those stay)
     void* hp = nullptr;
@@ -316,6 +317,27 @@ bool NativeHead::to_host(std::string& err) {
     weights_ = dp;
     host_ = hp;
     return true;
+}
+
+bool NativeHead::pack_q8_inplace() {
+#if defined(STRATA_GPU_METAL)
+    return false;
+#else
+    static const bool allow = [] {
+        const char* v = std::getenv("STRATA_Q8_INPLACE_HEAD");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    if (!allow || !strata::kernels::native_q8_0_inplace_enabled()) return false;
+    if (type_ != 8 || weights_ == nullptr || host_ != nullptr || is_split() || bitplane_ != nullptr) return false;
+    int prev = -1;
+    if (device_ >= 0) {
+        (void) cudaGetDevice(&prev);
+        if (prev != device_) (void) cudaSetDevice(device_);
+    }
+    const bool ok = strata::kernels::native_q8_0_inplace_pack(weights_, n_in_, n_out_, "output head");
+    if (device_ >= 0 && prev >= 0 && prev != device_) (void) cudaSetDevice(prev);
+    return ok;
+#endif
 }
 
 bool NativeHead::run(const float* mixed, float* logits, void* stream, std::string& err) const {

@@ -14669,6 +14669,8 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        // STRATA_Q8_INPLACE=1 (+0 MiB VRAM): repack Q8_0 output head in-place now that all drafter startup gathers finished.
+        if (!prefill_head_alias_bound) (last_st ? &last_st->head : &native_head)->pack_q8_inplace();
         // each stage's verifier gets its stage's slot sessions
         if (o.batch > 0) {
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
@@ -16480,9 +16482,11 @@ int main(int argc, char** argv) {
             return adapt_shift.step(drive.d.usage, heat, adapt_history.decay(), gpu_hits, routed);
         };
         // the VRAM tier follows the conversation (the same rule as the speculative loop below)
-        auto adapt = [&](const std::vector<float>& usage_snap, float mult_gain_override = -1.0f) -> bool {
+        auto adapt = [&](const std::vector<float>& usage_snap, float mult_gain_override = -1.0f,
+                         int swap_limit_override = 0) -> bool {
             if (!pending.empty() || (peer.resident_complement() && peer.has_pending())) return true;
-            if (remote_opt && !remote_opt->adapt(usage_snap, host_res, pending, o.adapt_swaps, *srcp)) return false;
+            const int swap_cap = swap_limit_override > 0 ? swap_limit_override : o.adapt_swaps;
+            if (remote_opt && !remote_opt->adapt(usage_snap, host_res, pending, swap_cap, *srcp)) return false;
             struct Swap { float gain; int32_t layer, in, out; };
             std::vector<Swap> swaps;
             std::vector<std::pair<float, int32_t>> cand, vict;
@@ -16514,7 +16518,7 @@ int main(int argc, char** argv) {
                 }
             }
             std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
-            if ((int) swaps.size() > o.adapt_swaps) swaps.resize((size_t) o.adapt_swaps);
+            if ((int) swaps.size() > swap_cap) swaps.resize((size_t) swap_cap);
             if (aov) {   // 0.1.43: the copies go in layer order and each layer's landing is told to the verify window
                 std::stable_sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.layer < b.layer; });
                 agate.landed.store(-1, std::memory_order_release);
@@ -16691,8 +16695,9 @@ int main(int argc, char** argv) {
                 if (peer.resident_complement())
                     for (const Swap& s : swaps) r0[(size_t) s.layer * g.n_expert + s.out] = 0;
                 std::string perr;
-                if (!peer.adapt(usage_snap.data(), r0.data(),
-                                o.peer_adapt_swaps >= 0 ? o.peer_adapt_swaps : o.adapt_swaps, perr,
+                const int peer_base = o.peer_adapt_swaps >= 0 ? o.peer_adapt_swaps : o.adapt_swaps;
+                const int peer_cap = swap_limit_override > 0 ? std::min(swap_limit_override, peer_base) : peer_base;
+                if (!peer.adapt(usage_snap.data(), r0.data(), peer_cap, perr,
                                 adapt_prior.empty() ? nullptr : adapt_prior.data(), stream_d2h,
                                 mult_gain_override)) {
                     std::fprintf(stderr, "strata serve: %s\n", perr.c_str());
@@ -17144,15 +17149,21 @@ int main(int argc, char** argv) {
         auto save_profile = [&](const char* why) {
             if (heat.empty()) return;
             std::vector<uint8_t> resident(host_res.size(), 0);
-            for (size_t i = 0; i < host_res.size(); ++i) resident[i] = host_res[i] >= 0;
-            if (peer.valid()) {
-                for (int64_t l = 0; l < g.n_layers; ++l)
-                    for (int64_t e = 0; e < g.n_expert; ++e)
-                        if (peer.has(l, e)) resident[(size_t) l * (size_t) g.n_expert + (size_t) e] = 1;
+            static const bool rank_heat_first = [] {
+                const char* value = std::getenv("STRATA_PROFILE_RANK_HEAT");
+                return value != nullptr && std::atoi(value) == 1;
+            }();
+            if (!rank_heat_first) {
+                for (size_t i = 0; i < host_res.size(); ++i) resident[i] = host_res[i] >= 0;
+                if (peer.valid()) {
+                    for (int64_t l = 0; l < g.n_layers; ++l)
+                        for (int64_t e = 0; e < g.n_expert; ++e)
+                            if (peer.has(l, e)) resident[(size_t) l * (size_t) g.n_expert + (size_t) e] = 1;
+                }
+                for (const auto& p : pending) resident[(size_t) p.first] = 1;
+                if (astate == AState::SwapIn)   // --adapt-async: the same for a round past its step 2
+                    for (const ASwap& w : aswaps) resident[(size_t) w.layer * g.n_expert + w.in] = 1;
             }
-            for (const auto& p : pending) resident[(size_t) p.first] = 1;
-            if (astate == AState::SwapIn)   // --adapt-async: the same for a round past its step 2
-                for (const ASwap& w : aswaps) resident[(size_t) w.layer * g.n_expert + w.in] = 1;
             std::string e;
             const auto ranked = strata::core::rank_learned_profile(g.n_layers, g.n_expert, resident, heat,
                                                                    profile_loaded);
@@ -25654,6 +25665,39 @@ int main(int argc, char** argv) {
                         (long long) req_offload, chain_txt, (long long) req_chunk,
                         (long long) (sp.chain_experts_streamed() - streamed0));
             std::fflush(stdout);
+            // STRATA_ADAPT_BETWEEN_REQUESTS=<N> (opt-in, default 0): in a true idle gap with no queued command,
+            // run one bounded adaptive refill off the critical path (covers primary + peer GPU 1).
+            static const int between_requests_swaps = [] {
+                const char* value = std::getenv("STRATA_ADAPT_BETWEEN_REQUESTS");
+                return value != nullptr ? std::clamp(std::atoi(value), 0, 128) : 0;
+            }();
+            if (between_requests_swaps > 0 && !ajob && !remote_opt && o.batch == 0 &&
+                admit_slot < 0 && !drive.d.usage.empty() && !stop_req.load() && !cancelled &&
+                produced_n >= 32 && std::strcmp(finish, "hold") != 0) {
+                bool idle = false;
+                {
+                    std::lock_guard<std::mutex> lock(in_mu);
+                    idle = in_lines.empty() && !in_eof;
+                }
+                if (idle) {
+                    const auto start = Clock::now();
+                    apply_pending(true);
+                    const int64_t before = adapt_nswaps;
+                    const int64_t pbefore = peer.valid() ? peer.swaps() : 0;
+                    if (!adapt(drive.d.usage, -1.0f, between_requests_swaps)) {
+                        std::fprintf(stderr, "strata serve: between-request expert refill failed\n");
+                        return 1;
+                    }
+                    apply_pending(true);
+                    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+                    const int64_t pri_n = adapt_nswaps - before;
+                    const int64_t peer_n = peer.valid() ? (peer.swaps() - pbefore) : 0;
+                    if (pri_n > 0 || peer_n > 0) {
+                        std::fprintf(stderr, "strata serve: between-request expert refill: %lld primary + %lld peer swaps, %.1f ms\n",
+                                     (long long) pri_n, (long long) peer_n, ms);
+                    }
+                }
+            }
             if (rolling_sfx != nullptr && !sfx.history().empty()) {
                 // STRATA_SUFFIX_DELTA=1 (opt-in): commit only the new delta (+ 3-token trigram overlap) on resumed
                 // continuations so repeated 30K prefixes do not churn the rolling 262K suffix ring.
@@ -26691,6 +26735,7 @@ int main(int argc, char** argv) {
             use_df2 = false;
         }
         if (use_df2) df2.set_max_drafts((o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1);   // the widest window - 1: the head and the walk run for that many rows
+        native_head.pack_q8_inplace();
         int ubtree_mode = 0;
 #if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
         {

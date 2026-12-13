@@ -300,4 +300,6 @@ void NativeEmbed::gather_one(int64_t token, float* out, void* stream) const {
     strata::kernels::iq_dequant_f32(type_, (const uint8_t*) dev_ + (size_t) token * row_, n_embd_, out, stream);
 }
 
+bool NativeHead::pack_q8_inplace() { return false; }
+
 }  // namespace strata::core

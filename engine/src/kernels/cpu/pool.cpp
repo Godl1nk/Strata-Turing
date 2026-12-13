@@ -1509,12 +1509,23 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
     }
 }
 
-// BW-G: task i of a mode-7 batch (see DepExpert in pool.hpp): i < nb * k_gu = gate/up rows, then down rows.
+// BW-G: task i of a mode-7 batch (see DepExpert in pool.hpp):
+//   [0, dep_n_act_)       = parallel token activation quant (STRATA_DEP_PAR_ACTQ=1),
+//   [dep_n_act_, +ngu)    = gate/up rows (+ optional blockwise h-quant under STRATA_POOL_DEP_FUSE=1),
+//   [dep_n_act_ + ngu,..) = down rows.
 void ExpertPool::dep_task(int i) {
     const NativeFmt& f = *nfmt_;
+    if (i < dep_n_act_) {
+        native_quant_act(f, dep_pre_act_->x[i], dep_pre_act_->dst[i]);
+        dep_act_done_.fetch_add(1, std::memory_order_release);
+        return;
+    }
+    i -= dep_n_act_;
     const int ngu = dep_nb_ * dep_k_gu_;
     if (i < ngu) {
-        const int e = i / dep_k_gu_, p = i % dep_k_gu_;
+        if (dep_n_act_ > 0)
+            while (dep_act_done_.load(std::memory_order_acquire) < dep_n_act_) strata_cpu_pause();
+        const int e = dep_ord_[i / dep_k_gu_], p = i % dep_k_gu_;
         int r0, r1;
         if (dep_fuse_) {
             const int nb_ff = (int) (f.n_ff / 32);
@@ -1543,7 +1554,7 @@ void ExpertPool::dep_task(int i) {
         return;
     }
     const int j = i - ngu;
-    const int e = j / dep_k_dn_, p = j % dep_k_dn_;
+    const int e = dep_ord_[j / dep_k_dn_], p = j % dep_k_dn_;
     DepExpert& d = dep_[(size_t) e];
     while (d.gu_left.load(std::memory_order_acquire) > 0) strata_cpu_pause();   // this expert's gate/up tasks all claimed earlier: one of them is running
     SplitBufMulti& sb = split_multi_[(size_t) e];
@@ -1671,6 +1682,11 @@ void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
 }
 
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, NativeArithmetic arithmetic) {
+    run_split_multi_native(f, jobs, n, arithmetic, nullptr);
+}
+
+void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, NativeArithmetic arithmetic,
+                                        const SplitPreAct* pre_act) {
     if (n <= 0) return;
     static const bool fuse_qh = [] {
         const char* v = std::getenv("STRATA_POOL_FUSE_QH");
@@ -1680,10 +1696,19 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         const char* v = std::getenv("STRATA_POOL_DEP_FUSE");
         return v != nullptr && v[0] == '1';
     }();
+    static const bool par_actq_env = [] {
+        const char* v = std::getenv("STRATA_DEP_PAR_ACTQ");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    static const bool lpt_env = [] {
+        const char* v = std::getenv("STRATA_POOL_LPT");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
     const auto t0 = std::chrono::steady_clock::now();
     // more distinct experts than buffers: run them in batches
     for (int b0 = 0; b0 < n; b0 += kMaxSplitMulti) {
         const int nb = (std::min)(kMaxSplitMulti, n - b0);
+        const SplitPreAct* bpre = (b0 == 0) ? pre_act : nullptr;
         mjobs_ = jobs + b0;
         nfmt_ = &f;
         narithmetic_ = arithmetic;
@@ -1692,6 +1717,18 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         const bool do_fuse = fuse_qh && !do_dep_fuse && blockable;
         if (dep_on_ && !do_fuse && !static_slices_ && numa_n_ == 0 && n_ > 1 && !q2_native_kernels(f.gu_type) && !q2_native_kernels(f.d_type)) {
             // BW-G (STRATA_POOL_DEP=1): the whole layer call as one batch, no barrier between the phases (DepExpert, pool.hpp)
+            const bool do_par_act = par_actq_env && bpre != nullptr && bpre->n_toks >= 2;
+            if (do_par_act) {
+                dep_pre_act_ = bpre;
+                dep_n_act_ = bpre->n_toks;
+                dep_act_done_.store(0, std::memory_order_relaxed);
+            } else {
+                dep_pre_act_ = nullptr;
+                dep_n_act_ = 0;
+                if (bpre != nullptr) {
+                    for (int t = 0; t < bpre->n_toks; ++t) native_quant_act(f, bpre->x[t], bpre->dst[t]);
+                }
+            }
             const int per_phase = phase_tasks((int64_t) nb * f.n_ff);
             dep_fuse_ = do_dep_fuse;
             dep_nb_ = nb;
@@ -1699,15 +1736,25 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
             dep_k_gu_ = (std::max)(1, (std::min)(max_gu, (per_phase + nb - 1) / nb));
             dep_k_dn_ = (std::max)(1, (std::min)((int) f.n_embd, (phase_tasks((int64_t) nb * f.n_embd) + nb - 1) / nb));
             for (int e = 0; e < nb; ++e) {
+                dep_ord_[e] = e;
                 dep_[(size_t) e].gu_left.store(dep_k_gu_, std::memory_order_relaxed);
                 dep_[(size_t) e].quant.store(0, std::memory_order_relaxed);
             }
+            if (lpt_env && nb > 1) {
+                // Longest Processing Time first: dispatch heavier multi-token experts before nt=1 tail experts.
+                std::stable_sort(dep_ord_, dep_ord_ + nb, [&](int a, int b) { return mjobs_[a].nt > mjobs_[b].nt; });
+            }
             const auto a = std::chrono::steady_clock::now();
-            run_phase(7, nb * (dep_k_gu_ + dep_k_dn_));
+            run_phase(7, dep_n_act_ + nb * (dep_k_gu_ + dep_k_dn_));
+            dep_n_act_ = 0;
+            dep_pre_act_ = nullptr;
             const auto b = std::chrono::steady_clock::now();
             ms_multi_gu += std::chrono::duration<double, std::milli>(b - a).count();
             if (diag_pool_on()) ++dg_batches_;
             continue;
+        }
+        if (bpre != nullptr) {
+            for (int t = 0; t < bpre->n_toks; ++t) native_quant_act(f, bpre->x[t], bpre->dst[t]);
         }
         const auto a = std::chrono::steady_clock::now();
         if (do_fuse) {

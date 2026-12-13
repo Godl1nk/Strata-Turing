@@ -2770,6 +2770,7 @@ int q8_inplace_min_out() {
 }
 #if !defined(__HIPCC__)
 #include "q8_sm60.cuh"
+#include "q8_sm86_fast.cuh"
 #endif
 
 // ============================ STRATA_Q8_PACKED=1: the packed Q8_0 decode layout (opt-in) ============================
@@ -2885,14 +2886,25 @@ bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
             validate_pointer(x_q8_1);
             validate_pointer(y);
             validate_stream(stream);
-            // (the kernel takes at most q8sm60::MAX_COLS columns; a 9..16-row window is run in passes, each column bitwise
-            // the one-column result, as native_mmvq does for more than MAX_NCOLS)
-            bool all = true;
-            for (int j = 0; all && j < ncols; j += q8sm60::MAX_COLS) {
-                const int nj = ncols - j < q8sm60::MAX_COLS ? ncols - j : q8sm60::MAX_COLS;
-                all = q8sm60::launch(found->second.qs, found->second.d,
-                                     static_cast<const Q81Block*>(x_q8_1) + std::size_t(j) * std::size_t(n_in / Q8K),
-                                     y + std::size_t(j) * std::size_t(n_out), n_in, n_out, nj, static_cast<cudaStream_t>(stream));
+            // Opt-in STRATA_Q8_FAST=1 (coalesced subwarp + SM75/SM80+ INT8 TC), then fallback to q8sm60.
+            bool all = (ncols >= 1 && ncols <= 16) &&
+                       q8sm86_fast::launch(found->second.qs, found->second.d,
+                                           static_cast<const Q81Block*>(x_q8_1), y, n_in, n_out, ncols,
+                                           static_cast<cudaStream_t>(stream));
+            if (!all) {
+                // (the kernel takes at most q8sm60::MAX_COLS columns; a 9..16-row window is run in passes, each column bitwise
+                // the one-column result, as native_mmvq does for more than MAX_NCOLS)
+                all = true;
+                for (int j = 0; all && j < ncols; j += q8sm60::MAX_COLS) {
+                    const int nj = ncols - j < q8sm60::MAX_COLS ? ncols - j : q8sm60::MAX_COLS;
+                    all = q8sm86_fast::launch(found->second.qs, found->second.d,
+                                              static_cast<const Q81Block*>(x_q8_1) + std::size_t(j) * std::size_t(n_in / Q8K),
+                                              y + std::size_t(j) * std::size_t(n_out), n_in, n_out, nj,
+                                              static_cast<cudaStream_t>(stream)) ||
+                          q8sm60::launch(found->second.qs, found->second.d,
+                                         static_cast<const Q81Block*>(x_q8_1) + std::size_t(j) * std::size_t(n_in / Q8K),
+                                         y + std::size_t(j) * std::size_t(n_out), n_in, n_out, nj, static_cast<cudaStream_t>(stream));
+                }
             }
             if (all) {
                 launch_check();
@@ -3251,6 +3263,37 @@ bool native_q8_0_sm60_pack_in_place(void* weights, int n_in, int n_out, const ch
     native_q8_0_packed_register(weights, weights, n_in, n_out);
     q8_sm60_owned()[weights] = nullptr;
     return true;   // the caller says what it packed
+#endif
+}
+
+bool native_q8_0_inplace_pack(void* weights, int n_in, int n_out, const char* what) {
+#if defined(__HIPCC__)
+    (void) weights; (void) n_in; (void) n_out; (void) what;
+    return false;
+#else
+    if (!q8_inplace_on() || !weights || !native_q8_0_inplace_eligible(n_in, n_out)) return false;
+    if (q8_packed_registry().count(weights)) return true;
+    if (reinterpret_cast<std::uintptr_t>(weights) % 16 != 0) return false;
+    const std::size_t bytes = std::size_t(n_in / 32) * std::size_t(n_out) * 34;
+    std::vector<uint8_t> blocks(bytes), planes(bytes);
+    if (cudaMemcpy(blocks.data(), weights, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        cudaGetLastError();
+        std::fprintf(stderr, "strata q8 inplace: reading %s failed; keeping GGUF layout\n", what);
+        return false;
+    }
+    native_q8_0_pack_host(blocks.data(), planes.data(), n_in, n_out);
+    if (cudaMemcpy(weights, planes.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+        cudaGetLastError();
+        (void) cudaMemcpy(weights, blocks.data(), bytes, cudaMemcpyHostToDevice);
+        cudaGetLastError();
+        std::fprintf(stderr, "strata q8 inplace: writing packed %s failed; restored GGUF layout\n", what);
+        return false;
+    }
+    native_q8_0_packed_register(weights, weights, n_in, n_out);
+    q8_sm60_owned()[weights] = nullptr;
+    std::fprintf(stderr, "strata q8 inplace: packed %s in-place (%d x %d, %.1f MiB, +0.0 MiB VRAM)\n",
+                 what, n_out, n_in, double(bytes) / 1048576.0);
+    return true;
 #endif
 }
 

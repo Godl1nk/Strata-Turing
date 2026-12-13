@@ -154,6 +154,7 @@ namespace strata::kernels { bool native_q8_0_sm60_pack_quiet(void const* p0, int
 namespace strata::kernels { bool native_q8_0_sm60_pack_in_place(void* p0, int p1, int p2, char const* p3) { return false; } }
 namespace strata::kernels { bool native_q8_0_inplace_enabled() { return false; } }
 namespace strata::kernels { bool native_q8_0_inplace_eligible(int, int) { return false; } }
+namespace strata::kernels { bool native_q8_0_inplace_pack(void*, int, int, const char*) { return false; } }
 namespace strata::kernels { bool native_q8_0_packed_lookup(const void*, const int8_t*&, const void*&) { return false; } }
 // STRATA_SELECT_LONG (verify.cpp's long-context decode select): CUDA only; never reached on Metal (no scratch asked for)
 namespace strata::kernels { long long qsa_topk_multi_scratch_ints(long long p0) { return 0; } }

@@ -247,9 +247,17 @@ public:
     /// Plan v0.3 P6: `run_split` for multi-token jobs (at most `kMaxSplitMulti`); the rows of each expert are
     /// read once for all of its tokens.
     void run_split_multi(ExpertJobMulti* jobs, int n);
+    /// Parallel token activation descriptors for STRATA_DEP_PAR_ACTQ=1 (opt-in).
+    struct SplitPreAct {
+        int n_toks = 0;
+        const float* const* x = nullptr;
+        void* const* dst = nullptr;
+    };
     /// Plan v0.3 P6: the same for a native pack's layer (ggml-cpu arithmetic, `nact` activations).
     void run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n,
                                 NativeArithmetic arithmetic = NativeArithmetic::Default);
+    void run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n,
+                                NativeArithmetic arithmetic, const SplitPreAct* pre_act);
     static constexpr int kMaxSplitMulti = 96;
     /// STRATA_L3_PF / STRATA_POOL_STATIC (opt-in): the native row phases (modes 5/6) give worker j the rows
     /// [per*j/n, per*(j+1)/n) of every expert of the phase and the host none, so the rows a worker computes are the
@@ -457,6 +465,10 @@ private:
     bool dep_on_ = true;                 // STRATA_POOL_DEP, read once in the constructor
     bool dep_fuse_ = false;              // STRATA_POOL_DEP_FUSE: fuse blockwise quant into dep_task gate/up slices
     int dep_nb_ = 0, dep_k_gu_ = 1, dep_k_dn_ = 1;   // the current batch: experts, gate/up tasks per expert, down tasks per expert
+    int dep_ord_[kMaxSplitMulti]{};      // STRATA_POOL_LPT=1 (opt-in): expert dispatch order (descending by nt)
+    int dep_n_act_ = 0;                  // STRATA_DEP_PAR_ACTQ=1 (opt-in): parallel token quant_act tasks at head of mode-7 batch
+    const SplitPreAct* dep_pre_act_ = nullptr;
+    alignas(64) std::atomic<int> dep_act_done_{0};
     void dep_task(int i);
     // Diagnostic (STRATA_DIAG_POOL=1, a measuring build only): where the time of run_split_multi_native goes.
     struct alignas(64) DiagW {

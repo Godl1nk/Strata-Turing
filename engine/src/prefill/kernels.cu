@@ -199,6 +199,47 @@ __global__ void gr_mix_r_kernel(const float* __restrict__ R, const float* __rest
     }
     if (mixed_h) mixed_h[i] = hf(s);
 }
+// Opt-in STRATA_PF_VEC_MIX=1: vectorized float4 path (N multiple of 4): 4x fewer global loads/stores,
+// bit-identical per-element arithmetic (x = R * rs * w; s = fmaf(x, sigm(g), s); s /= HC).
+__global__ void gr_mix_r_vec4_kernel(const float* __restrict__ R, const float* __restrict__ rs, const float* __restrict__ w,
+                                     const float* __restrict__ g, float* __restrict__ mixed, uint16_t* __restrict__ mixed16,
+                                     int64_t T, uint16_t* __restrict__ mixed_h, uint16_t* __restrict__ mixed16_lo) {
+    const int64_t i4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t n4 = (T * N) >> 2;
+    if (i4 >= n4) return;
+    const int64_t i = i4 << 2;
+    const int64_t t = i / N, d = i % N;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        const int64_t j = t * D + c * N + d;
+        const float rsc = rs[t * HC + c];
+        const float4 rv = *reinterpret_cast<const float4*>(R + j);
+        const float4 wv = *reinterpret_cast<const float4*>(w + c * N + d);
+        const float4 gv = *reinterpret_cast<const float4*>(g + j);
+        s0 = fmaf(rv.x * rsc * wv.x, sigm(gv.x), s0);
+        s1 = fmaf(rv.y * rsc * wv.y, sigm(gv.y), s1);
+        s2 = fmaf(rv.z * rsc * wv.z, sigm(gv.z), s2);
+        s3 = fmaf(rv.w * rsc * wv.w, sigm(gv.w), s3);
+    }
+    s0 /= (float) HC; s1 /= (float) HC; s2 /= (float) HC; s3 /= (float) HC;
+    if (mixed) *reinterpret_cast<float4*>(mixed + i) = make_float4(s0, s1, s2, s3);
+    if (mixed16) {
+        const uint16_t h0 = act16(s0), h1 = act16(s1), h2 = act16(s2), h3 = act16(s3);
+        *reinterpret_cast<uint2*>(mixed16 + i) =
+            make_uint2((uint32_t) h0 | ((uint32_t) h1 << 16), (uint32_t) h2 | ((uint32_t) h3 << 16));
+        if (mixed16_lo) {
+            const uint16_t l0 = bf_lo(s0, h0), l1 = bf_lo(s1, h1), l2 = bf_lo(s2, h2), l3 = bf_lo(s3, h3);
+            *reinterpret_cast<uint2*>(mixed16_lo + i) =
+                make_uint2((uint32_t) l0 | ((uint32_t) l1 << 16), (uint32_t) l2 | ((uint32_t) l3 << 16));
+        }
+    }
+    if (mixed_h) {
+        const uint16_t f0 = hf(s0), f1 = hf(s1), f2 = hf(s2), f3 = hf(s3);
+        *reinterpret_cast<uint2*>(mixed_h + i) =
+            make_uint2((uint32_t) f0 | ((uint32_t) f1 << 16), (uint32_t) f2 | ((uint32_t) f3 << 16));
+    }
+}
 // F-2: gr_write_kernel for one row (t, c), then gr_norm_rs_kernel's reduction over it with the next half's norm
 // weights - the same thread-to-element mapping (256 threads, stride 256) and block_sum, so rs and the BF16 image are
 // the same bits, and R is not read back
@@ -3606,6 +3647,20 @@ void gr_norm_rs(const float* R, const float* w_norm, float eps, float* rs, uint1
 }
 void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float* gated, float* mixed, uint16_t* mixed16,
               int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
+    static const bool vec_mix = [] {
+        const char* v = std::getenv("STRATA_PF_VEC_MIX");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    if (vec_mix && (N & 3) == 0 &&
+        ((reinterpret_cast<uintptr_t>(R) | reinterpret_cast<uintptr_t>(w_norm) |
+          reinterpret_cast<uintptr_t>(gated) | reinterpret_cast<uintptr_t>(mixed)) & 15u) == 0 &&
+        ((reinterpret_cast<uintptr_t>(mixed16) | reinterpret_cast<uintptr_t>(mixed_h) |
+          reinterpret_cast<uintptr_t>(mixed16_lo)) & 7u) == 0) {
+        gr_mix_r_vec4_kernel<<<blocks_for((T * N) >> 2), 256, 0, (cudaStream_t) stream>>>(
+            R, rs, w_norm, gated, mixed, mixed16, T, mixed_h, mixed16_lo);
+        check("gr_mix_r_vec4");
+        return;
+    }
     gr_mix_r_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(R, rs, w_norm, gated, mixed, mixed16, T,
                                                                           mixed_h, mixed16_lo);
     check("gr_mix_r");

@@ -9,6 +9,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -47,11 +48,13 @@ int main(int argc, char** argv) {
     std::vector<int> cols = {1, 2, 3, 4, 6};
     int iters = 50;
     double bw = 0;
+    bool check = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--cols" && i + 1 < argc) cols = ints(argv[++i]);
         else if (a == "--iters" && i + 1 < argc) iters = std::atoi(argv[++i]);
         else if (a == "--bw" && i + 1 < argc) bw = std::atof(argv[++i]);
+        else if (a == "--check") check = true;
     }
     cudaDeviceProp prop;
     ck(cudaGetDeviceProperties(&prop, 0), "props");
@@ -85,10 +88,48 @@ int main(int argc, char** argv) {
         cudaEvent_t e0, e1;
         cudaEventCreate(&e0);
         cudaEventCreate(&e1);
-        std::printf("\n%s: %.2f MB, %d copies\n", s.what, bytes / 1e6, copies);
-        for (int c : cols) {
+        const bool do_inplace = K::native_q8_0_inplace_enabled() && K::native_q8_0_inplace_eligible(s.n_in, s.n_out);
+        std::vector<std::vector<float>> ref_out;
+        if (check && do_inplace) {
+            ref_out.resize(cols.size());
+            for (size_t ci = 0; ci < cols.size(); ++ci) {
+                const int c = cols[ci];
+                K::native_quantize_q8_1(x, xq, s.n_in, c, st);
+                K::native_mmvq(8, w[0], xq, y, s.n_in, s.n_out, c, st);
+                ck(cudaStreamSynchronize(st), "ref sync");
+                ref_out[ci].resize((size_t) s.n_out * c);
+                ck(cudaMemcpy(ref_out[ci].data(), y, ref_out[ci].size() * 4, cudaMemcpyDeviceToHost), "ref d2h");
+            }
+        }
+        bool packed_ok = false;
+        if (do_inplace) {
+            packed_ok = true;
+            for (auto p : w) packed_ok = K::native_q8_0_inplace_pack(p, s.n_in, s.n_out, s.what) && packed_ok;
+        }
+        std::printf("\n%s: %.2f MB, %d copies%s\n", s.what, bytes / 1e6, copies, packed_ok ? " [inplace]" : "");
+        for (size_t ci = 0; ci < cols.size(); ++ci) {
+            const int c = cols[ci];
             K::native_quantize_q8_1(x, xq, s.n_in, c, st);
             for (int i = 0; i < 3; ++i) K::native_mmvq(8, w[i % copies], xq, y, s.n_in, s.n_out, c, st);
+            if (check && packed_ok) {
+                K::native_mmvq(8, w[0], xq, y, s.n_in, s.n_out, c, st);
+                ck(cudaStreamSynchronize(st), "chk sync");
+                std::vector<float> got((size_t) s.n_out * c);
+                ck(cudaMemcpy(got.data(), y, got.size() * 4, cudaMemcpyDeviceToHost), "chk d2h");
+                double max_abs = 0.0, sum_sq = 0.0, ref_sq = 0.0;
+                for (size_t k = 0; k < got.size(); ++k) {
+                    const double d = double(got[k]) - double(ref_out[ci][k]);
+                    max_abs = std::max(max_abs, std::fabs(d));
+                    sum_sq += d * d;
+                    ref_sq += double(ref_out[ci][k]) * double(ref_out[ci][k]);
+                }
+                const double rel_rms = ref_sq > 0.0 ? std::sqrt(sum_sq / ref_sq) : std::sqrt(sum_sq);
+                std::printf("    parity %d cols: max_abs=%.3e rel_rms=%.3e\n", c, max_abs, rel_rms);
+                if (rel_rms > 1e-4 || !std::isfinite(rel_rms)) {
+                    std::fprintf(stderr, "PARITY FAIL on %s cols=%d\n", s.what, c);
+                    return 2;
+                }
+            }
             cudaEventRecord(e0, st);
             for (int i = 0; i < iters; ++i) K::native_mmvq(8, w[i % copies], xq, y, s.n_in, s.n_out, c, st);
             cudaEventRecord(e1, st);
@@ -99,7 +140,10 @@ int main(int argc, char** argv) {
             std::printf("  %d col%s: %8.1f us  %7.1f GB/s%s\n", c, c == 1 ? " " : "s", us, gbs,
                         bw > 0 ? (" = " + std::to_string((int) (100 * gbs / bw + 0.5)) + "% of bw").c_str() : "");
         }
-        for (auto p : w) cudaFree(p);
+        for (auto p : w) {
+            K::native_q8_0_sm60_release(p);
+            cudaFree(p);
+        }
         cudaFree(x);
         cudaFree(xq);
         cudaFree(y);

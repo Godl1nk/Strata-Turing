@@ -28,6 +28,8 @@ public:
     /// Moves the loaded weights from VRAM to mapped pinned host memory (a card too short for it: every logits row then reads them over PCIe).  False: not loaded, already
     /// on the host, or a repacked layout that stays in VRAM.
     bool to_host(std::string& err);
+    /// Repack Q8_0 output head in-place (+0 MiB VRAM) after MTP/DFlash2 startup gathers finish (STRATA_Q8_INPLACE=1).
+    bool pack_q8_inplace();
     bool on_host() const { return host_ != nullptr; }
     bool run(const float* mixed, float* logits, void* stream, std::string& err) const;
     uint64_t weight_bytes() const { return bytes_; }
