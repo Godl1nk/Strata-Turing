@@ -1,8 +1,8 @@
-> **Strata Turing Fork — Dual RTX 2080 Ti 22 GB (`sm_75`) · Based on Strata v0.2.31 (engine `0.1.80`)**
+> **Strata Turing Fork — Dual RTX 2080 Ti 22 GB (`sm_75`) · Based on Strata v0.2.32 (engine `0.1.81`)**
 >
 > **Credits:** All credit for Strata goes to the original author ([Niko1221/Strata](https://github.com/Niko1221/Strata)) and upstream contributors. The Turing and dual-2080 Ti optimizations in this fork were built with AI coding assistants (**Astra**, **Neon**, and **Opus**) — I set the direction and goals, ran the tests, and validated everything on my own hardware.
 >
-> **Opt-in by design:** Every addition here sits behind an environment variable or flag. Leave them unset and Strata behaves identically to upstream `v0.2.31`.
+> **Opt-in by design:** Every addition here sits behind an environment variable or flag. Leave them unset and Strata behaves identically to upstream `v0.2.32`.
 >
 > Full benchmarks, config, and flag guide: **[docs/DUAL_2080TI_Q8_BENCHMARKS.md](docs/DUAL_2080TI_Q8_BENCHMARKS.md)** · Experiment log (including rejected ideas): **[TO_TEST.md](TO_TEST.md)**
 
@@ -159,7 +159,7 @@ Not sure what fits? [Choose a model for your computer](docs/MODELS.md#pick-by-me
 Install the app, choose a model, and start chatting. There is one installer for each system. On first start the app
 downloads the engine for your graphics card. [Help with the installer](docs/INSTALL.md#the-app).
 
-<sub>Files: `Strata-0.2.31-windows-x64-setup.exe` · `Strata-0.2.31-linux-x86_64.AppImage` · `Strata-0.2.31-macos-arm64.dmg`</sub>
+<sub>Files: `Strata-0.2.32-windows-x64-setup.exe` · `Strata-0.2.32-linux-x86_64.AppImage` · `Strata-0.2.32-macos-arm64.dmg`</sub>
 
 <p align="center">
   <img src="docs/media/app-chat.png" width="900" alt="Strata desktop app with a chat and live code preview side by side">
