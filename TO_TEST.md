@@ -1571,3 +1571,51 @@ Tested 4 code patches + 1 existing upstream flag (`STRATA_PEER_HEAD_SPLIT=1`) on
   - `T6` `edit → thinking` switch #2: **`39.7 → 47.8 tok/s` (+20.4%)**, live min `25.9 → 29.7 tok/s`, hit `50.2% → 60.6%` (**+10.4 pp**).
   - **Aggregate:** `51.34 → 53.01 tok/s` (**+3.25%**) despite Arm B starting 1–4°C warmer on every turn.
 - **Passed:** `adapt_shift_test` + `adapt_history_test` (`-Wall -Wextra -Werror`), CUDA `sm_75` builds (`build/strata`, `build-q4lite/strata`), paired live A/B. **Not run:** HIP, SYCL, Metal builds.
+
+## 2026-12-17 — Upstream `v0.2.33` (`0.1.83`) + `NEW-IDEA.md` Lossless Audit (`#2`, `#3`, `#5`) on `turing-unlock`
+
+- **Hardware / baseline state:** 2× RTX 2080 Ti 22 GB (`sm_75`, NVLink NV2) with `turing-unlock` active (`83 / 77 TFLOPS` FP16 GEMM) + E5-2696 v3 Haswell-EP turbo unlock restored (`dis_ucode_ldr`, `3.3 GHz` all-core AVX2+FMA).
+- **`#2` (`STRATA_PF_FUSED=1 STRATA_PF_FUSED_SM75=1 STRATA_PF_FUSED_Q8GU=1`) — ALREADY ACTIVE BY DEFAULT (no-op):**
+  - `engine/include/strata/prefill/own_only_switches.hpp` already sets all three switches on CUDA `STRATA_PF_OWN_ONLY` builds (`build/`, `build-q4lite/`).
+  - Baseline logs confirmed `40 of 40 layers` (Qwen4) and `48 of 48 layers` (Qwen3.8) already run on the fused kernels by default.
+  - Interleaved A/B matched baseline within noise and bit-matched greedy outputs (`Qwen4`: 4K `2610.5` vs `2583.7 tok/s`, 20K `4927.9` vs `4912.9 tok/s`, decode `154.7 / 164.4` vs `154.6 / 163.9 tok/s`; `Qwen3.8`: 4K `840.4` vs `843.2 tok/s`, 20K `1480.5` vs `1483.8 tok/s`).
+- **`#5` (`STRATA_GDN_KEYHEAD=2`) — REJECTED on 68-SM RTX 2080 Ti:**
+  - `build/gdn_rec_parity`: bit-exact (`0 failures`, `T=1..4099`).
+  - `build/gdn_rec_parity --bench`: `gdn_rec_kh_kernel` vs `gdn_rec_cols_pipe_kernel` was `0.96×` at 2K (`1.92 → 2.01 ms`), `0.98×` at 8K (`7.99 → 8.15 ms`), `1.00×` at 32K (`33.55 → 33.62 ms`) — only beats baseline on `<= 47 SM` GPUs.
+  - End-to-end A/B neutral (`Qwen4` 4K/20K `2579.2 / 4916.5` vs `2583.7 / 4912.9`; `Qwen3.8` `843.0 / 1484.6` vs `843.2 / 1483.8`, greedy identical).
+- **`#3` (Wiring `dense_i8_tc_prefill` `m8n8k16` into `sm_75` generic dispatch) — REJECTED (prototype reverted):**
+  - `build/dense_i8_tc_test`: `DECODE Q8_0..IQ4_XS` (`rel_rms ~1.1e-7`) and `Q8_CPASYNC` parity OK (`multi_mmvq` fails on `sm_75` as expected without `cp.async`).
+  - With `turing-unlock` FP16 cuBLAS active, `dense_i8_tc_prefill_kernel` was **2.3×–7.9× slower** per dense projection (`Qwen4` 4096t chunk: `gdn` `41 → 122 ms`, `qsa proj` `20 → 58 ms`, `router+shared` `13 → 53 ms`, `gdn out proj` `12 → 95 ms`; end-to-end **−25.0% at 4K** [`2583.7 → 1939.2 tok/s`], **−26.4% at 20K** [`4912.9 → 3618.0 tok/s`], `greedy_match_4k=False`).
+  - `Qwen3.8` regressed **−4.3% at 4K** (`843.2 → 807.1 tok/s`) and **−5.4% at 20K** (`1483.8 → 1403.4 tok/s`, `qsa proj` `369 → 581 ms`, `router+shared` `236 → 921 ms`, `gdn out proj` `266 → 608 ms`).
+  - Prototype reverted cleanly; `Qwen3.8` 4K/20K prefill remains dominated by `wait copy` (`54.9%` at 4K, `30.7%` at 20K).
+- **Remaining `NEW-IDEA.md` items closed / parked (zero-output-change policy; `NEW-IDEA.md` deleted):**
+  - `#1` (LuckySpec verification pruning) & `#7` (`STRATA_ROUTE_TAIL_SKIP`): **Rejected/parked** — lossy/approximate routing changes outputs; incompatible with strict no-output-change policy.
+  - `#4` (Non-`cp.async` multi-output Q8 TC): **Parked** — low ROI; single-output `dense_i8_tc_mmvq` already loses to `STRATA_Q8_LOADX=1` at small `T`.
+  - `#6` (Ostinato scheduling / upload dedup): **Closed (already covered / N/A)** — Strata already has a unified cross-layer GPU expert cache (`2795` shared slots across all 48 layers), decode CUDA graph capture (`1..12`-token windows), and unique per-chunk cold-expert upload dedup (`prefill.cpp:5532-5572` skips both GPU0 and GPU1 resident experts). Upstream's cross-chunk `STRATA_PREFILL_LAYER_MAJOR=1` explicitly declines `--peer-device` (`prefill.cpp:10480`) and introduces rounding drift (`KL 0.0007–0.009`).
+  - `#8` (Fused `sm_75` WMMA vision attention `HD=72`): **Parked / N/A** — both deployed configs run vision on CPU (`"gpu": false, "threads": 18`), and vision does not affect LLM tok/s.
+
+## 2026-12-17 — Exact / Output-Preserving Candidate Sweep (`#1`–`#9`, `v0.2.33` / `0.1.83`, base `ae8234229`)
+
+- **Setup:** 2× RTX 2080 Ti 22 GB (`sm_75`, NVLink NV2, CUDA 13.5.79, `turing-unlock` active), Xeon E5-2696 v3 (`3.3 GHz`), `Qwen3.8-Flash-Next Q8_0` (`profiles/strata-qwen.json`: `--spec 4 --spec-min-p 0.45 --mtp-window 4096 --kv-resident 32768 --max-context 262144 --kv int8 --peer-device 1`, `STRATA_SPEC_COUPLED=1`, `STRATA_TSUM=1`, `STRATA_GR_Q8_PFS=1`). All engine defaults unchanged.
+- **Exactness methodology:** Async adaptive swaps (`STRATA_ADAPT_OVERLAP=1` + `--adapt-every 2`) cause cross-run CPU/GPU residency drift (1-ULP FP order shift across runs); exactness gates therefore ran with frozen expert cache (`--adapt-every 0`, `STRATA_ADAPT_OVERLAP=0`) and verified self-consistency (`base` vs `base_rep`: `10/10` greedy, `4K=True`, `3/4` vs `4/4` on `D4` under deployed `temp=1.0 top_p=0.95 top_k=20 seed=42..45` due to multi-GPU peer reduction). Performance A/B ran with full production adaptive cache ON (`5` rotating interleaved rounds).
+- **Bug fix kept in code (`kv_stream.cu`, `kv_stream_parity.cpp`):**
+  - Fixed real overflow/stuck-lock bug in `probe_block_fast` / `resolve_body_fast` (`STRATA_KV_STREAM_FAST=1`): bounded `miss_block` writes to `m.n_slots`, rolled refused `-2 → -1` claims back via `atomicCAS`, clamped `need = min(s_nmiss, n)`, and incremented `m.ctl[3]` on `placed < s_nmiss`. Added `overflow_contract` canary + rollback + recovery test (`1536 misses > 1024 slots`) in `kv_stream_parity.cpp`.
+- **Parity harnesses PASSED (0 failures):**
+  - `rope_table_skip_test`: PASS (0 failures).
+  - `gr_parity --selftest`: PASS across default, `STRATA_GR_DOWN_RPW=1`, `=2`, and `STRATA_GR_DOWN_NOSPILL=1`.
+  - `kv_stream_parity`: PASS (default + `STRATA_KV_STREAM_FAST=1`) across `int8`/`fp16`/`q4_0`/`k8v4`, ring restore, 8-range lazy host copy, `groups`, and `overflow_contract`.
+  - `kv_window_parity`: PASS (default + `STRATA_KV_STREAM_FAST=1`) across `q4_0`/`int8`/`k8v4` direct + graph.
+- **Kept opt-in in `strata-qwen.json` (verified wins, defaults unchanged):**
+  - **`#6` `STRATA_ROPE_TABLE_SKIP=1` — KEPT:** Startup confirmed `RoPE table omitted (64.0 MiB of VRAM left to the expert cache)`, increasing GPU expert cache **`2795 → 2807` (+12 slots)** and reducing RSS by `~60 MiB`. Fixed-slot (`2795`) exactness matched `base_rep` **`10/10` greedy, `4/4` deployed sampling, `4K=True`**. Over **5 rotating interleaved pairs** (production adapt ON): 4K decode **`44.5 → 46.7 tok/s` (+4.94% median**, won 4/5 pairs: `[+3.2, -0.5, +2.3, +1.9, +1.8]`), 20K decode **`59.5 → 59.5 tok/s` (0.00%)**, 4K/20K prefill **`849.6 → 851.6` (+0.24%) / `1481.5 → 1482.3` (+0.05%)**.
+  - **`#7` `STRATA_KV_HOST_LAZY=1` + `STRATA_KV_HOST_SHRINK=1` — KEPT (RAM/startup win, not tok/s):** 100% bit-exact at 48,246 tokens (`match_g=True`, `match_d=True`, `seed=77`) + `kv_stream_parity` lazy pass. Saved **−2.87 GiB** initial pinned RAM (`107,774 → 104,904 MiB` RSS), **`−1.5 s`** load (`130.7 → 129.2 s`), pinned `0.58 GiB` of `3.09 GiB` at 48K, and live-unpinned **`0.39 GiB` (`405 MiB`)** back on follow-up short prompt (`105,361 → 104,956 MiB`). Decode identical (`34.7 / 36.8` vs `34.7 / 36.8 tok/s`).
+- **Rejected (left unset in profile; exactness passed unless noted):**
+  - **`#1` `STRATA_KV_STREAM_FAST=1`:** Patched & 100% bit-exact at 48K (`match_g=True`, `match_d=True`, `345 MiB` KV RAM reads/req), but neutral on 2× 2080 Ti (`GPU-reach wait −0.01..−0.03 ms/win`, `34.7 / 36.8` vs `34.7 / 36.8 tok/s`, `<0.05%`). Overflow fix kept in engine; flag left unset.
+  - **`#2` `STRATA_GR_DOWN_RPW=1|2` & `#8` `STRATA_GR_DOWN_NOSPILL=1`:** Exact (`10/10`, `4/4`, `4K=True`), but failed 5-pair interleaved A/B (`gr_rpw2`: 4K decode `44.5 → 44.2` [`−0.67%`, deltas `[+0.1, -3.3, -0.3, -0.6, +1.4]`], 20K `59.5 → 57.6` [`−3.19%`, deltas `[-7.5, -2.3, +2.0, +2.0, -3.5]`], `wait 14.84 vs 14.95 ms`). `gr_rpw1` and `gr_nospill` trailed `gr_rpw2` in screening.
+  - **`#3` `STRATA_MTP_DUAL_STREAM=1`:** Confirmed active (`CUDA0 side-stream overlap`), exact (`10/10`, `4/4`, `4K=True`), rejected (`draft 3.10/3.40/3.41 ms` vs `base 3.10/3.34/3.38 ms` — `0.00..+0.06 ms` slower).
+  - **`#4` `STRATA_MTP_COND_GRAPH=1`:** Confirmed active (`CUDA0 conditional graph chain, max_steps=3`), exact (`10/10`, `4/4`, `4K=True`), rejected (`draft 3.11/3.35/3.31 ms` vs `base 3.10/3.34/3.38 ms` — `±0.03 ms`, `<0.1%` of 52 ms window).
+  - **`#5` `STRATA_PLE_COMPACT=1` + `STRATA_PLE_COPY_STREAM=1`:** Exact (`10/10`, `4/4`, `4K=True`), neutral (`4K +0.02..+0.19%`, `20K −0.15..−0.39%`; PLE is only `1.3%` of Q8_0 20K prefill).
+  - **`#9` `STRATA_EMBED_VRAM=1`:** Placed `644 MiB` in VRAM before expert cache, **stealing 130 GPU expert slots (`2795 → 2665`, −4.7%)**, regressing prefill (`845.1 / 1483.0` vs `849.4 / 1497.9`) and VRAM hits (`6.44` vs `6.79`).
+- **Not run:** HIP, SYCL, Metal builds of the `kv_stream.cu` fix; `Qwen4-35B` profile sweep (outside `NEW-IDEA.md` scope). `NEW-IDEA.md` deleted after recording all results.
+
+
+

@@ -516,13 +516,134 @@ bool run_groups_and_edges() {
     const bool ok2 = run_case("homog-int8", fmts_homog);
     return ok1 && ok2;
 }
+
+// Overflow contract: distinct missed blocks > n_slots must clamp miss_block writes to n_slots,
+// roll refused -2 claims back to -1 (never stuck at -2), set ctl[3] overflow counter, and let
+// a follow-up resolve load the previously refused blocks.
+bool run_overflow_contract() {
+    k::QsaShapes s = k::qsa_real_shapes();
+    const int64_t n_slots = 1024, n_blocks = 2048;
+    const int n_q = 4, blocks_per_q = 384;   // 1536 distinct blocks > 1024 slots
+    const int64_t cap = (int64_t) blocks_per_q * s.page_size;
+
+    Pools slots, host;
+    slots.alloc(n_slots, s, k::kKvInt8, false);
+    host.alloc(n_blocks, s, k::kKvInt8, true);
+
+    k::KvStreamMap m;
+    m.page_table = dalloc<int32_t>(n_blocks);
+    m.slot_block = dalloc<int32_t>(n_slots);
+    m.slot_stamp = dalloc<int32_t>(n_slots);
+    m.slot_ref = dalloc<int32_t>(n_slots);
+    // Guard canary immediately past n_slots entries of miss_block to detect any OOB write.
+    constexpr int kCanary = 64;
+    constexpr int32_t kCanaryVal = 0x5A5A5A5A;
+    int32_t* miss_buf = dalloc<int32_t>(n_slots + kCanary);
+    {
+        std::vector<int32_t> can(kCanary, kCanaryVal);
+        ck(cudaMemcpy(miss_buf + n_slots, can.data(), kCanary * sizeof(int32_t), cudaMemcpyHostToDevice), "ovf_canary");
+    }
+    m.miss_block = miss_buf;
+    m.miss_slot = dalloc<int32_t>(n_slots);
+    m.ctl = dalloc<int32_t>(k::kKvCtlInts);
+    m.n_blocks = n_blocks;
+    m.n_slots = n_slots;
+    k::kv_stream_reset(m, nullptr);
+
+    std::vector<int32_t> hids((size_t) n_q * cap, 0), hst((size_t) n_q * k::kStepCount, 0);
+    for (int q = 0; q < n_q; ++q) {
+        const int b0 = q * blocks_per_q;
+        for (int b = 0; b < blocks_per_q; ++b) {
+            for (int c = 0; c < s.page_size; ++c) {
+                hids[(size_t) q * cap + b * s.page_size + c] = (b0 + b) * s.page_size + c;
+            }
+        }
+        hst[q * k::kStepCount + 0] = (int32_t) (n_blocks * s.page_size - 1);
+        hst[q * k::kStepCount + 1] = (int32_t) (n_blocks * s.page_size);
+        hst[q * k::kStepCount + 2] = (int32_t) n_blocks;
+        hst[q * k::kStepCount + 3] = (int32_t) cap;
+    }
+    int32_t* ids = dalloc<int32_t>(hids.size());
+    int32_t* steps = dalloc<int32_t>(hst.size());
+    ck(cudaMemcpy(ids, hids.data(), hids.size() * 4, cudaMemcpyHostToDevice), "ovf_ids");
+    ck(cudaMemcpy(steps, hst.data(), hst.size() * 4, cudaMemcpyHostToDevice), "ovf_steps");
+
+    k::kv_stream_resolve(m, slots.attn(m.page_table), host.p, k::kKvInt8, ids, steps, n_q, cap, s, nullptr);
+    ck(cudaDeviceSynchronize(), "ovf_sync1");
+
+    int bad = 0;
+    const k::KvStreamCounters c1 = k::kv_stream_counters(m);
+    if (!c1.overflow || c1.overflow_count != 1 || c1.misses != (uint64_t) n_slots ||
+        c1.lookups != (uint64_t) (n_q * blocks_per_q)) {
+        std::fprintf(stderr, "  overflow pass1 counters bad: ovf=%d cnt=%u misses=%llu lookups=%llu\n",
+                     (int) c1.overflow, c1.overflow_count, (unsigned long long) c1.misses,
+                     (unsigned long long) c1.lookups);
+        ++bad;
+    }
+    std::vector<int32_t> can_out(kCanary, 0);
+    ck(cudaMemcpy(can_out.data(), miss_buf + n_slots, kCanary * 4, cudaMemcpyDeviceToHost), "ovf_canary_rd");
+    for (int i = 0; i < kCanary; ++i) {
+        if (can_out[i] != kCanaryVal) {
+            std::fprintf(stderr, "  overflow miss_block OOB write at +%d (got 0x%x)\n", i, (unsigned) can_out[i]);
+            ++bad;
+            break;
+        }
+    }
+    std::vector<int32_t> pt(n_blocks), sb(n_slots);
+    ck(cudaMemcpy(pt.data(), m.page_table, n_blocks * 4, cudaMemcpyDeviceToHost), "ovf_pt");
+    ck(cudaMemcpy(sb.data(), m.slot_block, n_slots * 4, cudaMemcpyDeviceToHost), "ovf_sb");
+    int resident = 0, stuck = 0;
+    std::vector<int32_t> refused;
+    for (int b = 0; b < n_q * blocks_per_q; ++b) {
+        if (pt[b] >= 0) {
+            ++resident;
+            if (pt[b] >= n_slots || sb[pt[b]] != b) ++bad;
+        } else if (pt[b] == -1) {
+            refused.push_back(b);
+        } else {
+            ++stuck;
+        }
+    }
+    if (resident != n_slots || stuck != 0 || (int) refused.size() != n_q * blocks_per_q - n_slots) {
+        std::fprintf(stderr, "  overflow map bad: resident=%d stuck=%d refused=%zu\n", resident, stuck, refused.size());
+        ++bad;
+    }
+    // Follow-up resolve requesting the refused blocks (fits inside n_slots) must load all of them cleanly.
+    if (!refused.empty()) {
+        const int64_t rcap = (int64_t) refused.size() * s.page_size;
+        std::vector<int32_t> rids((size_t) rcap, 0);
+        for (size_t i = 0; i < refused.size(); ++i) {
+            for (int c = 0; c < s.page_size; ++c) rids[i * s.page_size + c] = refused[i] * s.page_size + c;
+        }
+        int32_t rst[4] = {(int32_t) (n_blocks * s.page_size - 1), (int32_t) (n_blocks * s.page_size),
+                          (int32_t) n_blocks, (int32_t) rcap};
+        int32_t* d_rids = dalloc<int32_t>(rids.size());
+        int32_t* d_rst = dalloc<int32_t>(4);
+        ck(cudaMemcpy(d_rids, rids.data(), rids.size() * 4, cudaMemcpyHostToDevice), "ovf_rids");
+        ck(cudaMemcpy(d_rst, rst, 16, cudaMemcpyHostToDevice), "ovf_rst");
+        k::kv_stream_resolve(m, slots.attn(m.page_table), host.p, k::kKvInt8, d_rids, d_rst, 1, rcap, s, nullptr);
+        ck(cudaDeviceSynchronize(), "ovf_sync2");
+        ck(cudaMemcpy(pt.data(), m.page_table, n_blocks * 4, cudaMemcpyDeviceToHost), "ovf_pt2");
+        const k::KvStreamCounters c2 = k::kv_stream_counters(m);
+        int missing_after = 0;
+        for (int b : refused) if (pt[b] < 0) ++missing_after;
+        if (missing_after != 0 || c2.overflow_count != 1) {
+            std::fprintf(stderr, "  overflow recovery bad: missing_after=%d ovf_cnt=%u\n",
+                         missing_after, c2.overflow_count);
+            ++bad;
+        }
+    }
+    std::printf("  overflow_contract (1536 misses > 1024 slots + rollback + recovery): %s\n", bad ? "FAIL" : "ok");
+    return bad == 0;
+}
 }  // namespace
 
 int main() {
     std::printf("kv_stream_parity: streamed vs resident KV, bitwise\n");
     const bool a = run(k::kKvInt8), b = run(k::kKvF16), c = run(k::kKvQ4), d = run(k::kKvHybrid);
     const bool e = run_groups_and_edges();
-    if (!a || !b || !c || !d || !e) ++g_fail;
+    const bool f = run_overflow_contract();
+    if (!a || !b || !c || !d || !e || !f) ++g_fail;
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

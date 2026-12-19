@@ -114,7 +114,10 @@
     "STRATA_ROUTE_TAIL_SKIP": "0",
     "STRATA_DECODE_TIMING": "1",
     "STRATA_SERVE_STOP_BOUND": "1",
-    "STRATA_VISION_GPU_STREAM": "1"
+    "STRATA_VISION_GPU_STREAM": "1",
+    "STRATA_ROPE_TABLE_SKIP": "1",
+    "STRATA_KV_HOST_LAZY": "1",
+    "STRATA_KV_HOST_SHRINK": "1"
   },
   "sampling": {
     "temperature": 1.0,
