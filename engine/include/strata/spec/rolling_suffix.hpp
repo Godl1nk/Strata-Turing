@@ -12,6 +12,20 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#else
+#include <filesystem>
+#include <process.h>
+#endif
 
 namespace strata::spec {
 
@@ -70,6 +84,127 @@ public:
         }
         if (match) *match = m;
         return k;
+    }
+
+    /// Atomically persist committed token history to disk (magic STRSFX01 + u64 count + int32[count]).
+    bool save_file(const std::string& path) const {
+        if (path.empty()) return false;
+        const auto& h = d_.history();
+        if (h.empty()) return true;
+        static constexpr char kMagic[8] = {'S', 'T', 'R', 'S', 'F', 'X', '0', '1'};
+        const uint64_t count = static_cast<uint64_t>(std::min(h.size(), cap_));
+        const int32_t* ptr = h.data() + (h.size() - static_cast<size_t>(count));
+#if !defined(_WIN32)
+        const std::string tmp = path + ".tmp." + std::to_string(static_cast<long long>(::getpid()));
+        (void) ::unlink(tmp.c_str());
+        const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+        if (fd < 0) return false;
+        auto write_all = [&](const void* buf, size_t n) -> bool {
+            const uint8_t* p = static_cast<const uint8_t*>(buf);
+            while (n > 0) {
+                const ssize_t w = ::write(fd, p, n);
+                if (w <= 0) return false;
+                p += w;
+                n -= static_cast<size_t>(w);
+            }
+            return true;
+        };
+        const bool ok = write_all(kMagic, sizeof(kMagic)) &&
+                        write_all(&count, sizeof(count)) &&
+                        write_all(ptr, static_cast<size_t>(count) * sizeof(int32_t));
+        const int rc = ::close(fd);
+        if (!ok || rc != 0) {
+            (void) ::unlink(tmp.c_str());
+            return false;
+        }
+        if (::rename(tmp.c_str(), path.c_str()) != 0) {
+            (void) ::unlink(tmp.c_str());
+            return false;
+        }
+        return true;
+#else
+        const std::string tmp = path + ".tmp." + std::to_string(::_getpid());
+        {
+            std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+            if (!f) return false;
+            f.write(kMagic, sizeof(kMagic));
+            f.write(reinterpret_cast<const char*>(&count), sizeof(count));
+            f.write(reinterpret_cast<const char*>(ptr), static_cast<std::streamsize>(count * sizeof(int32_t)));
+            if (!f.good()) {
+                f.close();
+                std::error_code ec;
+                std::filesystem::remove(tmp, ec);
+                return false;
+            }
+        }
+        std::error_code ec;
+        std::filesystem::rename(tmp, path, ec);
+        if (ec) {
+            std::filesystem::remove(path, ec);
+            ec.clear();
+            std::filesystem::rename(tmp, path, ec);
+            if (ec) {
+                std::filesystem::remove(tmp, ec);
+                return false;
+            }
+        }
+        return true;
+#endif
+    }
+
+    /// Restore committed token history from a file written by save_file(). Returns true if non-empty history loaded.
+    bool load_file(const std::string& path) {
+        if (path.empty()) return false;
+        static constexpr char kMagic[8] = {'S', 'T', 'R', 'S', 'F', 'X', '0', '1'};
+#if !defined(_WIN32)
+        const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW);
+        if (fd < 0) return false;
+        struct stat st {};
+        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != ::geteuid()) {
+            (void) ::close(fd);
+            return false;
+        }
+        auto read_all = [&](void* buf, size_t n) -> bool {
+            uint8_t* p = static_cast<uint8_t*>(buf);
+            while (n > 0) {
+                const ssize_t r = ::read(fd, p, n);
+                if (r <= 0) return false;
+                p += r;
+                n -= static_cast<size_t>(r);
+            }
+            return true;
+        };
+        char magic[8] = {};
+        uint64_t count = 0;
+        if (!read_all(magic, sizeof(magic)) || std::memcmp(magic, kMagic, sizeof(kMagic)) != 0 ||
+            !read_all(&count, sizeof(count)) || count == 0 || count > static_cast<uint64_t>(cap_) ||
+            static_cast<uint64_t>(st.st_size) != 16u + count * sizeof(int32_t)) {
+            (void) ::close(fd);
+            return false;
+        }
+        std::vector<int32_t> buf(static_cast<size_t>(count));
+        const bool ok = read_all(buf.data(), buf.size() * sizeof(int32_t));
+        (void) ::close(fd);
+        if (!ok) return false;
+        commit_turn(buf.data(), buf.size());
+        return true;
+#else
+        std::ifstream f(path, std::ios::binary);
+        if (!f) return false;
+        char magic[8] = {};
+        uint64_t count = 0;
+        if (!f.read(magic, sizeof(magic)) || std::memcmp(magic, kMagic, sizeof(kMagic)) != 0 ||
+            !f.read(reinterpret_cast<char*>(&count), sizeof(count)) ||
+            count == 0 || count > static_cast<uint64_t>(cap_)) {
+            return false;
+        }
+        std::vector<int32_t> buf(static_cast<size_t>(count));
+        if (!f.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size() * sizeof(int32_t)))) {
+            return false;
+        }
+        commit_turn(buf.data(), buf.size());
+        return true;
+#endif
     }
 
     size_t size() const { return d_.size(); }

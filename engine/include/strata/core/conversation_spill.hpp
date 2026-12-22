@@ -798,7 +798,7 @@ private:
         }
         if (!peer) {
             for (const auto& p : all) {   // whatever is not an adopted entry's file (a .session without index, a leftover temporary)
-                if (p.filename() == ".lock") continue;
+                if (p.filename() == ".lock" || p.filename() == "rolling-suffix.bin") continue;
                 uint64_t serial = 0;
                 const bool listed = (p.extension() == ".meta" || p.extension() == ".session") && serial_of(p, serial) &&
                                     std::find(seen.begin(), seen.end(), serial) != seen.end();

@@ -242,6 +242,23 @@ void unit_tests() {
                   "SuffixDrafter::propose_query returns 0 safely in SAM mode");
         }
         strata::spec::SuffixDrafter::set_sam_default(prev_sam);
+
+        // Disk persistence roundtrip (save_file / load_file)
+        {
+            const std::string p = "strata_test_rolling_sfx.bin";
+            strata::spec::RollingSuffixSource saver(4, 32, 8192);
+            saver.commit_turn(turn1.data(), turn1.size());
+            check(saver.save_file(p), "RollingSuffixSource::save_file succeeds");
+            strata::spec::RollingSuffixSource loader(4, 32, 8192);
+            check(loader.load_file(p), "RollingSuffixSource::load_file succeeds");
+            check(loader.size() == turn1.size(), "RollingSuffixSource::load_file restores token count");
+            int ml = 0;
+            int32_t out_l[8] = {};
+            const int kl = loader.propose_direct(q_hit, 4, 4, out_l, &ml);
+            check(kl == 4 && ml == 4 && out_l[0] == 60 && out_l[3] == 90,
+                  "RollingSuffixSource::load_file restores exact suffix index");
+            std::remove(p.c_str());
+        }
     }
     {   // 10. shadow_json_escape exactness
         const std::string raw = std::string("a\"b\\c\nd\re\tf") + std::string(1, '\x01') + std::string(1, '\x1f');

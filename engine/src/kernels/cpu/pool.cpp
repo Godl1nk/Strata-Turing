@@ -2100,8 +2100,10 @@ void ExpertPool::prefetch_task(int j) {
         std::partial_sort(order.begin(), order.begin() + k, order.end(), [&](int32_t a, int32_t b) {
             return lt[(size_t) a] > lt[(size_t) b] || (lt[(size_t) a] == lt[(size_t) b] && a < b);
         });
-        for (int r = 0; r < k; ++r)
-            if (pf_res_[(size_t) order[(size_t) r]] < 0) votes[(size_t) order[(size_t) r]] += k - r;
+        for (int r = 0; r < k; ++r) {
+            const int32_t eid = order[(size_t) r];
+            if (pf_res_[(size_t) eid] < 0 && q.blob(eid) != nullptr) votes[(size_t) eid] += k - r;
+        }
     }
     int picks[16];
     int np = 0;

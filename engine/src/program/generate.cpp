@@ -1993,8 +1993,16 @@ void drive_pool_multi_impl(void* user, const float* x_f, const int32_t* ids, int
         q.fmt = strata::kernels::cpu::expert_layout().fmt[(size_t) nl];
         strata::core::FileExpertSource* fsrc = t->l3_src;
         const strata::core::ArenaExpertSource* asrc = t->l3_arena;
-        if (fsrc != nullptr) q.blob = [fsrc, nl](int e) { return fsrc->resident_blob(nl, e); };
-        else q.blob = [asrc, nl](int e) { return asrc->blob_at(nl, e); };
+        const strata::core::PeerExperts* pex = t->d.peer;
+        if (fsrc != nullptr) {
+            q.blob = [fsrc, pex, nl](int e) -> const uint8_t* {
+                return (pex != nullptr && pex->has(nl, e)) ? nullptr : fsrc->resident_blob(nl, e);
+            };
+        } else {
+            q.blob = [asrc, pex, nl](int e) -> const uint8_t* {
+                return (pex != nullptr && pex->has(nl, e)) ? nullptr : asrc->blob_at(nl, e);
+            };
+        }
         t->d.pool->prefetch_next(q, x_f, t->d.host_res + (size_t) nl * (size_t) t->d.n_expert);
     }
     // the routing trace for the serve path: the same record format drive_pool writes (layer, k, ids, weights),
@@ -22326,6 +22334,13 @@ int main(int argc, char** argv) {
             strata::spec::extra_draft_sources().push_back(std::move(owned));
             std::fprintf(stderr, "strata serve: persistent rolling suffix cache ON (STRATA_SUFFIX_CACHE=1, capacity %zu tokens, min_match %d)\n",
                          rolling_sfx->capacity(), rolling_sfx->min_match());
+            if (spill.enabled() && spill.persistent()) {
+                const std::string rsfx_path = (spill.dir() / "rolling-suffix.bin").string();
+                if (rolling_sfx->load_file(rsfx_path)) {
+                    std::fprintf(stderr, "strata serve: persistent rolling suffix cache: restored %zu tokens from %s\n",
+                                 rolling_sfx->size(), rsfx_path.c_str());
+                }
+            }
         }
         auto propose_suffix = [&](int max_k, int32_t* out, int& match_out, int* source_out = nullptr) -> int {
             const int k1 = sfx.propose(max_k, out);
@@ -33167,6 +33182,11 @@ int main(int argc, char** argv) {
                     if (pending.empty() || cudaEventQuery(adapt_ev) != cudaSuccess) return;
                     for (auto& st : stages)
                         if (st->adapt_live && cudaEventQuery(st->adapt_ev) != cudaSuccess) return;
+                    // res_upload() syncs the default stream (nullptr) on every device: never call it while any
+                    // stage has a window in flight (a stage-0 doorbell spin-wait deadlocks against stream 0,
+                    // and overwriting d_res mid-window races with remaining layers). Defer to an idle gap.
+                    for (int st = 0; st < n_stages; ++st)
+                        if (PV[st][0]->in_flight() || PV[st][1]->in_flight()) return;
                     for (auto& st : stages) st->adapt_live = false;
                     for (const auto& [i, slot] : pending) {
                         host_res[(size_t) i] = slot;
@@ -33458,6 +33478,7 @@ int main(int argc, char** argv) {
                             !strata::core::qsa_kv_host_ensure(std::min<int64_t>(o.max_context, A.p + A.T + 64)))
                             return die("the K/V cannot grow: no pinned RAM is left");
                         if (ajob && st == 0) a_gap(0);   // --adapt-async: stage 0 is idle until this launch
+                        if (!ajob && st == 0 && (!pending.empty() || exch_wait)) pl_apply();
                         if (!snap_take(st, A.seq)) return die("the GDN snapshot failed");
                         if (st==0 && !reserve_oldest())return die("pipeline draft reservation");
                         if (!VF(st, A).pl_launch(A.T, A.tok, A.p, err)) return die(err);
@@ -33518,11 +33539,13 @@ int main(int argc, char** argv) {
                     }
                     // ---- A's verdict
                     if (!A.s1_done) continue;
-                    // the drafter must be idle before the next chain.  The chain needs nothing from the host, so this
-                    // wait is bounded even with B (made from its first outputs) in flight on stage 0; in practice the
-                    // chain ended long before a verdict that needs a whole stage-1 window.
-                    while (chain_kind != 0 && mtp.chain_live())
+                    // the drafter must be idle before the next chain.  Keep pumping any front-stage windows in flight
+                    // (B or doomed D) while waiting: when mtp_first shares GPU 0 with stage 0, a stage-0 doorbell
+                    // kernel needs this host thread to service it so GPU 0 never deadlocks waiting on the drafter.
+                    while (chain_kind != 0 && mtp.chain_live()) {
+                        if ((doomed && !pump0(D)) || !pump0(B)) return die(err);
                         if (mtp.chain_poll(err) < 0) return die(err);
+                    }
                     if (chain_kind != 0 && !B.launched && !B.made) B = PW{};
                     chain_kind = 0;
                     int a = 0;
@@ -33665,7 +33688,10 @@ int main(int argc, char** argv) {
                             }
                         }
                         if (nB.made) {
-                            if (!mtp.prefill(V1(A).final_R(0), outp.data(), A.T, A.p, err, false)) return die(err);
+                            if (mtp_first) {
+                                while (B.fl && B.fr == 0) if (!pump0(B)) return die(err);
+                            }
+                            if (!mtp.prefill(V1(A).final_R(0), outp.data(), A.T, A.p, err, mtp_first)) return die(err);
                             chain_kind = 0;
                             b_done = true;
                             ++pl_runs;
@@ -36986,6 +37012,13 @@ int main(int argc, char** argv) {
             }
         }
         save_profile("exit");   // #477: QUIT, or the server closed stdin
+        if (rolling_sfx != nullptr && rolling_sfx->size() > 0 && spill.enabled() && spill.persistent()) {
+            const std::string rsfx_path = (spill.dir() / "rolling-suffix.bin").string();
+            if (rolling_sfx->save_file(rsfx_path)) {
+                std::fprintf(stderr, "strata serve: persistent rolling suffix cache: saved %zu tokens to %s\n",
+                             rolling_sfx->size(), rsfx_path.c_str());
+            }
+        }
         // --conversation-spill-persist: a graceful stop writes what the SSD tier lacks - the evictions still queued, the live
         // conversation, then the parked ones - so a restart finds them.  Bounded: the server waits ENGINE_QUIT_WAIT_S (20 s)
         // for the engine to end.

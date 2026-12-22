@@ -104,6 +104,8 @@
     "STRATA_HC_UPMIX": "1",
     "STRATA_L2_PF": "1",
     "STRATA_L2_PF_MIB": "4",
+    "STRATA_L3_PF": "1",
+    "STRATA_L3_PF_TOP": "6",
     "STRATA_SH_STREAM": "1",
     "STRATA_FUSE_WAIT": "2",
     "STRATA_DECODE_TIMING": "1",

@@ -996,45 +996,46 @@ static bool test_mqa16_and_256k_dsa_topk() {
         cudaFree(dso); cudaFree(dsml); cudaFree(dq8_f); cudaFree(dq8_r);
     }
 
-    // 2) Multi-block 11-bit parallel radix Top-2048 over 65,536 tokens (256K DSA path!)
+    // 2) Deterministic batched multi-block 11-bit parallel radix Top-2048 over 65,536 tokens (T=1 and T=4)
+    //    Must match k_dsa_topk_fast element-by-element (exact ascending index order + exact tie-breaking!).
     const int KV = 65536, IH = 4, ID = 128, TOPK = 2048;
-    std::vector<uint16_t> hq(IH * ID), hw(IH), hk((size_t)KV * ID);
+    const size_t ROW_SCR = (size_t)2180 + (size_t)KV;
+    std::vector<uint16_t> hq((size_t)4 * IH * ID), hw((size_t)4 * IH), hk((size_t)KV * ID);
     for (auto& x : hq) x = f32_to_bf16(dist(rng));
     for (auto& x : hw) x = f32_to_bf16(0.2f + std::abs(dist(rng)));
     for (auto& x : hk) x = f32_to_bf16(dist(rng));
 
     __nv_bfloat16 *dq = nullptr, *dw = nullptr, *dk = nullptr;
     float *dsc = nullptr;
-    int32_t *dtop = nullptr;
+    int32_t *dtop = nullptr, *dtop_ref = nullptr;
     uint32_t *dscr = nullptr;
     cudaMalloc(&dq, hq.size() * 2); cudaMalloc(&dw, hw.size() * 2); cudaMalloc(&dk, hk.size() * 2);
-    cudaMalloc(&dsc, (size_t)KV * 4); cudaMalloc(&dtop, (size_t)TOPK * 4);
-    cudaMalloc(&dscr, ((size_t)2052 + KV) * 4);
+    cudaMalloc(&dsc, (size_t)4 * KV * 4); cudaMalloc(&dtop, (size_t)4 * TOPK * 4);
+    cudaMalloc(&dtop_ref, (size_t)4 * TOPK * 4);
+    cudaMalloc(&dscr, (size_t)4 * ROW_SCR * 4);
     cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
     cudaMemcpy(dw, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice);
     cudaMemcpy(dk, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice);
 
-    nc_dsa_indexer_topk(dq, dw, dk, dsc, dtop, KV - 1, 1, IH, ID, TOPK, nullptr, dscr);
-    cudaDeviceSynchronize();
+    for (int T : {1, 4}) {
+        const int pos0 = KV - T;
+        nc_dsa_indexer_topk(dq, dw, dk, dsc, dtop_ref, pos0, T, IH, ID, TOPK, nullptr, nullptr, false, false, KV, 0);
+        nc_dsa_indexer_topk(dq, dw, dk, dsc, dtop,     pos0, T, IH, ID, TOPK, nullptr, dscr,    false, false, KV, ROW_SCR);
+        cudaDeviceSynchronize();
 
-    std::vector<float> scores(KV);
-    std::vector<int32_t> gtop(TOPK);
-    cudaMemcpy(scores.data(), dsc, (size_t)KV * 4, cudaMemcpyDeviceToHost);
-    cudaMemcpy(gtop.data(), dtop, (size_t)TOPK * 4, cudaMemcpyDeviceToHost);
+        std::vector<int32_t> gtop((size_t)T * TOPK), rtop((size_t)T * TOPK);
+        cudaMemcpy(gtop.data(), dtop,     (size_t)T * TOPK * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(rtop.data(), dtop_ref, (size_t)T * TOPK * 4, cudaMemcpyDeviceToHost);
 
-    std::vector<float> sorted_sc = scores;
-    std::nth_element(sorted_sc.begin(), sorted_sc.begin() + (TOPK - 1), sorted_sc.end(), std::greater<float>());
-    float kth = sorted_sc[TOPK - 1];
-    std::vector<uint8_t> seen(KV, 0);
-    int bad = 0;
-    for (int i = 0; i < TOPK; ++i) {
-        int j = gtop[i];
-        if (j < 0 || j >= KV || seen[j] || scores[j] < kth) bad++;
-        else seen[j] = 1;
+        int exact_bad = 0;
+        for (int i = 0; i < T * TOPK; ++i) {
+            if (gtop[(size_t)i] != rtop[(size_t)i]) ++exact_bad;
+        }
+        std::printf("[PASS/CHECK] 256K DSA batched deterministic radix Top-2048 (T=%d, KV=%d): exact_diff=%d\n",
+                    T, KV, exact_bad);
+        if (exact_bad != 0) ok = false;
     }
-    std::printf("[PASS/CHECK] 256K DSA 11-bit parallel radix Top-2048 over 65536 tokens: bad=%d\n", bad);
-    if (bad != 0) ok = false;
-    cudaFree(dq); cudaFree(dw); cudaFree(dk); cudaFree(dsc); cudaFree(dtop); cudaFree(dscr);
+    cudaFree(dq); cudaFree(dw); cudaFree(dk); cudaFree(dsc); cudaFree(dtop); cudaFree(dtop_ref); cudaFree(dscr);
     return ok;
 }
 

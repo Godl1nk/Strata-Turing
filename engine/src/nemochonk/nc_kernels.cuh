@@ -256,7 +256,8 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          int pos_start, int T, int idx_heads, int idx_dim, int topk,
                          cudaStream_t stream, uint32_t* topk_scratch = nullptr,
                          bool use_tc = false, bool scores_only = false,
-                         int score_stride = 0);  // score_stride=0 defaults to pos_start+T
+                         int score_stride = 0,               // score_stride=0 defaults to pos_start+T
+                         size_t topk_scratch_row_stride = 0); // per-row u32 stride (>= 2180 + pos_start + T for batched T=1..6)
 
 // Select top-k indices per row from precomputed `scores[T, score_stride]` (fast=true: 11+11+10-bit float4 deterministic).
 void nc_dsa_topk_select(const float* scores, int score_stride, int32_t* topk_out,

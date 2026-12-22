@@ -3512,6 +3512,390 @@ __global__ void k_dsa_finish11(const float* __restrict__ scores, int topk,
     }
 }
 
+// Deterministic batched multi-block 11-bit parallel radix Top-K for T=1..6 (exact ascending match to k_dsa_topk_fast).
+// Per-row scratch layout (stride >= 2180 + max_kv u32):
+//   [0..2047]     g_hist[2048]
+//   [2048..2051]  g_meta {bound_bin, rem_in_bound, out_base, n_cand}
+//   [2052..2115]  g_gt[64]  (per-block count -> exclusive offset of bin > bound_bin)
+//   [2116..2179]  g_eq[64]  (per-block count -> exclusive offset of bin == bound_bin)
+//   [2180..]      g_cand[]  (strictly ascending candidate indices with bin == bound_bin)
+__device__ __forceinline__ void dsa_block_range(int b, int nb, int kv_len, int& j_beg, int& j_end) {
+    const int chunk = (((kv_len + nb - 1) / nb) + 3) & ~3;
+    j_beg = b * chunk;
+    j_end = j_beg + chunk;
+    if (j_beg > kv_len) j_beg = kv_len;
+    if (j_end > kv_len) j_end = kv_len;
+}
+
+__global__ void __launch_bounds__(256, 4)
+k_dsa_zero_hist11_batched(uint32_t* __restrict__ topk_scratch, size_t row_scratch_u32) {
+    uint4* dst4 = reinterpret_cast<uint4*>(topk_scratch + (size_t)blockIdx.x * row_scratch_u32);
+    const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+    dst4[threadIdx.x]       = z;
+    dst4[threadIdx.x + 256] = z;
+}
+
+__global__ void __launch_bounds__(256, 2)
+k_dsa_hist11_batched(const float* __restrict__ scores, int score_stride, int pos_start,
+                     uint32_t* __restrict__ topk_scratch, size_t row_scratch_u32) {
+    const int b = blockIdx.x;
+    const int t = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int kv_len = pos_start + t + 1;
+    int j_beg, j_end;
+    dsa_block_range(b, gridDim.x, kv_len, j_beg, j_end);
+    if (j_beg >= j_end) return;
+
+    const float* s_row = scores + (int64_t)t * score_stride;
+    uint32_t* g_hist = topk_scratch + (size_t)t * row_scratch_u32;
+
+    __shared__ uint32_t s_hist[2048];
+    for (int i = tid; i < 2048; i += 256) s_hist[i] = 0;
+    __syncthreads();
+
+    const bool aligned4 = (((uintptr_t)(s_row + j_beg) & 15u) == 0u);
+    if (aligned4) {
+        const int n4 = (j_end - j_beg) >> 2;
+        const float4* r4 = reinterpret_cast<const float4*>(s_row + j_beg);
+        for (int i4 = tid; i4 < n4; i4 += 256) {
+            const float4 v = __ldg(r4 + i4);
+            atomicAdd(&s_hist[float_to_ordered_u32(v.x) >> 21], 1u);
+            atomicAdd(&s_hist[float_to_ordered_u32(v.y) >> 21], 1u);
+            atomicAdd(&s_hist[float_to_ordered_u32(v.z) >> 21], 1u);
+            atomicAdd(&s_hist[float_to_ordered_u32(v.w) >> 21], 1u);
+        }
+        for (int j = j_beg + (n4 << 2) + tid; j < j_end; j += 256) {
+            atomicAdd(&s_hist[float_to_ordered_u32(__ldg(s_row + j)) >> 21], 1u);
+        }
+    } else {
+        for (int j = j_beg + tid; j < j_end; j += 256) {
+            atomicAdd(&s_hist[float_to_ordered_u32(__ldg(s_row + j)) >> 21], 1u);
+        }
+    }
+    __syncthreads();
+
+    for (int i = tid; i < 2048; i += 256) {
+        const uint32_t c = s_hist[i];
+        if (c) atomicAdd(&g_hist[i], c);
+    }
+}
+
+__global__ void __launch_bounds__(256, 2)
+k_dsa_find_bin11_batched(uint32_t* __restrict__ topk_scratch, size_t row_scratch_u32, int topk) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    uint32_t* g_base = topk_scratch + (size_t)t * row_scratch_u32;
+    uint32_t* g_meta = g_base + 2048;
+
+    __shared__ uint32_t s_h[2048];
+    __shared__ uint32_t s_grp[256];
+    __shared__ uint32_t s_bin, s_rem, s_cnt;
+    const uint4* g4 = reinterpret_cast<const uint4*>(g_base);
+    uint4* s4 = reinterpret_cast<uint4*>(s_h);
+    s4[tid]       = __ldg(g4 + tid);
+    s4[tid + 256] = __ldg(g4 + tid + 256);
+    __syncthreads();
+
+    dsa_find_bin_desc<2048>(s_h, s_grp, tid, (uint32_t)topk, s_bin, s_rem, s_cnt);
+    if (tid == 0) {
+        g_meta[0] = s_bin;
+        g_meta[1] = s_rem;
+        g_meta[2] = 0;
+        g_meta[3] = 0;
+    }
+}
+
+__global__ void __launch_bounds__(256, 4)
+k_dsa_count11_batched(const float* __restrict__ scores, int score_stride, int pos_start,
+                      uint32_t* __restrict__ topk_scratch, size_t row_scratch_u32) {
+    const int b = blockIdx.x;
+    const int t = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const int kv_len = pos_start + t + 1;
+    uint32_t* g_base = topk_scratch + (size_t)t * row_scratch_u32;
+    int j_beg, j_end;
+    dsa_block_range(b, gridDim.x, kv_len, j_beg, j_end);
+
+    uint32_t gt = 0u, eq = 0u;
+    if (j_beg < j_end) {
+        const uint32_t bound_bin = g_base[2048];
+        const float* s_row = scores + (int64_t)t * score_stride;
+        const bool aligned4 = (((uintptr_t)(s_row + j_beg) & 15u) == 0u);
+        if (aligned4) {
+            const int n4 = (j_end - j_beg) >> 2;
+            const float4* r4 = reinterpret_cast<const float4*>(s_row + j_beg);
+            for (int i4 = tid; i4 < n4; i4 += 256) {
+                const float4 v = __ldg(r4 + i4);
+                const uint32_t b0 = float_to_ordered_u32(v.x) >> 21;
+                const uint32_t b1 = float_to_ordered_u32(v.y) >> 21;
+                const uint32_t b2 = float_to_ordered_u32(v.z) >> 21;
+                const uint32_t b3 = float_to_ordered_u32(v.w) >> 21;
+                gt += (uint32_t)(b0 > bound_bin) + (uint32_t)(b1 > bound_bin) +
+                      (uint32_t)(b2 > bound_bin) + (uint32_t)(b3 > bound_bin);
+                eq += (uint32_t)(b0 == bound_bin) + (uint32_t)(b1 == bound_bin) +
+                      (uint32_t)(b2 == bound_bin) + (uint32_t)(b3 == bound_bin);
+            }
+            for (int j = j_beg + (n4 << 2) + tid; j < j_end; j += 256) {
+                const uint32_t bn = float_to_ordered_u32(__ldg(s_row + j)) >> 21;
+                if (bn > bound_bin) ++gt;
+                else if (bn == bound_bin) ++eq;
+            }
+        } else {
+            for (int j = j_beg + tid; j < j_end; j += 256) {
+                const uint32_t bn = float_to_ordered_u32(__ldg(s_row + j)) >> 21;
+                if (bn > bound_bin) ++gt;
+                else if (bn == bound_bin) ++eq;
+            }
+        }
+    }
+
+    const uint32_t w_gt = dsa_warp_inc_scan(gt, lane);
+    const uint32_t w_eq = dsa_warp_inc_scan(eq, lane);
+    __shared__ uint32_t s_gt[8], s_eq[8];
+    if (lane == 31) { s_gt[warp] = w_gt; s_eq[warp] = w_eq; }
+    __syncthreads();
+
+    if (tid == 0) {
+        uint32_t t_gt = 0u, t_eq = 0u;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) { t_gt += s_gt[w]; t_eq += s_eq[w]; }
+        g_base[2052 + b] = t_gt;
+        g_base[2116 + b] = t_eq;
+    }
+}
+
+__global__ void __launch_bounds__(64, 4)
+k_dsa_scan_blk11_batched(int nb, uint32_t* __restrict__ topk_scratch, size_t row_scratch_u32) {
+    if (threadIdx.x != 0) return;
+    uint32_t* g_base = topk_scratch + (size_t)blockIdx.x * row_scratch_u32;
+    uint32_t* g_meta = g_base + 2048;
+    uint32_t* g_gt   = g_base + 2052;
+    uint32_t* g_eq   = g_base + 2116;
+    uint32_t gt_off = 0u, eq_off = 0u;
+    for (int b = 0; b < nb; ++b) {
+        const uint32_t cg = g_gt[b];
+        const uint32_t ce = g_eq[b];
+        g_gt[b] = gt_off;
+        g_eq[b] = eq_off;
+        gt_off += cg;
+        eq_off += ce;
+    }
+    g_meta[2] = gt_off;
+    g_meta[3] = eq_off;
+}
+
+__global__ void __launch_bounds__(256, 4)
+k_dsa_emit11_ordered_batched(const float* __restrict__ scores, int score_stride, int pos_start, int topk,
+                             int32_t* __restrict__ topk_out,
+                             uint32_t* __restrict__ topk_scratch, size_t row_scratch_u32) {
+    const int b = blockIdx.x;
+    const int nb = gridDim.x;
+    const int t = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const int kv_len = pos_start + t + 1;
+    int j_beg, j_end;
+    dsa_block_range(b, nb, kv_len, j_beg, j_end);
+    if (j_beg >= j_end) return;
+
+    uint32_t* g_base = topk_scratch + (size_t)t * row_scratch_u32;
+    uint32_t gt_cur = g_base[2052 + b];
+    uint32_t eq_cur = g_base[2116 + b];
+    const uint32_t gt_end = (b + 1 < nb) ? g_base[2052 + b + 1] : g_base[2050];
+    const uint32_t eq_end = (b + 1 < nb) ? g_base[2116 + b + 1] : g_base[2051];
+    if (gt_cur == gt_end && eq_cur == eq_end) return;
+
+    const uint32_t bound_bin = g_base[2048];
+    const float* s_row = scores + (int64_t)t * score_stride;
+    int32_t* dst = topk_out + (int64_t)t * topk;
+    uint32_t* g_cand = g_base + 2180;
+    const bool aligned4 = (((uintptr_t)(s_row + j_beg) & 15u) == 0u);
+
+    __shared__ uint32_t s_wgt[8], s_weq[8];
+
+    for (int base = j_beg; base < j_end; base += 1024) {
+        const int j0 = base + tid * 4;
+        uint32_t gt_m = 0u, eq_m = 0u;
+        if (aligned4 && j0 + 3 < j_end) {
+            const float4 v = __ldg(reinterpret_cast<const float4*>(s_row + j0));
+            const uint32_t b0 = float_to_ordered_u32(v.x) >> 21;
+            const uint32_t b1 = float_to_ordered_u32(v.y) >> 21;
+            const uint32_t b2 = float_to_ordered_u32(v.z) >> 21;
+            const uint32_t b3 = float_to_ordered_u32(v.w) >> 21;
+            gt_m = (uint32_t)(b0 > bound_bin) | ((uint32_t)(b1 > bound_bin) << 1) |
+                   ((uint32_t)(b2 > bound_bin) << 2) | ((uint32_t)(b3 > bound_bin) << 3);
+            eq_m = (uint32_t)(b0 == bound_bin) | ((uint32_t)(b1 == bound_bin) << 1) |
+                   ((uint32_t)(b2 == bound_bin) << 2) | ((uint32_t)(b3 == bound_bin) << 3);
+        } else {
+            #pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                if (j0 + m < j_end) {
+                    const uint32_t bn = float_to_ordered_u32(__ldg(s_row + j0 + m)) >> 21;
+                    if (bn > bound_bin) gt_m |= (1u << m);
+                    else if (bn == bound_bin) eq_m |= (1u << m);
+                }
+            }
+        }
+        const uint32_t n_gt = (uint32_t)__popc(gt_m);
+        const uint32_t n_eq = (uint32_t)__popc(eq_m);
+        const uint32_t gt_inc = dsa_warp_inc_scan(n_gt, lane);
+        const uint32_t eq_inc = dsa_warp_inc_scan(n_eq, lane);
+        if (lane == 31) { s_wgt[warp] = gt_inc; s_weq[warp] = eq_inc; }
+        __syncthreads();
+
+        uint32_t gt_pos = gt_cur + (gt_inc - n_gt);
+        uint32_t eq_pos = eq_cur + (eq_inc - n_eq);
+        uint32_t tot_gt = 0u, tot_eq = 0u;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            const uint32_t wg = s_wgt[w], we = s_weq[w];
+            if (w < warp) { gt_pos += wg; eq_pos += we; }
+            tot_gt += wg;
+            tot_eq += we;
+        }
+        #pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            if (gt_m & (1u << m)) {
+                if ((int)gt_pos < topk) dst[gt_pos] = j0 + m;
+                ++gt_pos;
+            }
+            if (eq_m & (1u << m)) {
+                g_cand[eq_pos++] = (uint32_t)(j0 + m);
+            }
+        }
+        gt_cur += tot_gt;
+        eq_cur += tot_eq;
+        __syncthreads();
+    }
+}
+
+__global__ void __launch_bounds__(256, 2)
+k_dsa_finish11_ordered_batched(const float* __restrict__ scores, int score_stride, int topk,
+                               int32_t* __restrict__ topk_out,
+                               const uint32_t* __restrict__ topk_scratch, size_t row_scratch_u32) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const uint32_t* g_base = topk_scratch + (size_t)t * row_scratch_u32;
+    const uint32_t bound_bin = g_base[2048];
+    const uint32_t rem0      = g_base[2049];
+    const uint32_t out_base  = g_base[2050];
+    const uint32_t n_cand    = g_base[2051];
+    if (rem0 == 0 || n_cand == 0 || (int)out_base >= topk) return;
+
+    const float* s_row = scores + (int64_t)t * score_stride;
+    int32_t* dst = topk_out + (int64_t)t * topk;
+    const uint32_t* g_cand = g_base + 2180;
+
+    __shared__ uint32_t s_hist[2048];
+    __shared__ uint32_t s_grp[256];
+    __shared__ int32_t  s_a[2048];
+    __shared__ int32_t  s_b[2048];
+    __shared__ uint32_t s_wgt[8], s_weq[8];
+    __shared__ uint32_t s_bin, s_rem, s_cnt, s_out, s_ties;
+
+    // Pass 2: 11 bits [20:10] over g_cand
+    for (int i = tid; i < 2048; i += 256) s_hist[i] = 0;
+    __syncthreads();
+    for (uint32_t i = (uint32_t)tid; i < n_cand; i += 256u) {
+        const uint32_t k = float_to_ordered_u32(__ldg(s_row + g_cand[i]));
+        atomicAdd(&s_hist[(k >> 10) & 0x7FFu], 1u);
+    }
+    __syncthreads();
+    dsa_find_bin_desc<2048>(s_hist, s_grp, tid, rem0, s_bin, s_rem, s_cnt);
+    const uint32_t b2 = s_bin;
+    const uint32_t rem2 = s_rem;
+    const uint32_t pref2 = (bound_bin << 21) | (b2 << 10);
+
+    // Pass 3: 10 bits [9:0] over g_cand matching pref2
+    for (int i = tid; i < 1024; i += 256) s_hist[i] = 0;
+    __syncthreads();
+    for (uint32_t i = (uint32_t)tid; i < n_cand; i += 256u) {
+        const uint32_t k = float_to_ordered_u32(__ldg(s_row + g_cand[i]));
+        if ((k & 0xFFFFFC00u) == pref2) atomicAdd(&s_hist[k & 0x3FFu], 1u);
+    }
+    __syncthreads();
+    dsa_find_bin_desc<1024>(s_hist, s_grp, tid, rem2, s_bin, s_rem, s_cnt);
+    const uint32_t thresh = pref2 | s_bin;
+    const uint32_t need_ties = s_rem;
+
+    // Ordered ascending collection of rem0 winners from g_cand into s_b[]
+    if (tid == 0) { s_out = 0; s_ties = 0; }
+    __syncthreads();
+    for (uint32_t base = 0; base < n_cand; base += 256u) {
+        const uint32_t cur_out = s_out;
+        const uint32_t cur_ties = s_ties;
+        if (cur_out >= rem0) break;
+        const uint32_t idx = base + (uint32_t)tid;
+        uint32_t j = 0u, is_gt = 0u, is_eq = 0u;
+        if (idx < n_cand) {
+            j = g_cand[idx];
+            const uint32_t k = float_to_ordered_u32(__ldg(s_row + j));
+            if (k > thresh) is_gt = 1u;
+            else if (k == thresh) is_eq = 1u;
+        }
+        const uint32_t eq_inc = dsa_warp_inc_scan(is_eq, lane);
+        if (lane == 31) s_weq[warp] = eq_inc;
+        __syncthreads();
+
+        uint32_t eq_before = cur_ties + (eq_inc - is_eq);
+        uint32_t tot_eq = 0u;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (w < warp) eq_before += s_weq[w];
+            tot_eq += s_weq[w];
+        }
+        const uint32_t sel = (is_gt || (is_eq && eq_before < need_ties)) ? 1u : 0u;
+        const uint32_t sel_inc = dsa_warp_inc_scan(sel, lane);
+        if (lane == 31) s_wgt[warp] = sel_inc;
+        __syncthreads();
+
+        uint32_t out_pos = cur_out + (sel_inc - sel);
+        uint32_t tot_sel = 0u;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (w < warp) out_pos += s_wgt[w];
+            tot_sel += s_wgt[w];
+        }
+        if (sel && out_pos < rem0) s_b[out_pos] = (int32_t)j;
+        if (tid == 0) {
+            s_ties = cur_ties + tot_eq;
+            s_out = cur_out + tot_sel;
+        }
+        __syncthreads();
+    }
+
+    // Parallel exact sorted merge of strictly ascending disjoint runs dst[0..nA-1] and s_b[0..nB-1]
+    const int nA = (int)out_base;
+    const int nB = (int)min(s_out, rem0);
+    for (int i = tid; i < nA; i += 256) s_a[i] = dst[i];
+    __syncthreads();
+
+    for (int i = tid; i < nA; i += 256) {
+        const int32_t x = s_a[i];
+        int lo = 0, hi = nB;
+        while (lo < hi) {
+            const int mid = (lo + hi) >> 1;
+            if (s_b[mid] < x) lo = mid + 1;
+            else hi = mid;
+        }
+        const int pos = i + lo;
+        if (pos < topk) dst[pos] = x;
+    }
+    for (int i = tid; i < nB; i += 256) {
+        const int32_t y = s_b[i];
+        int lo = 0, hi = nA;
+        while (lo < hi) {
+            const int mid = (lo + hi) >> 1;
+            if (s_a[mid] < y) lo = mid + 1;
+            else hi = mid;
+        }
+        const int pos = i + lo;
+        if (pos < topk) dst[pos] = y;
+    }
+}
+
 void nc_dsa_topk_select(const float* scores, int score_stride, int32_t* topk_out,
                         int pos_start, int T, int topk, cudaStream_t stream, bool fast) {
     if (T <= 0) return;
@@ -3527,7 +3911,7 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          float* score_scratch, int32_t* topk_out,
                          int pos_start, int T, int idx_heads, int idx_dim, int topk,
                          cudaStream_t stream, uint32_t* topk_scratch, bool use_tc, bool scores_only,
-                         int score_stride) {
+                         int score_stride, size_t topk_scratch_row_stride) {
     int max_kv = pos_start + T;
     int stride = (score_stride >= max_kv) ? score_stride : max_kv;
     float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));
@@ -3551,7 +3935,26 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
     }
 
     if (scores_only) return;
-    if (T == 1 && max_kv > 8192 && max_kv > topk && topk_scratch != nullptr) {
+    if (T >= 1 && T <= 6 && max_kv > 8192 && max_kv > topk && topk > 0 && topk <= 2048 &&
+        topk_scratch != nullptr && topk_scratch_row_stride >= (size_t)2180 + (size_t)max_kv) {
+        int nb_kv = (max_kv + 2047) / 2048;
+        int nb_sm = (136 + T - 1) / T;
+        int nb = nb_kv < nb_sm ? nb_kv : nb_sm;
+        if (nb < 4) nb = 4;
+        if (nb > 64) nb = 64;
+        dim3 g_bat((unsigned)nb, (unsigned)T);
+        k_dsa_zero_hist11_batched<<<T, 256, 0, stream>>>(topk_scratch, topk_scratch_row_stride);
+        k_dsa_hist11_batched<<<g_bat, 256, 0, stream>>>(
+            score_scratch, stride, pos_start, topk_scratch, topk_scratch_row_stride);
+        k_dsa_find_bin11_batched<<<T, 256, 0, stream>>>(topk_scratch, topk_scratch_row_stride, topk);
+        k_dsa_count11_batched<<<g_bat, 256, 0, stream>>>(
+            score_scratch, stride, pos_start, topk_scratch, topk_scratch_row_stride);
+        k_dsa_scan_blk11_batched<<<T, 64, 0, stream>>>(nb, topk_scratch, topk_scratch_row_stride);
+        k_dsa_emit11_ordered_batched<<<g_bat, 256, 0, stream>>>(
+            score_scratch, stride, pos_start, topk, topk_out, topk_scratch, topk_scratch_row_stride);
+        k_dsa_finish11_ordered_batched<<<T, 256, 0, stream>>>(
+            score_scratch, stride, topk, topk_out, topk_scratch, topk_scratch_row_stride);
+    } else if (T == 1 && max_kv > 8192 && max_kv > topk && topk_scratch != nullptr) {
         uint32_t* g_hist = topk_scratch;
         uint32_t* g_meta = topk_scratch + 2048;
         uint32_t* g_cand = topk_scratch + 2052;

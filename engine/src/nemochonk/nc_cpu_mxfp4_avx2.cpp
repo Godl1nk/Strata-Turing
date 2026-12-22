@@ -148,10 +148,13 @@ void nc_mxfp4_gemv_4rows_avx2_impl(const uint8_t* packed_base, size_t packed_str
     const uint8_t* s0 = scale_base,  *s1 = s0 + scale_stride,  *s2 = s1 + scale_stride,  *s3 = s2 + scale_stride;
 
     const float* half_sc = half_e8m0_lut();
+    const __m256i abs_mask = _mm256_set1_epi32(0x7FFFFFFF);
     for (int b = 0; b < n_blocks; ++b) {
         const float* xb = x + (b << 5);
         const __m256 x0 = _mm256_loadu_ps(xb + 0),  x1 = _mm256_loadu_ps(xb + 8);
         const __m256 x2 = _mm256_loadu_ps(xb + 16), x3 = _mm256_loadu_ps(xb + 24);
+        const __m256 x_any = _mm256_or_ps(_mm256_or_ps(x0, x1), _mm256_or_ps(x2, x3));
+        if (_mm256_testz_si256(_mm256_castps_si256(x_any), abs_mask)) continue;
         auto do_row = [&](const uint8_t* pr, uint8_t e, __m256& acc) {
             if (e == 0) return;
             const __m256 vs = _mm256_set1_ps(half_sc[e]);
