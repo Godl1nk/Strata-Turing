@@ -13,13 +13,34 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <random>
 #include <string>
 #include <vector>
 
 namespace strata::nemochonk {
+
+// Synthetic positive token ID range [0x40000000, 0x7FFFFFFF] used solely to track encoded image positions
+// in active_tokens_ / NcPrefixKvTracker so multi-turn vision chats reuse KV+GDP prefixes straight through images.
+// Strictly outside any real Tekken vocab ID (< 131072) and never passed to token embedding or suffix drafter.
+static constexpr int kNcImgCacheIdBase = 0x40000000;
+
+inline int nc_image_cache_token_id(const std::array<uint8_t, 32>& sha256, int tok_idx) noexcept {
+    uint64_t h0 = 0, h1 = 0, h2 = 0, h3 = 0;
+    std::memcpy(&h0, sha256.data() + 0, 8);
+    std::memcpy(&h1, sha256.data() + 8, 8);
+    std::memcpy(&h2, sha256.data() + 16, 8);
+    std::memcpy(&h3, sha256.data() + 24, 8);
+    uint64_t x = h0 ^ (h1 * 0x9E3779B97F4A7C15ULL) ^
+                 ((uint64_t)(uint32_t)tok_idx * 0xBF58476D1CE4E5B9ULL) ^ h2 ^ (h3 >> 1);
+    x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ULL;
+    x ^= x >> 27; x *= 0x94D049BB133111EBULL;
+    x ^= x >> 31;
+    return kNcImgCacheIdBase | (int)(x & 0x3FFFFFFFULL);
+}
 
 struct NcEngineOpts {
     std::string model_dir;
@@ -47,9 +68,27 @@ struct NcEngineOpts {
     bool elastic = false;               // --elastic: CUDA VMM dynamic KV <-> experts borrowing
     int kv_init_tokens = 4096;          // --kv-init: initial mapped KV tokens when elastic=true
     NcKvType kv_type = NcKvType::BF16;  // --kv: DSA K/V cache format (bf16 | q8_0 | q4_0)
+    int max_checkpoints = 32;           // --max-checkpoints N: GDP prefix checkpoints kept in host RAM
+    int conv_cache_mib = 0;             // --conversation-cache-mib N: opt-in host-RAM parked conversation cache (0 = off)
+    int conv_cache_slots = 8;           // --conversation-cache-slots N: max parked conversations
+    int conv_cache_min_tokens = 1024;   // --conversation-cache-min-tokens N: min live tokens to park
+    std::string spill_dir;              // --spill-dir PATH (or STRATA_NC_SPILL_ON_SHUTDOWN=1 -> /dev/shm/strata-nc-spill)
+    int spill_max_mib = 4096;           // --spill-max-mib N: max MiB saved to spill state on shutdown
     std::string mmproj_path;            // --mmproj PATH: optional GGUF Pixtral vision projector
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
     bool quiet = false;
+};
+
+enum class NcCheckpointKind : uint8_t {
+    Periodic     = 0,
+    GenEnd       = 1,
+    TurnEnd      = 2,
+    SystemPrefix = 3,
+};
+
+struct NcCheckpointPoint {
+    int pos = 0;
+    NcCheckpointKind kind = NcCheckpointKind::Periodic;
 };
 
 struct NcStats {
@@ -283,8 +322,15 @@ public:
     // Reset sequence state (KV caches, indexer K caches, GDP conv+ssm states, pos=0)
     void reset_state();
 
-    // Snapshot current KV+GDP state at cur_pos() into the prefix checkpoint ring (up to 4).
-    bool save_prefix_checkpoint();
+    // Snapshot current KV+GDP state at cur_pos() into the prefix checkpoint pool.
+    bool save_prefix_checkpoint(NcCheckpointKind kind = NcCheckpointKind::TurnEnd);
+
+    // Save/load live KV+GDP+checkpoints (+ parked conversations) to/from a spill file (e.g. /dev/shm).
+    bool save_spill_state(const std::string& path, std::string& err);
+    bool load_spill_state(const std::string& path, std::string& err);
+
+    size_t checkpoint_count() const;
+    size_t parked_conversation_count() const;
 
     // Reuse the longest matching KV+GDP prefix for `token_ids[0..prompt_len)` (always leaving >= 1
     // token to evaluate for logits). Restores GDP state from a checkpoint if needed, or resets to 0.
@@ -307,17 +353,21 @@ public:
 
     // Process a batch of pre-projected BF16 embeddings (T * config().dim uint16_t elements, e.g. from
     // an external vision projector) without touching the token embedding table.
+    // Optional `cache_ids` (T positive synthetic IDs >= kNcImgCacheIdBase) allow KV+GDP prefix reuse across images.
     bool forward_embeddings_bf16(const uint16_t* emb_bf16, int T,
                                  bool need_full_logits,
                                  std::vector<float>* out_last_logits,
                                  int* out_greedy_id,
-                                 std::string& err);
+                                 std::string& err,
+                                 const int* cache_ids = nullptr);
 
     bool has_mmproj() const;
     bool encode_image_file(const std::string& path, std::vector<uint16_t>& out_bf16,
-                           int& out_tokens, std::string& err) const;
+                           int& out_tokens, std::string& err,
+                           std::array<uint8_t, 32>* out_sha256 = nullptr) const;
     bool encode_image_url(const std::string& url, std::vector<uint16_t>& out_bf16,
-                          int& out_tokens, std::string& err) const;
+                          int& out_tokens, std::string& err,
+                          std::array<uint8_t, 32>* out_sha256 = nullptr) const;
 
     // Optional MTP draft + target verification step (when load_mtp=true).
     // Given the last accepted token id and the trunk's final normalized hidden state (saved internally),
@@ -346,7 +396,8 @@ private:
                             bool need_full_logits,
                             std::vector<float>* out_last_logits,
                             int* out_greedy_id,
-                            std::string& err);
+                            std::string& err,
+                            const int* cache_ids = nullptr);
 
     struct Impl;
     std::unique_ptr<Impl> impl_;
@@ -369,6 +420,198 @@ inline int nc_prefix_split_pos(const int* ids, int prompt_len, int reused, int i
         if (tok == id_inst_end || tok == id_eos) return i + 1;
     }
     return 0;
+}
+
+// Select which checkpoint to evict when the host-RAM checkpoint pool reaches capacity.
+// Preserves the pinned SystemPrefix checkpoint and the deepest checkpoint; evicts older GenEnd
+// (post-[THINK] intermediate decode states) first, then Periodic checkpoints with the smallest
+// neighbor span, then interior TurnEnd checkpoints with the smallest neighbor span.
+template <typename CheckpointVec>
+inline size_t nc_select_checkpoint_victim(const CheckpointVec& cps) {
+    const size_t n = cps.size();
+    if (n <= 1) return 0;
+
+    size_t deepest_idx = 0;
+    size_t sys_idx = n;
+    for (size_t i = 0; i < n; ++i) {
+        if (cps[i].pos > cps[deepest_idx].pos) deepest_idx = i;
+        if (cps[i].kind == NcCheckpointKind::SystemPrefix) {
+            if (sys_idx == n || cps[i].pos > cps[sys_idx].pos ||
+                (cps[i].pos == cps[sys_idx].pos && cps[i].last_used > cps[sys_idx].last_used)) {
+                sys_idx = i;
+            }
+        }
+    }
+
+    auto is_protected = [&](size_t i) -> bool {
+        return i == deepest_idx || i == sys_idx;
+    };
+
+    // 1) Evict older GenEnd checkpoints first (keep at most 1 unprotected newest GenEnd for active continuation).
+    size_t newest_gen = n;
+    int gen_unprot = 0;
+    size_t oldest_gen = n;
+    for (size_t i = 0; i < n; ++i) {
+        if (is_protected(i) || cps[i].kind != NcCheckpointKind::GenEnd) continue;
+        gen_unprot++;
+        if (newest_gen == n || cps[i].last_used > cps[newest_gen].last_used) newest_gen = i;
+        if (oldest_gen == n || cps[i].last_used < cps[oldest_gen].last_used) oldest_gen = i;
+    }
+    if (gen_unprot > 1 && oldest_gen < n && oldest_gen != newest_gen) {
+        return oldest_gen;
+    }
+    if (gen_unprot == 1 && oldest_gen < n) {
+        // Check if any TurnEnd/Periodic exists; prefer dropping the lone unprotected GenEnd over TurnEnd.
+        bool has_non_gen = false;
+        for (size_t i = 0; i < n; ++i) {
+            if (!is_protected(i) && cps[i].kind != NcCheckpointKind::GenEnd) { has_non_gen = true; break; }
+        }
+        if (has_non_gen) return oldest_gen;
+    }
+
+    // Build sorted-by-pos index order to measure neighbor spans (keeps an evenly spaced ladder).
+    std::vector<size_t> order(n);
+    for (size_t i = 0; i < n; ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return cps[a].pos < cps[b].pos;
+    });
+
+    auto pick_tightest = [&](NcCheckpointKind target_kind, size_t extra_protect) -> size_t {
+        size_t victim = n;
+        int best_span = 0x7fffffff;
+        uint64_t best_lu = UINT64_MAX;
+        for (size_t oi = 0; oi < n; ++oi) {
+            const size_t idx = order[oi];
+            if (is_protected(idx) || idx == extra_protect || cps[idx].kind != target_kind) continue;
+            const int prev_p = (oi > 0) ? cps[order[oi - 1]].pos : 0;
+            const int next_p = (oi + 1 < n) ? cps[order[oi + 1]].pos : cps[idx].pos * 2;
+            const int span = next_p - prev_p;
+            if (victim == n || span < best_span || (span == best_span && cps[idx].last_used < best_lu)) {
+                victim = idx;
+                best_span = span;
+                best_lu = cps[idx].last_used;
+            }
+        }
+        return victim;
+    };
+
+    // 2) Evict Periodic checkpoint with smallest neighbor span.
+    size_t v = pick_tightest(NcCheckpointKind::Periodic, n);
+    if (v < n) return v;
+
+    // 3) Evict interior TurnEnd checkpoint with smallest neighbor span (protect earliest TurnEnd if > 2 exist).
+    size_t earliest_turn = n;
+    int turn_count = 0;
+    for (size_t oi = 0; oi < n; ++oi) {
+        const size_t idx = order[oi];
+        if (cps[idx].kind == NcCheckpointKind::TurnEnd) {
+            if (earliest_turn == n) earliest_turn = idx;
+            turn_count++;
+        }
+    }
+    v = pick_tightest(NcCheckpointKind::TurnEnd, (turn_count > 2) ? earliest_turn : n);
+    if (v < n) return v;
+
+    // 4) Fallback: oldest unprotected checkpoint (or oldest overall).
+    size_t oldest = n;
+    for (size_t i = 0; i < n; ++i) {
+        if (is_protected(i)) continue;
+        if (oldest == n || cps[i].last_used < cps[oldest].last_used) oldest = i;
+    }
+    if (oldest < n) return oldest;
+    size_t any_old = 0;
+    for (size_t i = 1; i < n; ++i) {
+        if (cps[i].last_used < cps[any_old].last_used) any_old = i;
+    }
+    return any_old;
+}
+
+// Collect sorted, deduplicated checkpoint positions strictly in (reused, prompt_len) for a prefill:
+//   - SystemPrefix right after [/MODEL_SETTINGS] / [/AVAILABLE_TOOLS] / [/SYSTEM_PROMPT] before the first [INST]
+//   - TurnEnd at [/INST] and </s> boundaries (thinned to >= 2048 tokens in interior of massive fresh prefills,
+//     always keeping the first turn boundary and the last 4 turn boundaries)
+//   - Periodic checkpoints every `stride` (default 8192) tokens when no other checkpoint lies within stride/2
+inline std::vector<NcCheckpointPoint> nc_collect_checkpoint_points(
+    const int* ids, int prompt_len, int reused,
+    int id_eos, int id_inst, int id_inst_end,
+    int id_settings_end, int id_avail_tools_end, int id_sys_end,
+    int stride = 8192) {
+    std::vector<NcCheckpointPoint> out;
+    if (!ids || prompt_len < 17) return out;
+    const int lo = std::max(16, reused + 1);
+    const int hi = prompt_len - 1;
+    if (lo > hi) return out;
+
+    // 1) System+tools+settings preamble boundary before the first [INST]
+    int first_inst = prompt_len;
+    for (int i = 0; i < prompt_len; ++i) {
+        if (ids[i] == id_inst) { first_inst = i; break; }
+    }
+    int sys_pos = 0;
+    for (int i = first_inst - 1; i >= 0; --i) {
+        const int t = ids[i];
+        if (t == id_settings_end || t == id_avail_tools_end || t == id_sys_end) {
+            sys_pos = i + 1;
+            break;
+        }
+    }
+    if (sys_pos >= lo && sys_pos <= hi) {
+        out.push_back({sys_pos, NcCheckpointKind::SystemPrefix});
+    }
+
+    // 2) Turn boundaries ([/INST] and </s>)
+    std::vector<int> turns;
+    for (int i = lo - 1; i < hi; ++i) {
+        const int t = ids[i];
+        if (t == id_inst_end || t == id_eos) {
+            const int p = i + 1;
+            if (p >= lo && p <= hi && p != sys_pos) turns.push_back(p);
+        }
+    }
+    if (turns.size() <= 6) {
+        for (int p : turns) out.push_back({p, NcCheckpointKind::TurnEnd});
+    } else {
+        // Keep first turn boundary, last 4 turn boundaries, and interior boundaries >= 2048 tokens apart.
+        const size_t keep_tail = turns.size() - 4;
+        int last_kept = turns[0];
+        out.push_back({last_kept, NcCheckpointKind::TurnEnd});
+        for (size_t i = 1; i < keep_tail; ++i) {
+            if (turns[i] - last_kept >= 2048 && turns[keep_tail] - turns[i] >= 1024) {
+                out.push_back({turns[i], NcCheckpointKind::TurnEnd});
+                last_kept = turns[i];
+            }
+        }
+        for (size_t i = keep_tail; i < turns.size(); ++i) {
+            out.push_back({turns[i], NcCheckpointKind::TurnEnd});
+        }
+    }
+
+    // 3) Periodic stride checkpoints aligned to `stride` when no checkpoint lies within stride/2
+    if (stride >= 1024) {
+        const int half = stride / 2;
+        int p = ((lo + stride - 1) / stride) * stride;
+        for (; p <= hi; p += stride) {
+            bool near_existing = false;
+            for (const auto& cp : out) {
+                if (std::abs(cp.pos - p) < half) { near_existing = true; break; }
+            }
+            if (!near_existing) out.push_back({p, NcCheckpointKind::Periodic});
+        }
+    }
+
+    std::sort(out.begin(), out.end(), [](const NcCheckpointPoint& a, const NcCheckpointPoint& b) {
+        if (a.pos != b.pos) return a.pos < b.pos;
+        return (uint8_t)a.kind > (uint8_t)b.kind;
+    });
+    // Deduplicate identical positions, keeping the highest-priority kind
+    size_t w = 0;
+    for (size_t i = 0; i < out.size(); ++i) {
+        if (w == 0 || out[i].pos != out[w - 1].pos) {
+            out[w++] = out[i];
+        }
+    }
+    out.resize(w);
+    return out;
 }
 
 // Assign top VRAM + Peer VRAM expert slots from a priority-ordered expert list `ordered`.

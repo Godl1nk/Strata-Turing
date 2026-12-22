@@ -39,34 +39,24 @@ inline int nc_argmax_logits(const float* logits, int V) {
     return best;
 }
 
-inline void nc_sampling_dist(const float* logits, int V, const NcSamplingParams& sp, NcSamplingDist& d) {
+inline void nc_sampling_dist_from_cands(std::vector<std::pair<float, int>>& cands, float max_l, int argmax_id,
+                                        const NcSamplingParams& sp, NcSamplingDist& d) {
     d.ids.clear();
     d.w.clear();
     d.total = 0.0;
     d.greedy = false;
     auto set_greedy = [&]() {
-        d.ids.assign(1, nc_argmax_logits(logits, V));
+        d.ids.assign(1, argmax_id);
         d.w.assign(1, 1.0);
         d.total = 1.0;
         d.greedy = true;
     };
-    if (sp.temp <= 0.0f) { set_greedy(); return; }
+    if (sp.temp <= 0.0f || cands.empty()) { set_greedy(); return; }
 
-    float max_l = logits[0];
-    for (int i = 1; i < V; ++i) if (logits[i] > max_l) max_l = logits[i];
     const float inv_t = 1.0f / sp.temp;
-
-    // Pre-filter candidates using min_p in log-space for fast O(V) sampling over the 262k vocab
-    float min_logit_cut = -1e30f;
-    if (sp.min_p > 0.0f && sp.min_p < 1.0f) min_logit_cut = max_l + sp.temp * std::log(sp.min_p);
-    std::vector<std::pair<float, int>> cands;
-    cands.reserve(4096);
-    for (int i = 0; i < V; ++i) {
-        if (logits[i] >= min_logit_cut) cands.push_back({logits[i], i});
-    }
-    if (cands.empty()) { set_greedy(); return; }
-
-    std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) {
+        return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+    });
     if (sp.top_k > 0 && (int)cands.size() > sp.top_k) cands.resize((size_t)sp.top_k);
 
     double sum = 0.0;
@@ -93,6 +83,30 @@ inline void nc_sampling_dist(const float* logits, int V, const NcSamplingParams&
         d.w[i] = probs[i];
         d.total += probs[i];
     }
+}
+
+inline void nc_sampling_dist(const float* logits, int V, const NcSamplingParams& sp, NcSamplingDist& d) {
+    if (sp.temp <= 0.0f) {
+        std::vector<std::pair<float, int>> empty;
+        nc_sampling_dist_from_cands(empty, 0.0f, nc_argmax_logits(logits, V), sp, d);
+        return;
+    }
+
+    int best_id = 0;
+    float max_l = logits[0];
+    for (int i = 1; i < V; ++i) {
+        if (logits[i] > max_l) { max_l = logits[i]; best_id = i; }
+    }
+
+    // Pre-filter candidates using min_p in log-space for fast O(V) sampling over the 262k vocab
+    float min_logit_cut = -1e30f;
+    if (sp.min_p > 0.0f && sp.min_p < 1.0f) min_logit_cut = max_l + sp.temp * std::log(sp.min_p);
+    std::vector<std::pair<float, int>> cands;
+    cands.reserve(4096);
+    for (int i = 0; i < V; ++i) {
+        if (logits[i] >= min_logit_cut) cands.push_back({logits[i], i});
+    }
+    nc_sampling_dist_from_cands(cands, max_l, best_id, sp, d);
 }
 
 inline int nc_sample_dist(const NcSamplingDist& d, std::mt19937_64& rng) {

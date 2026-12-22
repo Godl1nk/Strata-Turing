@@ -420,6 +420,13 @@ static inline bool send_str(nc_sock_t fd, const std::string& s) {
     return send_all(fd, s.data(), s.size());
 }
 
+static inline std::string to_lower_ascii(std::string s) {
+    for (char& c : s) {
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    }
+    return s;
+}
+
 static inline bool is_loopback_host(const std::string& host) {
     if (host == "localhost" || host == "::1") return true;
     if (host.empty() || host == "0.0.0.0") return false;
@@ -457,19 +464,29 @@ static inline bool is_loopback_origin(const std::string& origin) {
     return false;
 }
 
-static inline std::string build_cors_headers(bool bind_loopback, const std::string& req_origin) {
-    if (bind_loopback) {
-        return "Access-Control-Allow-Origin: *\r\n"
-               "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-               "Access-Control-Allow-Headers: Content-Type, Authorization\r\n";
+static inline bool is_loopback_host_header(const std::string& hdr_host) {
+    if (hdr_host.empty()) return true;
+    std::string h = hdr_host;
+    if (!h.empty() && h.front() == '[') {
+        size_t close = h.find(']');
+        if (close == std::string::npos) return false;
+        h = h.substr(1, close - 1);
+    } else {
+        size_t colon = h.rfind(':');
+        if (colon != std::string::npos) h.resize(colon);
     }
+    return is_loopback_host(to_lower_ascii(h));
+}
+
+static inline std::string build_cors_headers(bool bind_loopback, const std::string& req_origin) {
+    (void)bind_loopback;
     if (is_loopback_origin(req_origin)) {
         return "Access-Control-Allow-Origin: " + req_origin + "\r\n"
                "Vary: Origin\r\n"
                "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
                "Access-Control-Allow-Headers: Content-Type, Authorization\r\n";
     }
-    // Non-loopback bind: never emit wildcard Access-Control-Allow-Origin: *
+    // Never emit wildcard Access-Control-Allow-Origin: * (blocks arbitrary web tabs calling localhost)
     return "Vary: Origin\r\n";
 }
 
@@ -491,13 +508,6 @@ struct HttpRequest {
     std::map<std::string, std::string> headers;
     std::string body;
 };
-
-static inline std::string to_lower_ascii(std::string s) {
-    for (char& c : s) {
-        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-    }
-    return s;
-}
 
 static inline bool decode_chunked_body(const std::string& raw, std::string& out) {
     out.clear();
@@ -740,6 +750,21 @@ inline int run_openai_http_server(NcEngine& eng,
         if (auto oit = req.headers.find("origin"); oit != req.headers.end()) req_origin = oit->second;
         const std::string cors_hdrs = build_cors_headers(bind_loopback, req_origin);
 
+        if (bind_loopback) {
+            if (auto hit = req.headers.find("host"); hit != req.headers.end() && !is_loopback_host_header(hit->second)) {
+                send_json_response(cli, 403, "Forbidden",
+                    "{\"error\":{\"message\":\"Forbidden Host header\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
+                nc_close_sock(cli);
+                continue;
+            }
+            if (!req_origin.empty() && !is_loopback_origin(req_origin)) {
+                send_json_response(cli, 403, "Forbidden",
+                    "{\"error\":{\"message\":\"Cross-origin requests from non-loopback origins are forbidden\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
+                nc_close_sock(cli);
+                continue;
+            }
+        }
+
         if (req.method == "OPTIONS") {
             std::string resp =
                 "HTTP/1.1 204 No Content\r\n" +
@@ -819,12 +844,16 @@ inline int run_openai_http_server(NcEngine& eng,
 
         std::vector<TekkenTokenizer::ChatMessage> msgs;
         std::vector<std::string> image_urls;
+        std::vector<std::vector<size_t>> user_turn_imgs;
+        std::vector<size_t> orphan_imgs;
+        std::string prev_norm_role;
         msgs.reserve(jmsgs->arr.size());
         for (const auto& jm : jmsgs->arr) {
             if (jm.type != JVal::Obj) continue;
             TekkenTokenizer::ChatMessage m;
+            std::vector<std::string> m_imgs;
             if (const auto* r = jm.get("role")) m.role = r->as_str("user");
-            if (const auto* c = jm.get("content")) m.content = extract_message_text(*c, &image_urls);
+            if (const auto* c = jm.get("content")) m.content = extract_message_text(*c, &m_imgs);
             if (const auto* rc = jm.get("reasoning_content")) m.reasoning_content = rc->as_str();
             if (const auto* tcs = jm.get("tool_calls"); tcs && tcs->type == JVal::Arr) {
                 for (const auto& jtc : tcs->arr) {
@@ -840,7 +869,33 @@ inline int run_openai_http_server(NcEngine& eng,
                     if (!tc.name.empty()) m.tool_calls.push_back(std::move(tc));
                 }
             }
+            if (m.role != "system" && m.role != "developer") {
+                const std::string eff_role =
+                    (m.role == "assistant") ? "assistant" : ((m.role == "tool") ? "tool" : "user");
+                if (eff_role == "user") {
+                    if (prev_norm_role != "user") user_turn_imgs.emplace_back();
+                    for (auto& u : m_imgs) {
+                        user_turn_imgs.back().push_back(image_urls.size());
+                        image_urls.push_back(std::move(u));
+                    }
+                } else {
+                    for (auto& u : m_imgs) {
+                        orphan_imgs.push_back(image_urls.size());
+                        image_urls.push_back(std::move(u));
+                    }
+                }
+                prev_norm_role = eff_role;
+            } else {
+                for (auto& u : m_imgs) {
+                    orphan_imgs.push_back(image_urls.size());
+                    image_urls.push_back(std::move(u));
+                }
+            }
             msgs.push_back(std::move(m));
+        }
+        if (!orphan_imgs.empty()) {
+            if (user_turn_imgs.empty()) user_turn_imgs.emplace_back();
+            for (size_t idx : orphan_imgs) user_turn_imgs.back().push_back(idx);
         }
 
         std::string tools_json;
@@ -898,61 +953,156 @@ inline int run_openai_http_server(NcEngine& eng,
         std::string comp_id = "chatcmpl-nc-" + std::to_string(created_ts) + "-" + std::to_string(req_counter);
 
         std::string err;
-        const int cache_n = eng.reuse_prefix(prompt_ids.data(), (int)prompt_ids.size(), err);
-        if (cache_n < 0) {
-            send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
-            nc_close_sock(cli);
-            continue;
-        }
-        const int delta_n = (int)prompt_ids.size() - cache_n;
         eng.reset_stats();
         std::mt19937_64 rng(seed);
         std::vector<float> logits;
         int next_id = 0;
+        int cache_n = 0;
+        int delta_n = 0;
         auto t_pp0 = std::chrono::steady_clock::now();
 
-        // Save a prefix checkpoint at the deepest turn boundary ([/INST] or EOS) before the tail so
-        // follow-up turns and branched retries reuse the KV+GDP prefix even when Mistral v15 appends
-        // [THINK][/THINK] (reasoning_effort=none) or omits historical [THINK]...[/THINK] blocks.
-        const int split_pos = nc_prefix_split_pos(
-            prompt_ids.data(), (int)prompt_ids.size(), cache_n,
-            TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST_END);
-        if (split_pos > cache_n && split_pos < (int)prompt_ids.size()) {
-            if (!eng.forward_tokens(prompt_ids.data() + cache_n, split_pos - cache_n, false, nullptr, nullptr, err)) {
+        if (!image_urls.empty() && !eng.has_mmproj()) {
+            send_json_response(cli, 400, "Bad Request",
+                "{\"error\":{\"message\":\"Image input was provided but no --mmproj vision encoder is loaded\",\"type\":\"invalid_request_error\"}}",
+                cors_hdrs);
+            nc_close_sock(cli);
+            continue;
+        }
+
+        if (!image_urls.empty() && eng.has_mmproj()) {
+            struct HttpEncImg {
+                std::vector<uint16_t> bf16;
+                std::vector<int> cache_ids;
+                int tokens = 0;
+            };
+            std::vector<HttpEncImg> enc_imgs(image_urls.size());
+            bool img_ok = true;
+            for (size_t k = 0; k < image_urls.size(); ++k) {
+                std::array<uint8_t, 32> sha{};
+                if (!eng.encode_image_url(image_urls[k], enc_imgs[k].bf16, enc_imgs[k].tokens, err, &sha)) {
+                    img_ok = false;
+                    break;
+                }
+                enc_imgs[k].cache_ids.resize((size_t)enc_imgs[k].tokens);
+                for (int j = 0; j < enc_imgs[k].tokens; ++j) {
+                    enc_imgs[k].cache_ids[(size_t)j] = nc_image_cache_token_id(sha, j);
+                }
+            }
+            if (!img_ok) {
+                send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
+                nc_close_sock(cli);
+                continue;
+            }
+            std::vector<int> inst_positions;
+            for (int i = 0; i < (int)prompt_ids.size(); ++i) {
+                if (prompt_ids[(size_t)i] == TekkenTokenizer::ID_INST) inst_positions.push_back(i);
+            }
+            static const int kImgEndId = TekkenTokenizer::ID_IMG_END;
+            struct HttpOp { bool is_img; const int* ids; const uint16_t* emb; int len; };
+            std::vector<HttpOp> ops;
+            std::vector<int> expanded_ids;
+            auto push_op = [&](bool is_img, const int* idp, const uint16_t* embp, int len) {
+                if (len <= 0) return;
+                ops.push_back({is_img, idp, embp, len});
+                expanded_ids.insert(expanded_ids.end(), idp, idp + len);
+            };
+            if (inst_positions.size() == user_turn_imgs.size() && !inst_positions.empty()) {
+                int cursor = 0;
+                for (size_t u = 0; u < inst_positions.size(); ++u) {
+                    const int split = inst_positions[u] + 1;
+                    push_op(false, prompt_ids.data() + cursor, nullptr, split - cursor);
+                    for (size_t k : user_turn_imgs[u]) {
+                        push_op(true, enc_imgs[k].cache_ids.data(), enc_imgs[k].bf16.data(), enc_imgs[k].tokens);
+                        push_op(false, &kImgEndId, nullptr, 1);
+                    }
+                    cursor = split;
+                }
+                push_op(false, prompt_ids.data() + cursor, nullptr, (int)prompt_ids.size() - cursor);
+            } else {
+                const int inst_split = inst_positions.empty() ? 1 : (inst_positions.back() + 1);
+                push_op(false, prompt_ids.data(), nullptr, inst_split);
+                for (size_t k = 0; k < enc_imgs.size(); ++k) {
+                    push_op(true, enc_imgs[k].cache_ids.data(), enc_imgs[k].bf16.data(), enc_imgs[k].tokens);
+                    push_op(false, &kImgEndId, nullptr, 1);
+                }
+                push_op(false, prompt_ids.data() + inst_split, nullptr, (int)prompt_ids.size() - inst_split);
+            }
+            if ((int)expanded_ids.size() >= opts.max_ctx) {
+                send_json_response(cli, 400, "Bad Request",
+                    "{\"error\":{\"message\":\"Prompt with images exceeds configured max_ctx\",\"type\":\"invalid_request_error\"}}",
+                    cors_hdrs);
+                nc_close_sock(cli);
+                continue;
+            }
+            room = opts.max_ctx - (int)expanded_ids.size();
+            if (max_tokens > room) max_tokens = room;
+
+            cache_n = eng.reuse_prefix(expanded_ids.data(), (int)expanded_ids.size(), err);
+            if (cache_n < 0) {
                 send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
                 nc_close_sock(cli);
                 continue;
             }
-            eng.save_prefix_checkpoint();
-            if (!eng.forward_and_sample(prompt_ids.data() + split_pos, (int)prompt_ids.size() - split_pos,
-                                        temp, top_p, min_p, top_k, rng(), &next_id, err)) {
+            delta_n = (int)expanded_ids.size() - cache_n;
+            const int split_pos = nc_prefix_split_pos(
+                expanded_ids.data(), (int)expanded_ids.size(), cache_n,
+                TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST_END);
+            int op_base = 0;
+            for (const auto& op : ops) {
+                if (!img_ok) break;
+                if (op_base + op.len <= cache_n) { op_base += op.len; continue; }
+                int op_off = std::max(0, cache_n - op_base);
+                while (op_off < op.len && img_ok) {
+                    const int abs_pos = op_base + op_off;
+                    int seg = op.len - op_off;
+                    if (split_pos > abs_pos && abs_pos + seg > split_pos) seg = split_pos - abs_pos;
+                    const bool is_last = (abs_pos + seg == (int)expanded_ids.size());
+                    if (op.is_img) {
+                        img_ok = eng.forward_embeddings_bf16(
+                            op.emb + (size_t)op_off * (size_t)eng.config().dim, seg,
+                            false, nullptr, is_last ? &next_id : nullptr, err, op.ids + op_off);
+                    } else if (is_last) {
+                        img_ok = eng.forward_and_sample(op.ids + op_off, seg,
+                                                        temp, top_p, min_p, top_k, rng(), &next_id, err);
+                    } else {
+                        img_ok = eng.forward_tokens(op.ids + op_off, seg, false, nullptr, nullptr, err);
+                    }
+                    op_off += seg;
+                    if (img_ok && split_pos > 0 && abs_pos + seg == split_pos && eng.cur_pos() >= 16) {
+                        eng.save_prefix_checkpoint();
+                    }
+                }
+                op_base += op.len;
+            }
+            if (!img_ok) {
                 send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
                 nc_close_sock(cli);
                 continue;
             }
         } else {
-            if (!image_urls.empty() && eng.has_mmproj() && cache_n == 0) {
-                int inst_split = 1;
-                for (int i = (int)prompt_ids.size() - 1; i >= 0; --i) {
-                    if (prompt_ids[(size_t)i] == TekkenTokenizer::ID_INST) { inst_split = i + 1; break; }
+            cache_n = eng.reuse_prefix(prompt_ids.data(), (int)prompt_ids.size(), err);
+            if (cache_n < 0) {
+                send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
+                nc_close_sock(cli);
+                continue;
+            }
+            delta_n = (int)prompt_ids.size() - cache_n;
+
+            // Save a prefix checkpoint at the deepest turn boundary ([/INST] or EOS) before the tail so
+            // follow-up turns and branched retries reuse the KV+GDP prefix even when Mistral v15 appends
+            // [THINK][/THINK] (reasoning_effort=none) or omits historical [THINK]...[/THINK] blocks.
+            const int split_pos = nc_prefix_split_pos(
+                prompt_ids.data(), (int)prompt_ids.size(), cache_n,
+                TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST_END);
+            if (split_pos > cache_n && split_pos < (int)prompt_ids.size()) {
+                if (!eng.forward_tokens(prompt_ids.data() + cache_n, split_pos - cache_n, false, nullptr, nullptr, err)) {
+                    send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
+                    nc_close_sock(cli);
+                    continue;
                 }
-                bool img_ok = eng.forward_tokens(prompt_ids.data(), inst_split, false, nullptr, nullptr, err);
-                for (const auto& u : image_urls) {
-                    if (!img_ok) break;
-                    std::vector<uint16_t> img_bf16;
-                    int img_toks = 0;
-                    img_ok = eng.encode_image_url(u, img_bf16, img_toks, err) &&
-                             eng.forward_embeddings_bf16(img_bf16.data(), img_toks, false, nullptr, nullptr, err);
-                    if (img_ok) {
-                        const int img_end_id = 13; // [IMG_END]
-                        img_ok = eng.forward_tokens(&img_end_id, 1, false, nullptr, nullptr, err);
-                    }
-                }
-                if (img_ok) {
-                    img_ok = eng.forward_and_sample(prompt_ids.data() + inst_split, (int)prompt_ids.size() - inst_split,
-                                                    temp, top_p, min_p, top_k, rng(), &next_id, err);
-                }
-                if (!img_ok) {
+                eng.save_prefix_checkpoint();
+                if (!eng.forward_and_sample(prompt_ids.data() + split_pos, (int)prompt_ids.size() - split_pos,
+                                            temp, top_p, min_p, top_k, rng(), &next_id, err)) {
                     send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
                     nc_close_sock(cli);
                     continue;
@@ -966,7 +1116,7 @@ inline int run_openai_http_server(NcEngine& eng,
         }
         auto t_pp1 = std::chrono::steady_clock::now();
         double pp_ms = std::chrono::duration<double, std::milli>(t_pp1 - t_pp0).count();
-        if ((int)prompt_ids.size() >= 16) eng.save_prefix_checkpoint();
+        if (eng.cur_pos() >= 16) eng.save_prefix_checkpoint();
 
         bool client_alive = true;
         if (stream) {

@@ -783,47 +783,59 @@ k_kquant_gemv(const uint8_t* __restrict__ W,
     }
 }
 
-// Vectorized F16 / F32 GEMV for M <= 4 (e.g. ffn_gate_inp F32 [512, 3072] or F16 weights)
-template <typename OutT>
+// Vectorized F16 GEMV for M <= 6 (compile-time M_CONST eliminates inner-loop branches & register waste)
+template <typename OutT, int M_CONST>
 __global__ void __launch_bounds__(128, 4)
-k_f16_gemv_vec(const __nv_bfloat16* __restrict__ A,
-               const __half* __restrict__ W,
-               OutT* __restrict__ C, int M, int N, int K) {
+k_f16_gemv_m(const __nv_bfloat16* __restrict__ A,
+             const __half* __restrict__ W,
+             OutT* __restrict__ C, int N, int K) {
     const int warp_id = threadIdx.x >> 5;
     const int lane    = threadIdx.x & 31;
     const int row     = blockIdx.x * 4 + warp_id;
     if (row >= N) return;
     const int K8 = K >> 3;
     const uint4* wr = reinterpret_cast<const uint4*>(W + (int64_t)row * K);
-    float acc[6] = {0, 0, 0, 0, 0, 0};
+    float acc[M_CONST];
+    #pragma unroll
+    for (int m = 0; m < M_CONST; ++m) acc[m] = 0.0f;
     for (int i = lane; i < K8; i += 32) {
         uint4 wv = __ldg(wr + i);
         const __half2* wh = reinterpret_cast<const __half2*>(&wv);
         float2 w0 = __half22float2(wh[0]), w1 = __half22float2(wh[1]);
         float2 w2 = __half22float2(wh[2]), w3 = __half22float2(wh[3]);
         #pragma unroll
-        for (int m = 0; m < 6; ++m) {
-            if (m < M) {
-                uint4 av = __ldg(reinterpret_cast<const uint4*>(A + (int64_t)m * K) + i);
-                const __nv_bfloat16* ab = reinterpret_cast<const __nv_bfloat16*>(&av);
-                float s = acc[m];
-                s = fmaf(kq_bf16_to_f32(ab[0]), w0.x, s); s = fmaf(kq_bf16_to_f32(ab[1]), w0.y, s);
-                s = fmaf(kq_bf16_to_f32(ab[2]), w1.x, s); s = fmaf(kq_bf16_to_f32(ab[3]), w1.y, s);
-                s = fmaf(kq_bf16_to_f32(ab[4]), w2.x, s); s = fmaf(kq_bf16_to_f32(ab[5]), w2.y, s);
-                s = fmaf(kq_bf16_to_f32(ab[6]), w3.x, s); s = fmaf(kq_bf16_to_f32(ab[7]), w3.y, s);
-                acc[m] = s;
-            }
+        for (int m = 0; m < M_CONST; ++m) {
+            uint4 av = __ldg(reinterpret_cast<const uint4*>(A + (int64_t)m * K) + i);
+            const __nv_bfloat16* ab = reinterpret_cast<const __nv_bfloat16*>(&av);
+            float s = acc[m];
+            s = fmaf(kq_bf16_to_f32(ab[0]), w0.x, s); s = fmaf(kq_bf16_to_f32(ab[1]), w0.y, s);
+            s = fmaf(kq_bf16_to_f32(ab[2]), w1.x, s); s = fmaf(kq_bf16_to_f32(ab[3]), w1.y, s);
+            s = fmaf(kq_bf16_to_f32(ab[4]), w2.x, s); s = fmaf(kq_bf16_to_f32(ab[5]), w2.y, s);
+            s = fmaf(kq_bf16_to_f32(ab[6]), w3.x, s); s = fmaf(kq_bf16_to_f32(ab[7]), w3.y, s);
+            acc[m] = s;
         }
     }
     #pragma unroll
-    for (int m = 0; m < 6; ++m) {
-        if (m < M) {
-            float s = kq_warp_sum(acc[m]);
-            if (lane == 0) {
-                if constexpr (sizeof(OutT) == 4) C[(int64_t)m * N + row] = s;
-                else C[(int64_t)m * N + row] = kq_f32_to_bf16(s);
-            }
+    for (int m = 0; m < M_CONST; ++m) {
+        float s = kq_warp_sum(acc[m]);
+        if (lane == 0) {
+            if constexpr (sizeof(OutT) == 4) C[(int64_t)m * N + row] = s;
+            else C[(int64_t)m * N + row] = kq_f32_to_bf16(s);
         }
+    }
+}
+
+template <typename OutT>
+static inline void launch_f16_gemv_small(const __nv_bfloat16* A, const __half* W, OutT* C,
+                                         int M, int N, int K, cudaStream_t stream) {
+    const int blocks = (N + 3) / 4;
+    switch (M) {
+        case 1: k_f16_gemv_m<OutT, 1><<<blocks, 128, 0, stream>>>(A, W, C, N, K); break;
+        case 2: k_f16_gemv_m<OutT, 2><<<blocks, 128, 0, stream>>>(A, W, C, N, K); break;
+        case 3: k_f16_gemv_m<OutT, 3><<<blocks, 128, 0, stream>>>(A, W, C, N, K); break;
+        case 4: k_f16_gemv_m<OutT, 4><<<blocks, 128, 0, stream>>>(A, W, C, N, K); break;
+        case 5: k_f16_gemv_m<OutT, 5><<<blocks, 128, 0, stream>>>(A, W, C, N, K); break;
+        default: k_f16_gemv_m<OutT, 6><<<blocks, 128, 0, stream>>>(A, W, C, N, K); break;
     }
 }
 
@@ -1005,9 +1017,66 @@ k_dequant_q8_0(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t 
     dst[b * 32 + lane] = cvt_f32_dst<DstT>(d * (float)q);
 }
 
+// Coalesced shared-memory Q8_0 -> FP16 dequant: 32 blocks (1088 B = 272 u32) per 256-thread CTA, 8B uint2 stores
+__global__ void __launch_bounds__(256, 4)
+k_dequant_q8_0_f16_vec(const uint8_t* __restrict__ src, __half* __restrict__ dst, int64_t nb) {
+    __shared__ uint32_t smem[272];
+    const int64_t b0 = (int64_t)blockIdx.x * 32;
+    const int tid = threadIdx.x;
+    if (b0 + 32 <= nb) {
+        const uint32_t* s32 = reinterpret_cast<const uint32_t*>(src + (size_t)b0 * 34u);
+        smem[tid] = __ldg(s32 + tid);
+        if (tid < 16) smem[256 + tid] = __ldg(s32 + 256 + tid);
+        __syncthreads();
+        const int lb = tid >> 3;
+        const int q4 = tid & 7;
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(smem) + lb * 34;
+        const uint16_t dh = (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+        const float d = __half2float(*reinterpret_cast<const __half*>(&dh));
+        const uint8_t* qp = p + 2 + q4 * 4;
+        const __half2 h0 = __floats2half2_rn(d * (float)(int8_t)qp[0], d * (float)(int8_t)qp[1]);
+        const __half2 h1 = __floats2half2_rn(d * (float)(int8_t)qp[2], d * (float)(int8_t)qp[3]);
+        uint2 out;
+        out.x = *reinterpret_cast<const uint32_t*>(&h0);
+        out.y = *reinterpret_cast<const uint32_t*>(&h1);
+        reinterpret_cast<uint2*>(dst)[(size_t)(b0 + lb) * 8u + (size_t)q4] = out;
+        return;
+    }
+    const int lb = tid >> 3;
+    const int q4 = tid & 7;
+    const int64_t b = b0 + lb;
+    if (b >= nb) return;
+    const uint8_t* p = src + (size_t)b * 34u;
+    const float d = ld_f16_f32(p);
+    const uint8_t* qp = p + 2 + q4 * 4;
+    const __half2 h0 = __floats2half2_rn(d * (float)(int8_t)__ldg(qp + 0), d * (float)(int8_t)__ldg(qp + 1));
+    const __half2 h1 = __floats2half2_rn(d * (float)(int8_t)__ldg(qp + 2), d * (float)(int8_t)__ldg(qp + 3));
+    uint2 out;
+    out.x = *reinterpret_cast<const uint32_t*>(&h0);
+    out.y = *reinterpret_cast<const uint32_t*>(&h1);
+    reinterpret_cast<uint2*>(dst)[(size_t)b * 8u + (size_t)q4] = out;
+}
+
 __global__ void k_kq_bf16_to_f16(const __nv_bfloat16* __restrict__ in, __half* __restrict__ out, int64_t n) {
     int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) out[i] = __float2half(kq_bf16_to_f32(in[i]));
+    if (i < n) out[i] = __float2half_rn(fminf(fmaxf(kq_bf16_to_f32(in[i]), -65504.f), 65504.f));
+}
+
+__global__ void k_kq_bf16_to_f16_vec8(const uint4* __restrict__ in, uint4* __restrict__ out, int64_t n8) {
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n8) {
+        const uint4 u = in[i];
+        const uint32_t w[4] = {u.x, u.y, u.z, u.w};
+        uint32_t o[4];
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const float lo = fminf(fmaxf(__uint_as_float(w[q] << 16), -65504.f), 65504.f);
+            const float hi = fminf(fmaxf(__uint_as_float(w[q] & 0xFFFF0000u), -65504.f), 65504.f);
+            const __half2 h = __floats2half2_rn(lo, hi);
+            o[q] = *reinterpret_cast<const uint32_t*>(&h);
+        }
+        out[i] = make_uint4(o[0], o[1], o[2], o[3]);
+    }
 }
 
 __global__ void k_kq_bf16_to_f32(const __nv_bfloat16* __restrict__ in, float* __restrict__ out, int64_t n) {
@@ -1023,6 +1092,44 @@ __global__ void k_kq_f32_to_bf16(const float* __restrict__ in, __nv_bfloat16* __
 __global__ void k_kq_f16_to_bf16(const __half* __restrict__ in, __nv_bfloat16* __restrict__ out, int64_t n) {
     int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = kq_f32_to_bf16(__half2float(in[i]));
+}
+
+__global__ void k_kq_f16_to_bf16_vec8(const uint4* __restrict__ in, uint4* __restrict__ out, int64_t n8) {
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n8) {
+        const uint4 u = in[i];
+        const uint32_t w[4] = {u.x, u.y, u.z, u.w};
+        uint32_t o[4];
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const __half2 h = *reinterpret_cast<const __half2*>(&w[q]);
+            const float2 f = __half22float2(h);
+            const uint32_t lo = (uint32_t)__bfloat16_as_ushort(kq_f32_to_bf16(f.x));
+            const uint32_t hi = (uint32_t)__bfloat16_as_ushort(kq_f32_to_bf16(f.y));
+            o[q] = lo | (hi << 16);
+        }
+        out[i] = make_uint4(o[0], o[1], o[2], o[3]);
+    }
+}
+
+static inline void launch_kq_bf16_to_f16(const __nv_bfloat16* in, __half* out, int64_t n, cudaStream_t stream) {
+    if ((n & 7) == 0 && (reinterpret_cast<uintptr_t>(in) & 15) == 0 && (reinterpret_cast<uintptr_t>(out) & 15) == 0) {
+        int64_t n8 = n >> 3;
+        k_kq_bf16_to_f16_vec8<<<(int)((n8 + 255) / 256), 256, 0, stream>>>(
+            reinterpret_cast<const uint4*>(in), reinterpret_cast<uint4*>(out), n8);
+    } else {
+        k_kq_bf16_to_f16<<<(int)((n + 255) / 256), 256, 0, stream>>>(in, out, n);
+    }
+}
+
+static inline void launch_kq_f16_to_bf16(const __half* in, __nv_bfloat16* out, int64_t n, cudaStream_t stream) {
+    if ((n & 7) == 0 && (reinterpret_cast<uintptr_t>(in) & 15) == 0 && (reinterpret_cast<uintptr_t>(out) & 15) == 0) {
+        int64_t n8 = n >> 3;
+        k_kq_f16_to_bf16_vec8<<<(int)((n8 + 255) / 256), 256, 0, stream>>>(
+            reinterpret_cast<const uint4*>(in), reinterpret_cast<uint4*>(out), n8);
+    } else {
+        k_kq_f16_to_bf16<<<(int)((n + 255) / 256), 256, 0, stream>>>(in, out, n);
+    }
 }
 
 __global__ void k_kq_f16_to_f32(const __half* __restrict__ in, float* __restrict__ out, int64_t n) {
@@ -1399,6 +1506,12 @@ template <typename DstT>
 void launch_dequant_t(NcQuantType qt, const uint8_t* src, DstT* dst, int64_t total_elems, cudaStream_t stream) {
     if (qt == NcQuantType::Q8_0) {
         int64_t nb = total_elems / 32;
+        if constexpr (std::is_same<DstT, __half>::value) {
+            if (((uintptr_t)src & 3u) == 0 && ((uintptr_t)dst & 7u) == 0) {
+                k_dequant_q8_0_f16_vec<<<(int)((nb + 31) / 32), 256, 0, stream>>>(src, dst, nb);
+                return;
+            }
+        }
         k_dequant_q8_0<DstT><<<(int)((nb + 3) / 4), 128, 0, stream>>>(src, dst, nb);
     } else {
         int64_t nsb = total_elems / 256;
@@ -1457,8 +1570,8 @@ void nc_kquant_linear(cublasHandle_t handle,
         if (M <= 6 || deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need_f16)) {
             for (int m = 0; m < M; m += 6) {
                 int mc = (M - m < 6) ? (M - m) : 6;
-                k_f16_gemv_vec<__nv_bfloat16><<<(N + 3) / 4, 128, 0, stream>>>(
-                    A + (int64_t)m * K, reinterpret_cast<const __half*>(W.raw), C + (int64_t)m * N, mc, N, K);
+                launch_f16_gemv_small<__nv_bfloat16>(
+                    A + (int64_t)m * K, reinterpret_cast<const __half*>(W.raw), C + (int64_t)m * N, mc, N, K, stream);
             }
             return;
         }
@@ -1478,11 +1591,11 @@ void nc_kquant_linear(cublasHandle_t handle,
         }
         __half* a_f16 = reinterpret_cast<__half*>(deq_scratch);
         __half* c_f16 = a_f16 + (int64_t)M * K;
-        k_kq_bf16_to_f16<<<((int64_t)M * K + 255) / 256, 256, 0, stream>>>(A, a_f16, (int64_t)M * K);
+        launch_kq_bf16_to_f16(A, a_f16, (int64_t)M * K, stream);
         cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
                      W.raw, CUDA_R_16F, K, a_f16, CUDA_R_16F, K, &beta,
                      c_f16, CUDA_R_16F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-        k_kq_f16_to_bf16<<<((int64_t)M * N + 255) / 256, 256, 0, stream>>>(c_f16, C, (int64_t)M * N);
+        launch_kq_f16_to_bf16(c_f16, C, (int64_t)M * N, stream);
         return;
     }
     if (W.qtype == NcQuantType::F32) {
@@ -1564,11 +1677,11 @@ void nc_kquant_linear(cublasHandle_t handle,
         __half* a_f16 = w_f16 + (int64_t)N * K;
         __half* c_f16 = a_f16 + (int64_t)M * K;
         nc_dequant_to_f16(W.qtype, W.raw, w_f16, (int64_t)N * K, stream);
-        k_kq_bf16_to_f16<<<((int64_t)M * K + 255) / 256, 256, 0, stream>>>(A, a_f16, (int64_t)M * K);
+        launch_kq_bf16_to_f16(A, a_f16, (int64_t)M * K, stream);
         cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
                      w_f16, CUDA_R_16F, K, a_f16, CUDA_R_16F, K, &beta,
                      c_f16, CUDA_R_16F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-        k_kq_f16_to_bf16<<<((int64_t)M * N + 255) / 256, 256, 0, stream>>>(c_f16, C, (int64_t)M * N);
+        launch_kq_f16_to_bf16(c_f16, C, (int64_t)M * N, stream);
     }
 }
 
@@ -1588,8 +1701,8 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
         if (M <= 6 || deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need_f16)) {
             for (int m = 0; m < M; m += 6) {
                 int mc = (M - m < 6) ? (M - m) : 6;
-                k_f16_gemv_vec<float><<<(N + 3) / 4, 128, 0, stream>>>(
-                    A + (int64_t)m * K, reinterpret_cast<const __half*>(W.raw), C + (int64_t)m * N, mc, N, K);
+                launch_f16_gemv_small<float>(
+                    A + (int64_t)m * K, reinterpret_cast<const __half*>(W.raw), C + (int64_t)m * N, mc, N, K, stream);
             }
             return;
         }
@@ -1606,7 +1719,7 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
             return;
         }
         __half* a_f16 = reinterpret_cast<__half*>(deq_scratch);
-        k_kq_bf16_to_f16<<<((int64_t)M * K + 255) / 256, 256, 0, stream>>>(A, a_f16, (int64_t)M * K);
+        launch_kq_bf16_to_f16(A, a_f16, (int64_t)M * K, stream);
         cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
                      W.raw, CUDA_R_16F, K, a_f16, CUDA_R_16F, K, &beta,
                      C, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
@@ -1686,7 +1799,7 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
         __half* w_f16 = reinterpret_cast<__half*>(deq_scratch);
         __half* a_f16 = w_f16 + (int64_t)N * K;
         nc_dequant_to_f16(W.qtype, W.raw, w_f16, (int64_t)N * K, stream);
-        k_kq_bf16_to_f16<<<((int64_t)M * K + 255) / 256, 256, 0, stream>>>(A, a_f16, (int64_t)M * K);
+        launch_kq_bf16_to_f16(A, a_f16, (int64_t)M * K, stream);
         cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
                      w_f16, CUDA_R_16F, K, a_f16, CUDA_R_16F, K, &beta,
                      C, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);

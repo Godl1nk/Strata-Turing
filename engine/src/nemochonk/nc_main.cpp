@@ -12,13 +12,19 @@
 #include <climits>
 #include <cmath>
 #include <condition_variable>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <mutex>
+#ifdef __linux__
+#include <unistd.h>
+#endif
 #include <numeric>
 #include <random>
 #include <sstream>
@@ -33,6 +39,36 @@
 using namespace strata::nemochonk;
 
 namespace {
+
+volatile std::sig_atomic_t g_serve_term_flag = 0;
+
+void nc_serve_term_handler(int) {
+    g_serve_term_flag = 1;
+}
+
+static uint64_t nc_random_seed() {
+    std::random_device rd;
+    uint64_t s = ((uint64_t)rd() << 32) ^ (uint64_t)rd();
+    s ^= (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count();
+    return s ? s : 1ull;
+}
+
+std::string resolve_spill_file(const NcEngineOpts& opts) {
+    std::string dir = opts.spill_dir;
+    if (dir.empty()) {
+        if (const char* ed = std::getenv("STRATA_NC_SPILL_DIR"); ed && *ed) {
+            dir = ed;
+        } else if (const char* es = std::getenv("STRATA_NC_SPILL_ON_SHUTDOWN"); es && *es && std::atoi(es) != 0) {
+#ifdef __linux__
+            dir = "/dev/shm/strata-nc-spill-" + std::to_string((unsigned long long)::getuid());
+#endif
+        }
+    }
+    if (dir.empty()) return {};
+    std::filesystem::path p(dir);
+    if (p.extension() == ".bin") return p.string();
+    return (p / "state.bin").string();
+}
 
 bool parse_i32_safe(const std::string& s, int& out) {
     if (s.empty()) return false;
@@ -125,6 +161,12 @@ void print_usage() {
         "  --elastic 0|1          Enable CUDA VMM elastic KV <-> experts VRAM borrowing (default: 0)\n"
         "  --kv-init N            Initial mapped KV tokens when --elastic 1 (default: 4096)\n"
         "  --kv bf16|q8_0|q4_0    DSA K/V cache quantization format (default: bf16)\n"
+        "  --max-checkpoints N    Max GDP prefix checkpoints in host RAM (default: 32)\n"
+        "  --conversation-cache-mib N  Host-RAM parked conversation cache in MiB (default: 0 = off)\n"
+        "  --conversation-cache-slots N  Max parked conversations in host RAM (default: 8)\n"
+        "  --conversation-cache-min-tokens N  Min tokens to park a conversation (default: 1024)\n"
+        "  --spill-dir PATH       Spill/restore live+parked KV+GDP state on clean shutdown/start (or STRATA_NC_SPILL_ON_SHUTDOWN=1)\n"
+        "  --spill-max-mib N      Max MiB written to spill file (default: 4096)\n"
         "  --promote N            Dynamic LRU expert promotion threshold in decode (default: 3, 0 = off)\n"
         "  --expert-profile P     Hot-expert preload profile: auto | off | PATH (default: auto)\n"
         "  --overlap 0|1          Shortcut MoE CPU/GPU overlap (default: 1)\n"
@@ -209,6 +251,16 @@ int run_info(const std::string& model_dir) {
 int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
     const auto& cfg = eng.config();
     const auto& pl  = eng.placement();
+    g_serve_term_flag = 0;
+    std::signal(SIGTERM, nc_serve_term_handler);
+    std::signal(SIGINT,  nc_serve_term_handler);
+
+    const std::string spill_path = resolve_spill_file(opts);
+    if (!spill_path.empty()) {
+        std::string serr;
+        eng.load_spill_state(spill_path, serr);
+    }
+
     const int total_gpu_experts = pl.total_vram_experts + pl.total_peer_experts;
     double total_expert_vram_gib = pl.peer_expert_vram_gib;
     for (double g : pl.expert_vram_gib) total_expert_vram_gib += g;
@@ -235,56 +287,60 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
         std::atomic<uint64_t> stop_seq{0};
         std::atomic<bool> stop_requested{false};
         std::atomic<bool> quit_requested{false};
-    } sq;
+    };
+    auto sq = std::make_shared<ServeStdinQueue>();
 
-    std::thread stdin_thread([&sq]() {
+    std::thread stdin_thread([sq]() {
         std::string ln;
         while (std::getline(std::cin, ln)) {
             while (!ln.empty() && (ln.back() == '\r' || ln.back() == '\n')) ln.pop_back();
             if (ln.empty()) continue;
             if (ln == "STOP") {
-                const uint64_t cur = sq.gen_seq.load(std::memory_order_acquire);
-                sq.stop_seq.store(cur, std::memory_order_release);
-                sq.stop_requested.store(true, std::memory_order_release);
+                const uint64_t cur = sq->gen_seq.load(std::memory_order_acquire);
+                sq->stop_seq.store(cur, std::memory_order_release);
+                sq->stop_requested.store(true, std::memory_order_release);
                 continue;
             }
             if (ln == "QUIT" || ln == "EXIT") {
-                const uint64_t cur = sq.gen_seq.load(std::memory_order_acquire);
-                sq.stop_seq.store(cur, std::memory_order_release);
-                sq.stop_requested.store(true, std::memory_order_release);
-                sq.quit_requested.store(true, std::memory_order_release);
+                const uint64_t cur = sq->gen_seq.load(std::memory_order_acquire);
+                sq->stop_seq.store(cur, std::memory_order_release);
+                sq->stop_requested.store(true, std::memory_order_release);
+                sq->quit_requested.store(true, std::memory_order_release);
                 {
-                    std::lock_guard<std::mutex> lk(sq.mu);
-                    sq.cmds.push_back({0, std::move(ln)});
+                    std::lock_guard<std::mutex> lk(sq->mu);
+                    sq->cmds.push_back({0, std::move(ln)});
                 }
-                sq.cv.notify_one();
+                sq->cv.notify_one();
                 break;
             }
             uint64_t seq = 0;
             if (ln.rfind("GEN ", 0) == 0) {
-                seq = sq.gen_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
+                seq = sq->gen_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
             }
             {
-                std::lock_guard<std::mutex> lk(sq.mu);
-                sq.cmds.push_back({seq, std::move(ln)});
+                std::lock_guard<std::mutex> lk(sq->mu);
+                sq->cmds.push_back({seq, std::move(ln)});
             }
-            sq.cv.notify_one();
+            sq->cv.notify_one();
         }
         {
-            std::lock_guard<std::mutex> lk(sq.mu);
-            sq.eof = true;
+            std::lock_guard<std::mutex> lk(sq->mu);
+            sq->eof = true;
         }
-        sq.cv.notify_all();
+        sq->cv.notify_all();
     });
 
     for (;;) {
         ServeCmd cmd;
         {
-            std::unique_lock<std::mutex> lk(sq.mu);
-            sq.cv.wait(lk, [&]() { return !sq.cmds.empty() || sq.eof; });
-            if (sq.cmds.empty()) break;
-            cmd = std::move(sq.cmds.front());
-            sq.cmds.pop_front();
+            std::unique_lock<std::mutex> lk(sq->mu);
+            while (sq->cmds.empty() && !sq->eof && !g_serve_term_flag) {
+                sq->cv.wait_for(lk, std::chrono::milliseconds(100));
+            }
+            if (g_serve_term_flag) break;
+            if (sq->cmds.empty()) break;
+            cmd = std::move(sq->cmds.front());
+            sq->cmds.pop_front();
         }
 
         const std::string& line = cmd.line;
@@ -293,12 +349,13 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 
         if (line.rfind("GEN ", 0) == 0) {
             const uint64_t my_seq = cmd.seq;
-            sq.stop_requested.store(sq.stop_seq.load(std::memory_order_acquire) >= my_seq,
-                                    std::memory_order_release);
+            sq->stop_requested.store(sq->stop_seq.load(std::memory_order_acquire) >= my_seq,
+                                     std::memory_order_release);
             auto is_stopped = [&]() -> bool {
-                return sq.quit_requested.load(std::memory_order_acquire) ||
-                       sq.stop_seq.load(std::memory_order_acquire) >= my_seq ||
-                       sq.stop_requested.load(std::memory_order_acquire);
+                return g_serve_term_flag != 0 ||
+                       sq->quit_requested.load(std::memory_order_acquire) ||
+                       sq->stop_seq.load(std::memory_order_acquire) >= my_seq ||
+                       sq->stop_requested.load(std::memory_order_acquire);
             };
 
             std::istringstream iss(line.substr(4));
@@ -313,7 +370,8 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 
             float temp = 0.0f, top_p = 1.0f, min_p = 0.005f;
             int top_k = 0;
-            uint64_t seed = 42;
+            uint64_t seed = 0;
+            bool has_seed = false;
             bool prefill_only = false;
             std::vector<std::string> image_paths;
             std::string tok_csv;
@@ -337,7 +395,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                         if (parse_i32_safe(v, iv)) top_k = iv;
                     } else if (k == "seed") {
                         uint64_t uv = seed;
-                        if (parse_u64_safe(v, uv)) seed = uv;
+                        if (parse_u64_safe(v, uv)) { seed = uv; has_seed = true; }
                     } else if (k == "prefill") {
                         int iv = 0;
                         if (parse_i32_safe(v, iv) && iv != 0) prefill_only = true;
@@ -349,6 +407,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     tok_csv = tok;
                 }
             }
+            if (!has_seed) seed = nc_random_seed();
             if (prefill_only) max_new = 0;
 
             std::vector<int> ids;
@@ -408,6 +467,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 
                 struct EncodedImg {
                     std::vector<uint16_t> bf16;
+                    std::vector<int> cache_ids;
                     int tokens = 0;
                 };
                 std::vector<EncodedImg> enc_imgs(image_paths.size());
@@ -419,11 +479,16 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                         stopped_prefill = true;
                         break;
                     }
-                    if (!eng.encode_image_file(image_paths[k], enc_imgs[k].bf16, enc_imgs[k].tokens, err)) {
+                    std::array<uint8_t, 32> img_sha{};
+                    if (!eng.encode_image_file(image_paths[k], enc_imgs[k].bf16, enc_imgs[k].tokens, err, &img_sha)) {
                         std::printf("ERR %s\n", err.c_str());
                         std::fflush(stdout);
                         img_encode_err = true;
                         break;
+                    }
+                    enc_imgs[k].cache_ids.resize((size_t)enc_imgs[k].tokens);
+                    for (int j = 0; j < enc_imgs[k].tokens; ++j) {
+                        enc_imgs[k].cache_ids[(size_t)j] = nc_image_cache_token_id(img_sha, j);
                     }
                     img_total_tokens += (size_t)enc_imgs[k].tokens + 1; // vision tokens + [IMG_END]
                 }
@@ -445,28 +510,6 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     continue;
                 }
 
-                const int first_img_pos = replace_placeholders ? img_pos[0] : fallback_pos;
-                if (first_img_pos > 0) {
-                    const int reuse_lim = std::min<int>(first_img_pos + 1, (int)ids.size());
-                    reused = eng.reuse_prefix(ids.data(), reuse_lim, err);
-                    if (reused < 0) {
-                        std::printf("ERR %s\n", err.c_str());
-                        std::fflush(stdout);
-                        continue;
-                    }
-                    if (reused > first_img_pos) {
-                        eng.reset_state();
-                        reused = 0;
-                    }
-                } else {
-                    eng.reset_state();
-                    reused = 0;
-                }
-                if (reused > 0) {
-                    std::printf("RESUME %d\n", reused);
-                    std::fflush(stdout);
-                }
-
                 static const int kImgEndTok = TekkenTokenizer::ID_IMG_END;
                 struct PrefillOp {
                     bool is_image = false;
@@ -475,55 +518,90 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     int len = 0;
                 };
                 std::vector<PrefillOp> ops;
-                int cur = reused;
+                std::vector<int> expanded_ids;
+                expanded_ids.reserve(effective_prompt_tokens);
+                auto push_op = [&](bool is_img, const int* idp, const uint16_t* embp, int len) {
+                    if (len <= 0) return;
+                    ops.push_back({is_img, idp, embp, len});
+                    expanded_ids.insert(expanded_ids.end(), idp, idp + len);
+                };
                 if (replace_placeholders) {
+                    int cur = 0;
                     for (size_t k = 0; k < image_paths.size(); ++k) {
                         if (img_pos[k] > cur) {
-                            ops.push_back({false, ids.data() + cur, nullptr, img_pos[k] - cur});
+                            push_op(false, ids.data() + cur, nullptr, img_pos[k] - cur);
                         }
                         if (enc_imgs[k].tokens > 0) {
-                            ops.push_back({true, nullptr, enc_imgs[k].bf16.data(), enc_imgs[k].tokens});
+                            push_op(true, enc_imgs[k].cache_ids.data(), enc_imgs[k].bf16.data(), enc_imgs[k].tokens);
                         }
-                        ops.push_back({false, &kImgEndTok, nullptr, 1});
+                        push_op(false, &kImgEndTok, nullptr, 1);
                         cur = img_pos[k] + 1;
                     }
                     if (cur < (int)ids.size()) {
-                        ops.push_back({false, ids.data() + cur, nullptr, (int)ids.size() - cur});
+                        push_op(false, ids.data() + cur, nullptr, (int)ids.size() - cur);
                     }
                 } else {
-                    if (fallback_pos > cur) {
-                        ops.push_back({false, ids.data() + cur, nullptr, fallback_pos - cur});
+                    if (fallback_pos > 0) {
+                        push_op(false, ids.data(), nullptr, fallback_pos);
                     }
                     for (size_t k = 0; k < image_paths.size(); ++k) {
                         if (enc_imgs[k].tokens > 0) {
-                            ops.push_back({true, nullptr, enc_imgs[k].bf16.data(), enc_imgs[k].tokens});
+                            push_op(true, enc_imgs[k].cache_ids.data(), enc_imgs[k].bf16.data(), enc_imgs[k].tokens);
                         }
-                        ops.push_back({false, &kImgEndTok, nullptr, 1});
+                        push_op(false, &kImgEndTok, nullptr, 1);
                     }
-                    cur = fallback_pos;
-                    if (cur < (int)ids.size()) {
-                        ops.push_back({false, ids.data() + cur, nullptr, (int)ids.size() - cur});
+                    if (fallback_pos < (int)ids.size()) {
+                        push_op(false, ids.data() + fallback_pos, nullptr, (int)ids.size() - fallback_pos);
                     }
                 }
 
+                reused = eng.reuse_prefix(expanded_ids.data(), (int)expanded_ids.size(), err);
+                if (reused < 0) {
+                    std::printf("ERR %s\n", err.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (reused > 0) {
+                    std::printf("RESUME %d\n", reused);
+                    std::fflush(stdout);
+                }
+
+                const auto ckpt_pts = nc_collect_checkpoint_points(
+                    expanded_ids.data(), (int)expanded_ids.size(), reused,
+                    TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST, TekkenTokenizer::ID_INST_END,
+                    TekkenTokenizer::ID_SETTINGS_END, TekkenTokenizer::ID_AVAIL_TOOLS_END,
+                    TekkenTokenizer::ID_SYS_END, 8192);
+                size_t ckpt_i = 0;
+
                 eng.reset_stats();
                 int forwarded = 0;
+                int op_base = 0;
                 for (size_t oi = 0; oi < ops.size(); ++oi) {
                     const auto& op = ops[oi];
-                    int op_off = 0;
+                    if (op_base + op.len <= reused) {
+                        op_base += op.len;
+                        continue;
+                    }
+                    int op_off = std::max(0, reused - op_base);
                     while (op_off < op.len) {
                         if (is_stopped()) {
                             stopped_prefill = true;
                             break;
                         }
-                        const int chunk = std::min(op.len - op_off, step_chunk);
-                        const bool is_last = (oi + 1 == ops.size()) && (op_off + chunk == op.len);
+                        const int abs_pos = op_base + op_off;
+                        while (ckpt_i < ckpt_pts.size() && ckpt_pts[ckpt_i].pos <= abs_pos) ++ckpt_i;
+                        int chunk = std::min(op.len - op_off, step_chunk);
+                        if (ckpt_i < ckpt_pts.size() && abs_pos + chunk > ckpt_pts[ckpt_i].pos) {
+                            chunk = ckpt_pts[ckpt_i].pos - abs_pos;
+                        }
+                        const bool is_last = (abs_pos + chunk == (int)expanded_ids.size());
                         const bool want_logits = is_last && (max_new > 0) && (temp > 0.0f);
                         int* greedy_ptr = (is_last && max_new > 0) ? &next_id : nullptr;
                         bool fwd_ok = op.is_image
                             ? eng.forward_embeddings_bf16(op.emb_ptr + (size_t)op_off * (size_t)cfg.dim,
                                                           chunk, want_logits,
-                                                          want_logits ? &logits : nullptr, greedy_ptr, err)
+                                                          want_logits ? &logits : nullptr, greedy_ptr, err,
+                                                          op.ids_ptr + op_off)
                             : eng.forward_tokens(op.ids_ptr + op_off, chunk, want_logits,
                                                  want_logits ? &logits : nullptr, greedy_ptr, err);
                         if (!fwd_ok) {
@@ -534,12 +612,17 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                         }
                         op_off += chunk;
                         forwarded += chunk;
+                        if (ckpt_i < ckpt_pts.size() && abs_pos + chunk == ckpt_pts[ckpt_i].pos && eng.cur_pos() >= 16) {
+                            eng.save_prefix_checkpoint(ckpt_pts[ckpt_i].kind);
+                            ++ckpt_i;
+                        }
                         const double cur_pp_ms = std::chrono::duration<double, std::milli>(
                             std::chrono::steady_clock::now() - t0).count();
                         const double pp_tps = (cur_pp_ms > 1e-6) ? ((double)forwarded * 1000.0 / cur_pp_ms) : 0.0;
                         std::printf("PP %d %zu %.2f %.2f\n", reused + forwarded, effective_prompt_tokens, cur_pp_ms, pp_tps);
                         std::fflush(stdout);
                     }
+                    op_base += op.len;
                     if (prefill_err || stopped_prefill) break;
                 }
                 if (prefill_err) continue;
@@ -558,9 +641,12 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 }
 
                 const int delta = (int)ids.size() - reused;
-                const int split_pos = nc_prefix_split_pos(
+                const auto ckpt_pts = nc_collect_checkpoint_points(
                     ids.data(), (int)ids.size(), reused,
-                    TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST_END);
+                    TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST, TekkenTokenizer::ID_INST_END,
+                    TekkenTokenizer::ID_SETTINGS_END, TekkenTokenizer::ID_AVAIL_TOOLS_END,
+                    TekkenTokenizer::ID_SYS_END, 8192);
+                size_t ckpt_i = 0;
 
                 eng.reset_stats();
                 auto t0 = std::chrono::steady_clock::now();
@@ -570,9 +656,11 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                         stopped_prefill = true;
                         break;
                     }
+                    const int abs_pos = reused + off;
+                    while (ckpt_i < ckpt_pts.size() && ckpt_pts[ckpt_i].pos <= abs_pos) ++ckpt_i;
                     int chunk = std::min(delta - off, step_chunk);
-                    if (split_pos > reused + off && reused + off + chunk > split_pos) {
-                        chunk = split_pos - (reused + off);
+                    if (ckpt_i < ckpt_pts.size() && abs_pos + chunk > ckpt_pts[ckpt_i].pos) {
+                        chunk = ckpt_pts[ckpt_i].pos - abs_pos;
                     }
                     const bool is_last = (off + chunk == delta);
                     const bool want_logits = is_last && (max_new > 0) && (temp > 0.0f);
@@ -585,8 +673,9 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                         break;
                     }
                     off += chunk;
-                    if (split_pos > 0 && reused + off == split_pos && eng.cur_pos() >= 16) {
-                        eng.save_prefix_checkpoint();
+                    if (ckpt_i < ckpt_pts.size() && reused + off == ckpt_pts[ckpt_i].pos && eng.cur_pos() >= 16) {
+                        eng.save_prefix_checkpoint(ckpt_pts[ckpt_i].kind);
+                        ++ckpt_i;
                     }
                     const double cur_pp_ms = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - t0).count();
@@ -600,8 +689,8 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     std::chrono::steady_clock::now() - t0).count();
             }
 
-            if (!stopped_prefill && image_paths.empty() && eng.cur_pos() >= 16) {
-                eng.save_prefix_checkpoint();
+            if (!stopped_prefill && eng.cur_pos() >= 16) {
+                eng.save_prefix_checkpoint(NcCheckpointKind::TurnEnd);
             }
             if (stopped_prefill) {
                 const auto& pst = eng.stats();
@@ -706,8 +795,8 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 
             const double tg_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - tg0).count();
-            if (gen_cnt > 0 && image_paths.empty() && eng.cur_pos() >= 16) {
-                eng.save_prefix_checkpoint();
+            if (gen_cnt > 0 && eng.cur_pos() >= 16) {
+                eng.save_prefix_checkpoint(NcCheckpointKind::GenEnd);
             }
             const auto& st = eng.stats();
             std::printf("DONE %d %zu %.2f %.2f %s %llu %llu %d %llu %llu\n",
@@ -721,7 +810,18 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
         }
     }
 
-    if (stdin_thread.joinable()) stdin_thread.join();
+    if (!spill_path.empty()) {
+        std::string serr;
+        if (!eng.save_spill_state(spill_path, serr) && !serr.empty()) {
+            std::fprintf(stderr, "[nc] %s\n", serr.c_str());
+        }
+    }
+
+    if (g_serve_term_flag) {
+        if (stdin_thread.joinable()) stdin_thread.detach();
+    } else if (stdin_thread.joinable()) {
+        stdin_thread.join();
+    }
     return 0;
 }
 
@@ -792,6 +892,12 @@ int main(int argc, char** argv) {
                 return 2;
             }
         }
+        else if (a == "--max-checkpoints") opts.max_checkpoints = std::max(4, std::atoi(nx().c_str()));
+        else if (a == "--conversation-cache-mib") opts.conv_cache_mib = std::max(0, std::atoi(nx().c_str()));
+        else if (a == "--conversation-cache-slots") opts.conv_cache_slots = std::max(1, std::atoi(nx().c_str()));
+        else if (a == "--conversation-cache-min-tokens") opts.conv_cache_min_tokens = std::max(16, std::atoi(nx().c_str()));
+        else if (a == "--spill-dir") opts.spill_dir = nx();
+        else if (a == "--spill-max-mib") opts.spill_max_mib = std::max(64, std::atoi(nx().c_str()));
         else if (a == "--promote") opts.promote_thresh = std::atoi(nx().c_str());
         else if (a == "--expert-profile") opts.expert_profile = nx();
         else if (a == "--overlap") opts.shortcut_overlap = (std::atoi(nx().c_str()) != 0);

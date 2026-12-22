@@ -255,7 +255,12 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          float* score_scratch, int32_t* topk_out,
                          int pos_start, int T, int idx_heads, int idx_dim, int topk,
                          cudaStream_t stream, uint32_t* topk_scratch = nullptr,
-                         bool use_tc = false, bool scores_only = false);  // nc-fastmtp: scores_only leaves the selection to the caller
+                         bool use_tc = false, bool scores_only = false,
+                         int score_stride = 0);  // score_stride=0 defaults to pos_start+T
+
+// Select top-k indices per row from precomputed `scores[T, score_stride]` (fast=true: 11+11+10-bit float4 deterministic).
+void nc_dsa_topk_select(const float* scores, int score_stride, int32_t* topk_out,
+                        int pos_start, int T, int topk, cudaStream_t stream, bool fast = true);
 
 void nc_mqa_attention(const __nv_bfloat16* q,
                       const void* k_cache, const void* v_cache,
@@ -364,6 +369,30 @@ void nc_filter_logits_f32(const float* logits, int V, float temp, float min_p,
                           float* d_cand_val, int32_t* d_cand_id, int max_cands,
                           cudaStream_t stream);
 
+// Batched GPU min_p candidate compaction for MTP speculative sampling (1 single tiny pinned D2H instead of Vlen x 1 MiB)
+struct NcSpecRowFast {
+    static constexpr int INLINE_MAX = 256;
+    float   max_val;
+    int32_t argmax_id;
+    int32_t cnt;
+    int32_t pad;
+    float   val[INLINE_MAX];
+    int32_t id[INLINE_MAX];
+};
+void nc_filter_logits_batched_f32(const float* logits, int V, int n_rows, float min_off,
+                                  float* d_blk_val, int32_t* d_blk_id,
+                                  NcSpecRowFast* d_fast,
+                                  float* d_extra_val, int32_t* d_extra_id, int max_extra_per_row,
+                                  cudaStream_t stream);
+
+// Quantize BF16 [N, K] linear weights (K % 32 == 0) to GGML Q4_0 / Q8_0 on GPU
+void nc_quant_bf16_to_q4_0(const __nv_bfloat16* src, uint8_t* dst, int N, int K, cudaStream_t stream);
+void nc_quant_bf16_to_q8_0(const __nv_bfloat16* src, uint8_t* dst, int N, int K, cudaStream_t stream);
+// Check range (|x| <= 65504, finite) and convert BF16 -> FP16 in-place if safe; returns true if converted
+bool nc_bf16_to_f16_inplace_checked(void* buf, int64_t n, cudaStream_t stream);
+// Saturating BF16 -> FP16 conversion (preserves NaN, clamps finite overflow to +/-65504)
+void nc_bf16_to_f16(const __nv_bfloat16* in, __half* out, int64_t n, cudaStream_t stream);
+
 // Asymmetric Peer Experts direct hardware signaling (mapped portable host flags, zero host sync)
 void nc_peer_copy_and_signal(const float* src, float* dst_mapped, int n_floats,
                              int* d_blocks_finished, uint32_t* d_flag_dev, uint32_t val,
@@ -387,5 +416,26 @@ void nc_wait_flag_ge(const volatile uint32_t* d_flag_dev, uint32_t want_val, cud
 void nc_route_down_fused(const float* streams, const float* read_param, const __nv_bfloat16* norm_w, const __nv_bfloat16* Wg, const __nv_bfloat16* Wd,
                          float* router, __nv_bfloat16* latent, int NG, int ND, float eps, cudaStream_t stream);
 void nc_rmsnorm_up_fused(const __nv_bfloat16* in, const __nv_bfloat16* nw, const __nv_bfloat16* Wu, __nv_bfloat16* out, int N, float eps, cudaStream_t stream);
+
+// ---- Pixtral Vision Encoder (mmproj) GPU Kernels (FP16-TC on sm_70..79, BF16-TC on sm_80+) ----
+void nc_mmproj_rmsnorm(const void* x, bool x_is_fp16, const float* w, void* y, bool y_is_fp16,
+                       int rows, int dim, float eps, cudaStream_t stream);
+void nc_mmproj_rope_2d_inplace(void* qk, bool is_fp16, int N, int nw, int n_heads, int hd,
+                               const float* d_inv_h, const float* d_inv_w, cudaStream_t stream);
+void nc_mmproj_softmax_f32_to_t16(float* scores, void* probs_out, bool out_is_fp16,
+                                  int rows, int cols, float scale, cudaStream_t stream);
+void nc_mmproj_add_t16_to_bf16(__nv_bfloat16* x, const void* delta, bool delta_is_fp16,
+                               size_t cnt, cudaStream_t stream);
+void nc_mmproj_add_f32_scaled_to_bf16(__nv_bfloat16* x, const float* delta_f32, const float* d_scale,
+                                      size_t cnt, cudaStream_t stream);
+void nc_mmproj_swiglu_inplace(void* gate_io, const void* up, bool is_fp16,
+                              size_t cnt, cudaStream_t stream);
+void nc_mmproj_swiglu_autoscaled(void* gate_io, const void* up, bool is_fp16,
+                                 uint32_t* d_amax_u32, float* d_scale_out,
+                                 size_t cnt, cudaStream_t stream);
+void nc_mmproj_unfold_2d(const void* x, bool x_is_fp16, void* out,
+                         int nh, int nw, int sm, int H, cudaStream_t stream);
+void nc_mmproj_gelu_exact_inplace(void* x, bool is_fp16, size_t cnt, cudaStream_t stream);
+void nc_mmproj_f32_to_bf16(const float* src, __nv_bfloat16* dst, size_t cnt, cudaStream_t stream);
 
 }  // namespace strata::nemochonk

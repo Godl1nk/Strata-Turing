@@ -28,7 +28,7 @@ struct NcCpuActQ8_1 {
     int8_t qs[32];
 };
 
-// A grouped CPU expert job: ONE expert evaluated across `count` (1..8) tokens in one pass over weight bytes!
+// A grouped CPU expert job: ONE expert evaluated across `count` tokens in one pass over weight bytes!
 struct CpuExpertGroup {
     ExpertFmt fmt = ExpertFmt::MXFP4;
     NcQuantType w1_qtype = NcQuantType::MXFP4_OCP;
@@ -37,9 +37,14 @@ struct CpuExpertGroup {
     const uint8_t* w1_scale  = nullptr;  // MXFP4 w1 UE8M0 scales (null for K-quant / S_K)
     const uint8_t* w2_packed = nullptr;  // MXFP4 w2, K-quant w2, or S_K w2 bytes
     const uint8_t* w2_scale  = nullptr;  // MXFP4 w2 UE8M0 scales (null for K-quant / S_K)
-    int count = 0;                       // 1..8 tokens hitting this expert
+    int count = 0;                       // tokens hitting this expert (1..8 inline, or arbitrary via tok_ptr/wt_ptr)
     int token_idx[8] = {};
     float weight[8]  = {};
+    const int*   tok_ptr = nullptr;      // optional external slice for count > 8 (zero weight re-reads!)
+    const float* wt_ptr  = nullptr;
+
+    const int*   tokens()  const noexcept { return tok_ptr ? tok_ptr : token_idx; }
+    const float* weights() const noexcept { return wt_ptr  ? wt_ptr  : weight; }
 };
 
 // Backwards-compatible single-token task helper (used by unit tests)
@@ -73,23 +78,24 @@ void nc_kquant_row_multi_tok_cpu(NcQuantType qt, const uint8_t* row,
 
 class CpuMxfp4Pool {
 public:
-    explicit CpuMxfp4Pool(int num_threads = 0);
+    explicit CpuMxfp4Pool(int num_threads = 0, int prefill_threads = 0);
     ~CpuMxfp4Pool();
 
     CpuMxfp4Pool(const CpuMxfp4Pool&) = delete;
     CpuMxfp4Pool& operator=(const CpuMxfp4Pool&) = delete;
 
-    int num_threads() const { return num_threads_; }
+    int num_threads() const { return decode_threads_; }
+    int prefill_threads() const { return prefill_threads_; }
 
-    // Fast grouped execution (1..8 tokens per expert read): supports MXFP4 + K-quants + S4_K + S3_K + S2_K!
+    // Fast grouped execution (arbitrary tokens per expert read): supports MXFP4 + K-quants + S4_K + S3_K + S2_K!
     void run_groups(const CpuExpertGroup* groups, int n_groups,
                     const float* latent_in_all, float* out_accum, int n_tokens,
-                    int latent_dim, int inter_dim, float clamp_scale);
+                    int latent_dim, int inter_dim, float clamp_scale, bool zero_out = false);
 
     // Zero-syscall async dispatch on persistent coordinator thread
     void start_groups_async(const CpuExpertGroup* groups, int n_groups,
                             const float* latent_in_all, float* out_accum, int n_tokens,
-                            int latent_dim, int inter_dim, float clamp_scale);
+                            int latent_dim, int inter_dim, float clamp_scale, bool zero_out = false);
     void wait_groups_async();
 
     // Single-task convenience wrapper (unit tests)
@@ -103,14 +109,21 @@ private:
     void run_single_range(int tid);
 
     int num_threads_ = 1;
+    int decode_threads_ = 1;
+    int prefill_threads_ = 1;
+    int active_threads_ = 1;
     bool use_avx2_ = false;
     std::vector<std::thread> workers_;
     std::atomic<bool> stop_{false};
     std::atomic<uint64_t> epoch_{0};
+    std::atomic<uint64_t> pf_epoch_{0};
     std::atomic<int> done_count_{0};
     std::atomic<int> sleeping_workers_{0};
+    std::atomic<int> pf_sleeping_workers_{0};
     std::mutex worker_mu_;
     std::condition_variable worker_cv_;
+    std::mutex pf_worker_mu_;
+    std::condition_variable pf_worker_cv_;
 
     const CpuExpertGroup* cur_groups_ = nullptr;
     int cur_n_groups_ = 0;
@@ -120,12 +133,14 @@ private:
     int cur_latent_dim_ = 768;
     int cur_inter_dim_ = 4096;
     float cur_clamp_ = 16.0f;
+    bool cur_zero_out_ = false;
 
     // Pre-transformed activation caches
     bool has_sk_groups_ = false;
     bool has_kq_groups_ = false;
     int  cur_total_group_toks_ = 0;
     std::vector<strata::quant::sk::BlockQ8_1_G64> sk_x_q8_;
+    std::vector<strata::quant::sk::BlockQ8_1_G64> sk_inter_q8_;
     std::vector<NcCpuActQ8_1> kq_x_q8_;
     std::vector<NcCpuActQ8_1> kq_inter_q8_;
     std::vector<int> grp_inter_off_;
@@ -149,6 +164,7 @@ private:
     int async_latent_dim_ = 768;
     int async_inter_dim_ = 4096;
     float async_clamp_ = 16.0f;
+    bool async_zero_out_ = false;
 };
 
 // Runtime-dispatched single-row MXFP4 dot product (AVX2+FMA -> ARM64 NEON -> scalar)
@@ -164,6 +180,9 @@ void nc_mxfp4_gemv_4rows_avx2_impl(const uint8_t* packed_base, size_t packed_str
                                    const float* x, int K, float out4[4]) noexcept;
 void nc_mxfp4_row_multi_tok_avx2_impl(const uint8_t* packed_row, const uint8_t* scale_row,
                                       const float* const* x_ptrs, int cnt, int K, float* out_m) noexcept;
+void nc_mxfp4_gemm_4rows_avx2_impl(const uint8_t* packed_base, size_t packed_stride,
+                                   const uint8_t* scale_base,  size_t scale_stride,
+                                   const float* const* x_ptrs, int cnt, int K, float* out_4x_cnt) noexcept;
 
 void nc_quant_f32_to_q8_1_avx2_impl(const float* x, NcCpuActQ8_1* out, int K) noexcept;
 void nc_q4k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
