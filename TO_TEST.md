@@ -1686,6 +1686,41 @@ Tested 4 code patches + 1 existing upstream flag (`STRATA_PEER_HEAD_SPLIT=1`) on
   - Changed `--conversation-spill-dir` to `/dev/shm/strata-spill-qwen38` (prevents cross-model cleanup under `--conversation-spill-persist`).
   - Removed `STRATA_PREFILL_CPU_SHARE=0` (restoring 1.57–1.94× medium-prompt speedup + re-enabling `STRATA_PF_PEER_CPU=1` / `STRATA_PF_PEER_STAGED_STREAM=0.50`), removed `STRATA_PROFILE_RANK_HEAT=1` (prevents short-session profile drift), and removed no-ops (`STRATA_SPILL_ON_SHUTDOWN`, `STRATA_PCIE_BY_ROWS`, `STRATA_POOL_FUSE_QH`, `STRATA_ROUTE_TAIL_SKIP`).
 
+## 2026-12-22 — Cross-Engine Bit-Identical Speedups (Mistral5-Nano, Qwen3.8-Flash, Qwen4-35B)
+
+- **Setup:** 2× RTX 2080 Ti 22 GB (`sm_75`, NV2), Xeon E5-2696 v3 (18C/36T, AVX2), CUDA 13.5, GCC 16.2.1.
+- **1. Mistral 5 NemoChonk-Nano-95B (`strata-nemochonk`, `UD-Q8_K_XL` / MXFP4, `MTP-3`, `Q8_0` KV, `512K` ctx):**
+  - **Code changes (`nc_engine.cu`, `nc_kernels.{cuh,cu}`, `nc_cpu_mxfp4.cpp`, `nc_cpu_mxfp4_avx2.cpp`, `nc_unit_test.cpp`):**
+    - MTP KV-only fast path (`run_dsa_kv_only` + `out_h == nullptr` early return in `run_mtp_batch` with dedicated CUDA graph key `0x20000040 | p_id`), `ev_emb_copy` wait/record guarding `h_emb_stage`, and switched all-accepted catchup (`nc_engine.cu:6720`) to pass `nullptr`.
+    - Deterministic batched multi-block 11-bit parallel radix Top-K for `T = 1..6` (`k_dsa_*11_batched` + parallel shared-memory sorted merge, `6 × (2180 + max_ctx_aligned4)` scratch) matching `k_dsa_topk_fast` element-by-element (`nc_unit_test`: `exact_diff=0` at `T=1` and `T=4`, `KV=65536`).
+    - Dynamic 16-row (64 B cache-line aligned) atomic work-stealing in CPU MXFP4 Phase 1 (`W2`) and all-zero 32-float activation block skip in `nc_mxfp4_gemv_4rows_avx2_impl`.
+  - **Live before/after (`task-9449` vs `task-9575`, exact same 16K + 82K prompts, `STRATA_NC_PREFILL_PROF=1`):**
+    - `16K greedy`: prefill **`9,837.3 → 9,511.5 ms` (`1,665.5 → 1,722.5 tok/s`, `+3.4%`)**, decode **`69.0 → 73.3 tok/s` (`+6.2%`)**, `mtp=` `122.6 → 64.2 ms/chunk`, **12/12 exact greedy parity**.
+    - `82K greedy` (`65,541` new + `16,639` reused): prefill **`46,544.6 → 44,799.4 ms` (`1,408.1 → 1,463.0 tok/s`, `+3.9%`, `−1.75 s`)**, decode **`68.8 → 71.4 tok/s` (`+3.8%`)**, `mtp=` `140.3–142.3 → 61.0–61.2 ms/chunk` (`260`-tok tail `30.2 → 10.2 ms`, `3.0×`), **12/12 exact greedy parity**.
+- **2. Qwen3.8-Flash-Next Q8_0 (`build/strata`, `--peer-device 1`):**
+  - **Xeon E5 `kq_window_bench` (pre-check):** `BASE` `20.18 ms/window` → `STATIC + PF` **`15.59 / 14.38 / 12.78 ms`** (`−22.7%` to `−36.7%`) vs `PIN (shared-L3) + PF` `17.70 / 16.65 / 15.73 ms` (rejected shared-L3 pin; kept static slices + L3 prefetch).
+  - **Code changes (`pool.cpp`, `generate.cpp`, `rolling_suffix.hpp`, `conversation_spill.hpp`, `suffix_drafter_test.cpp`):**
+    - Excluded peer-GPU (`GPU 1`) experts from `STRATA_L3_PF` router votes (`q.blob(eid) != nullptr` check + `t->d.peer->has(nl, e)` filter) so Haswell L3 prefetch never wastes bandwidth on GPU-1 experts.
+    - Added atomic `RollingSuffixSource::save_file` / `load_file` (`STRSFX01`, `0600`, `O_NOFOLLOW` + UID check) into `spill.dir()/rolling-suffix.bin` and preserved it in `conversation_spill.hpp::adopt_locked()`.
+  - **Live A/B on dual 2080 Ti (4 prompts × 256 tok, `package_throttle_count` delta `= 0` across all arms):**
+    - **Bit-exact check (`--adapt-every 0`, `STRATA_SUFFIX_CACHE=0`):** `STATIC_FRZ == PF_T6_FRZ` **`True`** (`samp_code` CPU `35.38 → 31.51 ms`, `−10.9%`; `samp_prose` CPU `18.81 → 16.55 ms`, `−12.0%`).
+    - **Production config (`BASE` vs `STATIC_ONLY` vs `L3_PF_T4` / `T6` / `T8`):**
+      - `BASE`: `42.9 / 39.1 / 43.2 / 48.7` (mean **`43.5 tok/s`**).
+      - `STATIC_ONLY`: `55.2 / 51.6 / 50.0 / 59.0` (mean **`54.0 tok/s`**, `+24.1%`).
+      - `L3_PF_T4`: `54.1 / 50.7 / 49.8 / 60.4` (mean `53.8 tok/s`).
+      - `L3_PF_T8`: `55.8 / 53.3 / 52.9 / 55.0` (mean `54.3 tok/s`).
+      - **`L3_PF_T6` (DEPLOYED to rig & `profiles/strata-qwen.json`):** **`59.7 / 53.6 / 55.1 / 61.2 tok/s`** (mean **`57.4 tok/s`**, **`+32.0%` over BASE**, **`+6.5%` over `STATIC_ONLY`**, CPU `24.09 → 20.12 ms/window`).
+- **3. Qwen4-35B-A3B Q8_0 (`build-q4lite/strata`, `--layer-split 21`):**
+  - **Zero-code switch A/B (4 prompts × 256 tok):**
+    - `BASE`: `155.3 / 129.8 / 119.1 / 153.1` (`commit=0.24–0.37 ms`).
+    - **`STRATA_SPLIT_COMMIT_ASYNC=1 + STRATA_VERIFY_LAYER_AR=1 + STRATA_P2P_HANDOFF=1` (DEPLOYED to rig `strata-qwen4-35b.json`):** **`156.5 / 136.9 / 126.8 / 153.6 tok/s`** (`+0.8% / +5.5% / +6.5% / +0.3%`, `commit=0.04–0.06 ms`, **greedy parity `True`**).
+    - `+ STRATA_SPEC_COST=1` (REJECTED): `156.7 / 124.3 / 127.2 / 147.7 tok/s` (`−4.2%` on reasoning, `−3.5%` on prose, greedy parity `False`).
+  - **`--pipeline-windows 2` deadlock root cause & fix (`generate.cpp`):**
+    - Watchdog `stall_report` (`STRATA_WATCHDOG_S=6`) proved two ABBA deadlocks on stage 0 (`GPU 0`): (1) `while (chain_kind != 0 && mtp.chain_live())` waited without pumping `B`/`D`, and (2) `pl_apply()` called synchronous `res_upload()` (`cudaMemcpy` + `cudaStreamSynchronize(nullptr)`) while `stage 0 odd` was spinning on GPU 0 waiting for host doorbell 20 (`warmup` reached `199.3 tok/s` before `pl_apply()` hung).
+    - Fixed both in `generate.cpp` (`pump0(D)`/`pump0(B)` during `chain_live()`, stage-0 drain before `mtp.prefill` when `mtp_first`, and deferring `pl_apply()` whenever any `PV[st][0/1]->in_flight()`). Rebuilt `build-q4lite/strata` cleanly (`check_no_mmq` CLEAN); **256-tok live PW2 stress & rolling-suffix restart check pending idle GPUs** (`--pipeline-windows` kept at `0` in rig config until verified live).
+- **Validation:** `nc_unit_test` (ALL PASS incl. T=1 & T=4 deterministic Top-K `exact_diff=0`), `suffix_drafter_test` (incl. `save_file`/`load_file` roundtrip), `nv_defaults_test`, `adapt_history_test`, `adapt_shift_test`, `check_no_ggml.py --sources` CLEAN, `check_no_mmq.py` CLEAN on all 3 binaries. Not run: HIP, SYCL, Metal builds; live PW2 256-tok re-test after final `pl_apply()` fix.
+
+
 
 
 
