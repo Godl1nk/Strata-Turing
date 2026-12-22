@@ -269,6 +269,46 @@ class VideoAndVencBatchTests(unittest.TestCase):
         self.assertEqual(len(silent_called), 1)
         self.assertTrue(eng.ended)
 
+    def test_reasoning_spill_roundtrip_and_progress_reused_log(self):
+        with tempfile.TemporaryDirectory(prefix="strata-rc-spill-") as td:
+            p = server.reasoning_spill_path({"args": ["--spill-dir", td]}, {}, "NemoChonk-Nano-95B-A7B")
+            self.assertIsNotNone(p)
+            self.assertEqual(p.parent, Path(td))
+
+            svc1 = object.__new__(server.Service)
+            svc1.model = "NemoChonk-Nano-95B-A7B"
+            svc1.recent_reasoning = server.collections.OrderedDict()
+            svc1.reasoning_spill_path = p
+            svc1.recent_reasoning["final answer"] = [("prompt tail", "deep thoughts")]
+            self.assertTrue(svc1.save_recent_reasoning())
+            self.assertTrue(p.is_file())
+
+            # Different model ignores file cleanly
+            svc_other = object.__new__(server.Service)
+            svc_other.model = "OtherModel"
+            svc_other.recent_reasoning = server.collections.OrderedDict()
+            svc_other.reasoning_spill_path = p
+            self.assertEqual(svc_other.load_recent_reasoning(), 0)
+
+            # Matching model restores entries cleanly
+            svc2 = object.__new__(server.Service)
+            svc2.model = "NemoChonk-Nano-95B-A7B"
+            svc2.recent_reasoning = server.collections.OrderedDict()
+            svc2.reasoning_spill_path = p
+            self.assertEqual(svc2.load_recent_reasoning(), 1)
+            self.assertEqual(svc2.recent_reasoning["final answer"], [("prompt tail", "deep thoughts")])
+
+        # _progress prints new vs reused counts when reused > 0
+        svc_p = object.__new__(server.Service)
+        svc_p.status_lock = server.threading.Lock()
+        svc_p.status = {"started": server.time.time() - 2.0, "first_token": None, "prompt_tokens": 112261}
+        svc_p.engine = mock.MagicMock(progress=(76470, 112261), reused=74422)
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            svc_p._progress(0.0, every=0.0)
+        out = buf.getvalue()
+        self.assertIn("2,048 of 37,839 new (74,422 reused)", out)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -43,6 +43,7 @@ import json
 import math
 import os
 import platform
+import stat
 import queue
 import re
 import select
@@ -495,6 +496,38 @@ def _emb_img_key(p: Path | str) -> str:
     if "_m" in stem:
         return hashlib.sha256(stem.encode("utf-8")).hexdigest()[:16]
     return stem[:16]
+
+
+def _env_truthy(val) -> bool:
+    return str(val or "").strip().lower() not in ("", "0", "false", "no", "off")
+
+
+def reasoning_spill_path(cfg: dict | None, env: dict | None, model_name: str,
+                         args: list[str] | None = None) -> Path | None:
+    """Path in RAM (/dev/shm or spill_dir) to persist recent_reasoning across unload/reload when spill-on-shutdown is on."""
+    merged = env if env is not None else os.environ
+    explicit = merged.get("STRATA_REASONING_SPILL_FILE") or os.environ.get("STRATA_REASONING_SPILL_FILE")
+    if explicit is not None:
+        s = str(explicit).strip()
+        return None if s.lower() in ("", "0", "false", "no", "off") else Path(s)
+    spill_dir = ""
+    raw_args = list(args) if args is not None else list((cfg or {}).get("args") or [])
+    for i, a in enumerate(raw_args):
+        if a == "--spill-dir" and i + 1 < len(raw_args):
+            spill_dir = str(raw_args[i + 1]).strip()
+            break
+    if not spill_dir:
+        spill_dir = str(merged.get("STRATA_NC_SPILL_DIR") or merged.get("STRATA_SPILL_DIR")
+                        or os.environ.get("STRATA_NC_SPILL_DIR") or os.environ.get("STRATA_SPILL_DIR") or "").strip()
+    if not spill_dir and hasattr(os, "getuid") and Path("/dev/shm").is_dir():
+        if _env_truthy(merged.get("STRATA_NC_SPILL_ON_SHUTDOWN") or os.environ.get("STRATA_NC_SPILL_ON_SHUTDOWN")):
+            spill_dir = f"/dev/shm/strata-nc-spill-{os.getuid()}"
+        elif _env_truthy(merged.get("STRATA_SPILL_ON_SHUTDOWN") or os.environ.get("STRATA_SPILL_ON_SHUTDOWN")):
+            spill_dir = f"/dev/shm/strata-spill-{os.getuid()}"
+    if not spill_dir:
+        return None
+    tag = hashlib.sha256((model_name or "default").encode("utf-8")).hexdigest()[:8]
+    return Path(spill_dir) / f"reasoning-{tag}.json"
 
 
 def combined_embeddings_path(vision_dir: Path, nbytes: int) -> Path:
@@ -5285,6 +5318,8 @@ class Service:
         # the thinking of the latest replies, by their answer's text, each beside the end of the prompt it answered
         # (_restore_reasoning)
         self.recent_reasoning: collections.OrderedDict[str, list[tuple[str, str]]] = collections.OrderedDict()
+        self.reasoning_spill_path: Path | None = None
+        self._empty_reasoning_noted: bool = False
         self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
         self.strict_model: bool = os.environ.get("STRATA_STRICT_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
@@ -6341,6 +6376,7 @@ class Service:
             if idle_for is not None and time.time() - (self.last_request_at or self.started_at) < idle_for:
                 return "busy"
             self.engine.unload()
+            self.save_recent_reasoning()
             if self.vision is not None and hasattr(self.vision, "unload"):
                 self.vision.unload()
             self.vision_held = False
@@ -7377,7 +7413,16 @@ class Service:
         el = now - s.get("started", now)
         if s.get("first_token") is None:
             pr = getattr(self.engine, "progress", None)   # (position reached, prompt tokens): a reused prefix counts
-            done = f"{pr[0]:,} of {pr[1]:,}" if pr and pr[1] else f"{s.get('prompt_tokens', 0):,}"   # as read (#29)
+            reused = int(getattr(self.engine, "reused", 0) or 0)
+            if pr and pr[1]:
+                if 0 < reused < pr[1]:
+                    new_total = pr[1] - reused
+                    new_done = max(0, min(new_total, pr[0] - reused))
+                    done = f"{new_done:,} of {new_total:,} new ({reused:,} reused)"
+                else:
+                    done = f"{pr[0]:,} of {pr[1]:,}"
+            else:
+                done = f"{s.get('prompt_tokens', 0):,}"
             print(f"[strata] reading the prompt: {done} tokens, {el:.0f} s so far", flush=True)
         else:
             rate = s["generated"] / max(RATE_MIN_SPAN_S, now - s["first_token"])
@@ -7428,12 +7473,104 @@ class Service:
         while len(self.recent_reasoning) > 4096:
             self.recent_reasoning.popitem(last=False)
 
+    def load_recent_reasoning(self, path: Path | str | None = None) -> int:
+        """Restore persisted recent_reasoning entries from RAM spill file (if owned by current user & matching model)."""
+        target = Path(path) if path is not None else getattr(self, "reasoning_spill_path", None)
+        if target is None:
+            return 0
+        try:
+            if hasattr(os, "O_NOFOLLOW") and hasattr(os, "getuid"):
+                fd = os.open(str(target), os.O_RDONLY | os.O_NOFOLLOW)
+                try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size > 32 * 1024 * 1024:
+                        return 0
+                    with os.fdopen(fd, "r", encoding="utf-8") as f:
+                        fd = -1
+                        data = json.load(f)
+                finally:
+                    if fd >= 0:
+                        os.close(fd)
+            else:
+                if not target.is_file() or target.stat().st_size > 32 * 1024 * 1024:
+                    return 0
+                data = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return 0
+        if not isinstance(data, dict) or data.get("version") != 1 or data.get("model") != getattr(self, "model", None):
+            return 0
+        entries = data.get("entries")
+        if not isinstance(entries, list):
+            return 0
+        restored = 0
+        for row in entries[-4096:]:
+            if not isinstance(row, list) or len(row) != 2 or not isinstance(row[0], str) or not isinstance(row[1], list):
+                continue
+            pairs = [(p[0], p[1]) for p in row[1][-32:]
+                     if isinstance(p, list) and len(p) == 2 and isinstance(p[0], str) and isinstance(p[1], str)]
+            if pairs:
+                self.recent_reasoning[row[0]] = pairs
+                self.recent_reasoning.move_to_end(row[0])
+                restored += 1
+        while len(self.recent_reasoning) > 4096:
+            self.recent_reasoning.popitem(last=False)
+        return restored
+
+    def save_recent_reasoning(self, path: Path | str | None = None) -> bool:
+        """Atomically persist recent_reasoning alongside the engine's /dev/shm spill file on unload/shutdown."""
+        target = Path(path) if path is not None else getattr(self, "reasoning_spill_path", None)
+        if target is None or not getattr(self, "recent_reasoning", None):
+            return False
+        payload = json.dumps({
+            "version": 1,
+            "model": getattr(self, "model", None),
+            "entries": [[k, [[t, r] for t, r in v[-32:]]] for k, v in list(self.recent_reasoning.items())[-4096:]],
+        }, ensure_ascii=False).encode("utf-8")
+        if len(payload) > 32 * 1024 * 1024:
+            return False
+        tmp = target.with_name(f"{target.name}.tmp.{os.getpid()}")
+        try:
+            parent = target.parent
+            if parent and not parent.exists():
+                os.makedirs(parent, mode=0o700, exist_ok=True)
+            if hasattr(os, "O_NOFOLLOW"):
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                try:
+                    with os.fdopen(fd, "wb") as f:
+                        fd = -1
+                        f.write(payload)
+                        f.flush()
+                finally:
+                    if fd >= 0:
+                        os.close(fd)
+            else:
+                tmp.write_bytes(payload)
+            os.replace(tmp, target)
+            print(f"[strata] reasoning cache: saved {len(self.recent_reasoning)} entries -> {target}", flush=True)
+            return True
+        except OSError:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False
+
     def _restore_reasoning(self, messages, log=True):
         """An assistant turn sent back without its thinking (OpenAI chat clients drop reasoning_content) gets the
         thinking this server wrote for that answer.  The template keeps a turn's thinking (preserve_thinking), so
         without it the prompt left the conversation cache at that turn and the whole answer was read again (~800
         tokens, 3-4 s on a streamed arena); with it the prompt is what the model wrote."""
         if not self.recent_reasoning:
+            if (log and not getattr(self, "_empty_reasoning_noted", False) and
+                    any(m.get("role") == "assistant" and not (m.get("reasoning_content") or "").strip()
+                        and self._answer_key(m.get("content"), m.get("tool_calls")) for m in messages)):
+                self._empty_reasoning_noted = True
+                print("[strata] reasoning cache is empty: earlier assistant turns without reasoning_content "
+                      "cannot restore thinking; prompt prefix may re-prefill", flush=True)
             return
         for i, m in enumerate(messages):
             if m.get("role") != "assistant" or (m.get("reasoning_content") or "").strip():
@@ -8322,8 +8459,16 @@ class Service:
                             # way to tell a client that hung up from a request the server ended
                             why = getattr(cancel, "_strata_cancel_why", None) if cancel.is_set() else None
                             why_msg = f": {why}" if why else ""
+                            reused_n = int(last.get("reused") or 0)
+                            pp_ms = float(last.get("prompt_ms") or 0.0)
+                            new_n = max(0, seen - reused_n)
+                            pp_msg = ""
+                            if seen > 0:
+                                pp_rate = f" @ {new_n * 1000.0 / pp_ms:,.0f} tok/s" if (pp_ms > 0 and new_n > 0) else ""
+                                pp_t = f" in {pp_ms / 1000.0:.2f}s{pp_rate}" if pp_ms > 0 else ""
+                                pp_msg = f", prompt {seen:,} ({new_n:,} new, {reused_n:,} reused{pp_t})"
                             print(f"[strata] done: {n} tokens in {el:.0f} s ({rate_txt}) "
-                                  f"({finish}, cancel={cancel.is_set()}{why_msg}){hit_msg} "
+                                  f"({finish}, cancel={cancel.is_set()}{why_msg}){pp_msg}{hit_msg} "
                                   f"[request {request_id}, {time.strftime('%Y-%m-%d %H:%M:%S')}]", flush=True)
                             if finish == "length" and parser.state in ("reasoning", "rcall") and not (looped or repeated):  # #530
                                 print("[strata] the reply reached max tokens while still thinking, so it has no "
@@ -11914,6 +12059,12 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if svc.shared:
             print("[strata] other apps use the Chat settings: " +
                   ", ".join(f"{k}={v}" for k, v in svc.shared.items()), flush=True)
+    svc.reasoning_spill_path = reasoning_spill_path(cfg, env if a.engine == "strata" else None, svc.model,
+                                                    list(cfg.get("args") or []))
+    if svc.reasoning_spill_path is not None:
+        restored = svc.load_recent_reasoning()
+        if restored:
+            print(f"[strata] reasoning cache: restored {restored} entries from {svc.reasoning_spill_path}", flush=True)
     if hub is not None:
         import atexit
         svc.mcp = hub
@@ -12001,8 +12152,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             # #6055: without --shutdown-timeout there is no wait, but a request that arrives while the engine closes is
             # still refused (503 server_draining, retry elsewhere) instead of being accepted and cut off with 0 tokens
             svc.begin_drain()
-        closers =[httpd.shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
-                   hub.close if hub is not None else None]
+        closers = [httpd.shutdown, svc.save_recent_reasoning, getattr(engine, "close", None),
+                   vision.shutdown if vision else None, hub.close if hub is not None else None]
         try:
             for close in filter(None, closers):
                 try:
