@@ -1,0 +1,213 @@
+"""Unit tests for video_url parsing, animated frame extraction, and VENCB batching."""
+
+from __future__ import annotations
+
+import base64
+import io
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+SERVE_ROOT = Path(__file__).resolve().parent.parent
+if str(SERVE_ROOT) not in sys.path:
+    sys.path.insert(0, str(SERVE_ROOT))
+
+from serve import frontend, server, video  # noqa: E402
+
+
+def _make_gif(n_frames: int = 6, size=(32, 32)) -> bytes:
+    from PIL import Image
+    imgs = [Image.new("RGB", size, (i * 40 % 255, 80, 120)) for i in range(n_frames)]
+    buf = io.BytesIO()
+    imgs[0].save(buf, format="GIF", save_all=True, append_images=imgs[1:], duration=100, loop=0)
+    return buf.getvalue()
+
+
+def _make_png(color=(10, 20, 30), size=(32, 32)) -> bytes:
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", size, color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+class VideoAndVencBatchTests(unittest.TestCase):
+    def test_frontend_parses_video_url_and_frame_list(self):
+        msgs, _, _ = frontend.openai_to_messages({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "describe"},
+                    {"type": "video_url", "video_url": {"url": "data:image/gif;base64,AAAA", "fps": 2.0, "max_frames": 4}},
+                    {"type": "video", "video": ["data:image/png;base64,AA==", "data:image/png;base64,BB=="]},
+                ],
+            }]
+        })
+        parts = msgs[0]["content"]
+        self.assertEqual(parts[0], {"type": "text", "text": "describe"})
+        self.assertEqual(parts[1]["type"], "video")
+        self.assertEqual(parts[1]["source"], "data:image/gif;base64,AAAA")
+        self.assertEqual(parts[1]["fps"], 2.0)
+        self.assertEqual(parts[1]["max_frames"], 4)
+        self.assertEqual(parts[2]["type"], "video")
+        self.assertEqual(parts[2]["source"], ["data:image/png;base64,AA==", "data:image/png;base64,BB=="])
+        self.assertEqual(len(frontend.videos_of(msgs)), 3)
+
+    def test_extract_frames_animated_gif_and_list(self):
+        try:
+            import PIL  # noqa: F401
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        gif = _make_gif(6)
+        data_uri = "data:image/gif;base64," + base64.b64encode(gif).decode("ascii")
+        frames = video.extract_frames(data_uri, max_frames=4)
+        self.assertEqual(len(frames), 4)
+        self.assertTrue(all(isinstance(f, bytes) and len(f) > 50 for f in frames))
+
+        flist = [f"data:image/png;base64,{i}" for i in range(10)]
+        sampled = video.extract_frames(flist, max_frames=4)
+        self.assertEqual(sampled, [flist[0], flist[3], flist[6], flist[9]])
+
+    def test_vision_encode_all_uses_venc_batch_and_fallback(self):
+        try:
+            import PIL  # noqa: F401
+        except ImportError:
+            self.skipTest("Pillow not installed")
+
+        with tempfile.TemporaryDirectory(prefix="strata-test-vb-") as td:
+            v = object.__new__(server.Vision)
+            v.dir = Path(td)
+            v.lock = server.threading.RLock()
+            v.cache = {}
+            v.cache_batches = 0
+            v.proc = None
+            v.stopped = True
+            v.max_tokens = 256
+
+            batch_calls = []
+            single_calls = []
+
+            class FakeEngine:
+                can_venc = True
+                can_venc_batch = True
+
+                def alive(self):
+                    return True
+
+                def venc_batch(self, pairs, max_tokens=0):
+                    batch_calls.append((len(pairs), max_tokens))
+                    for _, op in pairs:
+                        Path(op).write_bytes(b"SVE1")
+                    return "OKB 42 " + " ".join("64" for _ in pairs)
+
+                def venc(self, ip, op, max_tokens=0):
+                    single_calls.append((ip, max_tokens))
+                    Path(op).write_bytes(b"SVE1")
+                    return "OK 64 8 8 15"
+
+            v.engine = FakeEngine()
+            imgs = [_make_png((i * 50, 10, 20)) for i in range(4)]
+            res = v.encode_all(imgs)
+            self.assertEqual(len(res), 4)
+            self.assertEqual([t for _, t in res], [64, 64, 64, 64])
+            self.assertEqual(batch_calls, [(4, 256)])
+            self.assertEqual(single_calls, [])
+
+            # Second call hits cache with zero engine calls
+            res2 = v.encode_all(imgs)
+            self.assertEqual(res2, res)
+            self.assertEqual(len(batch_calls), 1)
+
+            # Fallback on ERR from VENCB
+            v.cache.clear()
+            v.engine.venc_batch = lambda pairs, max_tokens=0: "ERR transient"
+            res3 = v.encode_all(imgs[:2], max_tokens_override=128)
+            self.assertEqual([t for _, t in res3], [64, 64])
+            self.assertEqual(len(single_calls), 2)
+            self.assertEqual(single_calls[0][1], 128)
+
+    def test_video_dict_frames_cap_and_timeout_fallback(self):
+        with mock.patch.dict(os.environ, {"STRATA_VIDEO_MAX_FRAMES": "4"}):
+            flist = [{"image_url": {"url": f"data:image/png;base64,{i}"}} for i in range(10)]
+            sampled = video.extract_frames(flist, max_frames=64)
+            self.assertEqual(len(sampled), 4)
+            self.assertEqual(sampled[0], "data:image/png;base64,0")
+            self.assertEqual(sampled[-1], "data:image/png;base64,9")
+        self.assertEqual(video._safe_ext(".m3u8"), ".mp4")
+        self.assertEqual(video._safe_ext(".MKV"), ".mkv")
+
+        with tempfile.TemporaryDirectory(prefix="strata-vid-to-") as td:
+            p = Path(td) / "in.mp4"
+            p.write_bytes(b"fake")
+            with mock.patch("shutil.which", return_value="ffmpeg"), \
+                 mock.patch.object(video, "_probe_duration_ffprobe", return_value=0.0), \
+                 mock.patch("subprocess.run", side_effect=video.subprocess.TimeoutExpired("ffmpeg", 60)):
+                self.assertIsNone(video._try_ffmpeg(p, Path(td), 1.0, 4))
+
+    def test_tool_video_bytes_and_per_item_caps(self):
+        with tempfile.TemporaryDirectory(prefix="strata-test-caps-") as td:
+            v = object.__new__(server.Vision)
+            v.dir = Path(td)
+            v.lock = server.threading.RLock()
+            v.cache = {}
+            v.cache_batches = 0
+            v.proc = None
+            v.stopped = True
+            v.max_tokens = 1024
+            v.normalize = lambda b: b
+            v.load = lambda s: s.encode("utf-8") if isinstance(s, str) else s
+            v.warn_if_over_limit = lambda nt: None
+
+            seen_caps = []
+
+            def fake_encode(src, keep=(), *, max_tokens_override=None, precomputed=None):
+                data = precomputed[1] if precomputed is not None else v.normalize(src if isinstance(src, bytes) else v.load(src))
+                key = precomputed[0] if precomputed is not None else (
+                    server.hashlib.sha256(data).hexdigest()[:32] + (f"_m{int(max_tokens_override)}" if max_tokens_override is not None else "")
+                )
+                seen_caps.append(max_tokens_override)
+                out = Path(td) / f"{key}.sve"
+                out.write_bytes(b"SVE1")
+                v.cache[key] = (out, max_tokens_override or 1024)
+                return v.cache[key]
+
+            v.encode = fake_encode
+
+            svc = object.__new__(server.Service)
+            svc.vision = v
+            svc.offline = True
+            svc.has_vision = lambda: True
+            svc._turn = lambda cancel=None: server.contextlib.nullcontext()
+            svc._vision_up = lambda: None
+
+            msgs = [
+                {"role": "user", "content": [
+                    {"type": "image", "source": b"normal-img-bytes"},
+                    {"type": "video", "source": ["frame0", "frame1"]},
+                ]},
+                {"role": "tool", "content": [
+                    {"type": "image", "source": b"tool-video-frame-bytes", "max_tokens": 256},
+                ]},
+            ]
+            with mock.patch.object(video, "extract_frames", return_value=[b"vf0", b"vf1"]):
+                self.assertTrue(svc._expand_video_parts(msgs))
+            # Tool message with raw bytes must not raise TypeError in _note_unreadable_tool_images
+            svc._note_unreadable_tool_images(msgs)
+            # Per-item caps: normal user image stays None, video frames keep 256 across rounds
+            caps = svc._image_caps_of(msgs)
+            self.assertEqual(caps, [None, 256, 256, 256])
+            self.assertFalse(svc._expand_video_parts(msgs))
+            self.assertEqual(svc._image_caps_of(msgs), [None, 256, 256, 256])
+
+            imgs = frontend.images_of(msgs)
+            v.engine = None
+            res = v.encode_all(imgs, item_caps=caps)
+            self.assertEqual([t for _, t in res], [1024, 256, 256, 256])
+            self.assertTrue(v.all_cached(imgs, item_caps=caps))
+            self.assertFalse(v.all_cached(imgs))
+
+
+if __name__ == "__main__":
+    unittest.main()

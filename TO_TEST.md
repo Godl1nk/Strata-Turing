@@ -1617,5 +1617,48 @@ Tested 4 code patches + 1 existing upstream flag (`STRATA_PEER_HEAD_SPLIT=1`) on
   - **`#9` `STRATA_EMBED_VRAM=1`:** Placed `644 MiB` in VRAM before expert cache, **stealing 130 GPU expert slots (`2795 → 2665`, −4.7%)**, regressing prefill (`845.1 / 1483.0` vs `849.4 / 1497.9`) and VRAM hits (`6.44` vs `6.79`).
 - **Not run:** HIP, SYCL, Metal builds of the `kv_stream.cu` fix; `Qwen4-35B` profile sweep (outside `NEW-IDEA.md` scope). `NEW-IDEA.md` deleted after recording all results.
 
+## 2026-12-19 — Cold Start, GPU Vision (`sm_75` FA + Qwen4 Transient Scratch), Multi-Frame `VENCB` & Video Pipeline (`v0.2.35` / `0.1.85`)
+
+- **Setup:** 2× RTX 2080 Ti 22 GB (`sm_75`, NVLink NV2, CUDA 13.5.79, `turing-unlock` active), Xeon E5-2696 v3 (`3.3 GHz`), 128 GB DDR3-1866, Kingston SNVS500G NVMe (`1.86 GB/s` sequential `O_DIRECT` ceiling). All new engine features are strictly opt-in; default paths stay byte-identical to `v0.2.35`.
+- **Changes implemented:**
+  - **Cold start (`STRATA_FAST_LOAD=1`, opt-in):**
+    - `engine/src/kernels/ngram.cpp`: `O_DIRECT` aligned-window bounce staging (`2` workers) for `STRATA_PLE_RAM_THP=1` even when GGUF tensor offset is not 4 KiB-aligned.
+    - `engine/src/core/expert_source.cpp`: Linux `O_DIRECT` aligned-window reader in `load_experts_gguf` (`<= 4` workers) + 16-thread `ParallelTouch` for paced 1 GiB page-faulting in `pin_cache_complement` (with worker CPU-affinity unpinning). Kept `pin_cache_complement` copy at upstream `batch=32` / `6` threads (testing `batch=64` + `4` threads increased bounce RAM into `zram0` and was reverted).
+    - `engine/src/core/peer_experts.cpp` & `engine/src/program/generate.cpp`: file-order `(layer, expert)` batched `copy_blobs` (4 unpinned reader threads, `batch_n=64` double-buffered pinned staging + async `fill_slot`, exact profile-rank slot assignment preserved) for GPU 0 primary and GPU 1 peer cache fills.
+  - **Vision & video (`STRATA_VISION_GPU_STREAM=1`, `STRATA_VISION_FA=1`, `STRATA_VISION_SHM=1`, `VENCB`, `video_url`):**
+    - `engine/src/prefill/prefill.cpp` & `engine/src/program/generate.cpp`: extended `Prefill::vision_scratch` to owned idle `!borrowed` regions AND added zero-permanent-VRAM transient `cudaMalloc`/`cudaFree` `VitScratchLease` on the GPU with the most free VRAM (`>= 300 MiB` free, keeping `>= 96 MiB` headroom; `cap0=288 MiB` for batch) — unlocks embedded GPU vision on `Qwen4-35B` (`--layer-split 21`) with `0` expert slots lost.
+    - `engine/src/vision/vit_gpu_stream.cu`: added fused `sm_75+` FP16→FP32 bidirectional FlashAttention kernel `k_vit_flash_attn_hd72` (`mma.sync.aligned.m16n8k8`, online softmax, `0` shared-memory bank conflicts, `0` bytes `d_S` scratch) gated on `STRATA_VISION_FA=1`.
+    - `engine/src/vision/vit_gpu_stream.{hpp,cu}`, `engine/src/program/generate.cpp`, `terminal/serve/server.py`: added `VENCB` multi-frame ViT layer-sharing protocol (`READY ... venc vencb`) that decodes/resizes frames in parallel across unpinned CPU threads, groups same-resolution frames, and streams each of the 27 ViT layers over PCIe once per sub-batch with strictly per-frame attention. Added `STRATA_VISION_SHM=1` (`/dev/shm` temp dir) and parallel PIL normalization in `Vision.encode_all`.
+    - `terminal/serve/video.py`, `terminal/serve/frontend.py`, `terminal/serve/server.py`: native `video_url` / `video` / `input_video` support (frame lists, animated GIF/WebP/APNG via Pillow, and MP4/WebM/MKV/MOV/AVI via `ffmpeg` / `av` / `cv2` / `gst-launch-1.0`), expanded to sampled frames and routed through `VENCB` (default cap `STRATA_VIDEO_MAX_FRAMES=16`, `STRATA_VIDEO_FRAME_TOKENS=256`).
+- **Measured results (rig, passed):**
+  - **Vision FlashAttention (`STRATA_VISION_FA=1` vs `0` cuBLAS 3-pass) parity & speed (`vit_parity` standalone on GPU 1):**
+    - `Qwen3.8 mmproj` (`D=2560`, `HD=72`):
+      - `1080p` (`1008 tok`, `N=4032`): **`359.7 → 272.7 ms` (`1.32×`, `−24.2%`; attn `163.8 → 77.7 ms`, `2.11×`)**, `max_abs=0.001622`, `rel_rms=1.95e-3`, `cos=0.9999981`.
+      - `720p` (`920 tok`, `N=3680`): **`265.3 → 196.2 ms` (`1.35×`, `−26.0%`; attn `135.0 → 66.2 ms`)**, `cos=0.9999982`.
+      - `odd 1000×777` (`744 tok`, `N=2976`): **`205.3 → 164.6 ms` (`1.25×`, `−19.8%`)**, `cos=0.9999983`.
+      - `512×512` (`256 tok`, `N=1024`): `86.8 → 86.6 ms` (PCIe-bound), `cos=0.9999981`.
+      - 16-frame 720p video (`252 tok/frame`): `1×1 FA=0` **`1,702.1 ms`** → `VENCB FA=0` `725.3 ms` → **`VENCB FA=1` `628.1 ms` (`2.71×`)**; frame 15 `1×1 FA=0 vs B_FA0` `max_abs=0.000000`, `cos=1.000000000`; `1×1 FA=0 vs B_FA1` `cos=0.9999975–0.9999985`.
+    - `Qwen4 mmproj` (`D=2048`, `HD=72`):
+      - `1080p`: **`353.3 → 266.2 ms` (`1.33×`, `−24.6%`)**, `cos=0.9999982`.
+      - 16-frame 720p video: `1×1 FA=0` **`1,681.3 ms`** → **`VENCB FA=1` `620.2 ms` (`2.71×`)**, `cos=0.9999971–0.9999986`.
+  - **`Qwen4-35B-A3B Q8_0` live engine (`build-q4lite/strata`, `--layer-split 21`):**
+    - **Cold start READY (`STRATA_FAST_LOAD=1` + `STRATA_KV_HOST_LAZY=1` + `STRATA_KV_HOST_SHRINK=1`):** **`59.64 s → 45.68 s` (`−13.96 s`, `−23.4%`)** (`PLE 20.27 GiB`: buffered `14.2 s` → `O_DIRECT 11.6 s`; `Arena 31.88 GiB`: `1.56 → 1.69 GiB/s`; `KV host pinned`: `5.16 → 0.08 GiB`). Prefill/decode unchanged (`4104t` `1558 → 1544 ms` [`2634 → 2658 tok/s`], decode `163.2 vs 161.9 tok/s`, `44/47` drafts, `4569` GPU1 slots).
+    - **Live 1080p image (`VENC` GPU1 transient scratch, 0 permanent VRAM lost):** CPU `strata-vision` (`18` threads) **`6,020.6 ms`** → live GPU **`258 ms` warm (`23.3×` faster)** / `1,622 ms` cold incl. 860 MiB mmproj lazy load.
+    - **Live 16-frame 720p video (`VENCB`, single `B=16` pass on 288 MiB transient scratch, unpinned prep):** **`630 ms` (`636.9 ms` wall, `39.4 ms/frame` — `2.67×` faster than 1×1 GPU, `~38×` faster than CPU)**.
+  - **`Qwen3.8-Flash-Next Q8_0` live engine (`build/strata`, `--peer-device 1`):**
+    - **Cold start (`STRATA_FAST_LOAD=1`):** `CACHE0` `13.2 → 12.7 s`, `PEER1` `22.6 → 19.2 s` (`−3.4 s`, `−15.0%`), `pin_cache_complement` `57 s` copy (`86 s` total, plus 16-thread `ParallelTouch` on paced path).
+    - **Live 1080p image (`VENC`, GPU1 160 MiB idle scratch):** `FA=0` `346.4 ms` → **`FA=1` `259.7 ms` (`1.33×`)**.
+    - **Live 16-frame 720p video (`VENCB`, `B=9+7` on 160 MiB idle scratch, unpinned prep):** `1×1 FA=0` `~1,702 ms` → **`VENCB FA=1` `675.3 ms` (`2.52×`, `42.2 ms/frame`)**.
+- **Rejected (not deployed):**
+  - `STRATA_PF_PEER_STREAM=0.46` vs `0.38` on `Qwen3.8`: 4K `4384 → 4360 ms` (`−0.5%`), 20K **`13630 → 13944 ms` (`−2.3%` slower)** — kept `0.38`.
+  - `pin_cache_complement` `batch=64` + `4` threads: pushed bounce RAM into `zram0` (`57 → 132 s`) — reverted to `batch=32` + `6` threads.
+- **Deployed to profiles & rig:**
+  - `profiles/strata-qwen.json` & rig `strata-qwen.json`: added `STRATA_FAST_LOAD=1`, `STRATA_VISION_FA=1`, `STRATA_VISION_SHM=1`.
+  - Rig `strata-qwen4-35b.json`: added `STRATA_FAST_LOAD=1`, `STRATA_KV_HOST_LAZY=1`, `STRATA_KV_HOST_SHRINK=1`, `STRATA_VISION_GPU_STREAM=1`, `STRATA_VISION_FA=1`, `STRATA_VISION_SHM=1`.
+- **Validation:**
+  - **Passed:** `terminal/serve/test_video_and_vencb.py` + `test_frontend.py` (`29/29` on rig `.venv` with Pillow), `nv_defaults_test`, `adapt_shift_test`, `suffix_drafter_test`, `rope_table_skip_test`, `kv_stream_parity` (default & `FAST=1`), `vit_parity` (Qwen3.8 & Qwen4 mmproj), `build/strata` + `build-q4lite/strata` builds and live smoke/bench runs.
+  - **Not run:** HIP, SYCL, Metal builds; live MP4 decode via `ffmpeg` (not installed on rig; animated GIF + frame lists tested via Pillow).
+
+
 
 

@@ -299,6 +299,7 @@ def _text_of(content) -> str:
 
 
 IMAGE_PARTS = ("image_url", "input_image", "image")
+VIDEO_PARTS = ("video_url", "video", "input_video")
 
 # Thinking levels.  The model's template knows low, medium and xhigh (its default; "high" means xhigh), and
 # enable_thinking=false for none.  Clients spell these many ways; everything maps onto those four.
@@ -431,7 +432,33 @@ def thinking_enabled(kwargs: dict) -> bool:
 
 
 def _has_image(content) -> bool:
-    return isinstance(content, list) and any(isinstance(p, dict) and p.get("type") in IMAGE_PARTS for p in content)
+    return isinstance(content, list) and any(
+        isinstance(p, dict) and p.get("type") in IMAGE_PARTS + VIDEO_PARTS for p in content)
+
+
+def _video_spec(part: dict) -> dict:
+    """A video part's source + optional fps/max_frames.
+    OpenAI / Qwen-VL: {"type": "video_url", "video_url": {"url": ..., "fps": ...}},
+    {"type": "video", "video": "file://..." | [frame1, frame2, ...], "fps": ..., "max_frames": ...}."""
+    raw = part.get("video_url") if part.get("type") in ("video_url", "input_video") else part.get("video")
+    if raw is None:
+        raw = part.get("video_url") or part.get("video") or part.get("url")
+    fps = part.get("fps")
+    max_frames = part.get("max_frames")
+    if isinstance(raw, dict):
+        if fps is None:
+            fps = raw.get("fps")
+        if max_frames is None:
+            max_frames = raw.get("max_frames")
+        src = raw.get("url") or raw.get("video") or raw.get("frames") or ""
+    else:
+        src = raw if raw is not None else ""
+    out = {"type": "video", "source": src}
+    if fps is not None:
+        out["fps"] = fps
+    if max_frames is not None:
+        out["max_frames"] = max_frames
+    return out
 
 
 def _image_source(part: dict) -> str:
@@ -461,6 +488,8 @@ def _parts_of(content):
             continue
         if part.get("type") in IMAGE_PARTS:
             items.append({"type": "image", "source": _image_source(part)})
+        elif part.get("type") in VIDEO_PARTS:
+            items.append(_video_spec(part))
         elif part.get("type") in TEXT_PARTS and "text" in part:
             items.append({"type": "text", "text": part.get("text", "")})
     return items
@@ -513,6 +542,21 @@ def images_of(messages: list[dict]) -> list[str]:
     <|vision_start|><|image_pad|><|vision_end|> per image item, message by message)."""
     return [item["source"] for m in messages if isinstance(m.get("content"), list)
             for item in m["content"] if item.get("type") == "image"]
+
+
+def videos_of(messages: list[dict]) -> list:
+    """The raw video sources (URL string or list of frame URL strings) before frame expansion."""
+    out = []
+    for m in messages:
+        if isinstance(m.get("content"), list):
+            for item in m["content"]:
+                if item.get("type") == "video":
+                    src = item.get("source")
+                    if isinstance(src, list):
+                        out.extend(src)
+                    elif src:
+                        out.append(src)
+    return out
 
 
 # #537: a literal <think> / </think> inside a message's text is plain text, not the model's reasoning markers.  The
@@ -944,7 +988,7 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
         # an image is read in a user, tool or assistant message; the system prompt takes text only, as _text_of reads
         images = role in ("user", "tool", "assistant")
         content = _check_parts(m.get("content"), f"messages[{i}].content",
-                               TEXT_PARTS + IMAGE_PARTS if images else TEXT_PARTS)
+                               TEXT_PARTS + IMAGE_PARTS + VIDEO_PARTS if images else TEXT_PARTS)
         out = {"role": role, "content": _parts_of(content) if images else _text_of(content)}
         if role == "tool":
             out["_call_id"] = m.get("tool_call_id")

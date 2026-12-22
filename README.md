@@ -2,42 +2,47 @@
 >
 > **Credits:** All credit for Strata goes to the original author ([Niko1221/Strata](https://github.com/Niko1221/Strata)) and upstream contributors. The Turing and dual-2080 Ti optimizations in this fork were built with AI coding assistants (**Astra**, **Neon**, and **Opus**) — I set the direction and goals, ran the tests, and validated everything on my own hardware.
 >
-> **Opt-in by design:** Every addition here sits behind an environment variable or flag. Leave them unset and Strata behaves identically to upstream `v0.2.37`.
+> **Opt-in by design:** Qwen engine additions sit behind environment variables or flags (leave them unset for upstream `v0.2.37` behavior). NemoChonk additions include native Turing (`sm_75`) kernels, prefix-cache improvements, and loopback hardening.
 >
 > Full benchmarks, config, and flag guide: **[docs/DUAL_2080TI_Q8_BENCHMARKS.md](docs/DUAL_2080TI_Q8_BENCHMARKS.md)** · Experiment log (including rejected ideas): **[TO_TEST.md](TO_TEST.md)**
 
 ### What This Fork Is Built For
 
-Running **Qwen3.8-Flash-Next (Q8_0)** and **Qwen4-35B-A3B (Q8_0)** at full quality on an older workstation without cutting precision or shrinking context:
+Running **Qwen3.8-Flash-Next (Q8_0)**, **Qwen4-35B-A3B (Q8_0)**, and **Mistral 5 NemoChonk-Nano-95B-A7B (UD-Q8_K_XL / MXFP4)** at full quality on an older dual-GPU workstation without cutting precision or shrinking context:
 
 - **GPUs:** 2× modded RTX 2080 Ti 22 GB (Turing `sm_75`), PCIe 3.0 x16 + x16 with an active NVLink bridge (`NV2`, 2× 25.78 GB/s)
 - **CPU & RAM:** Xeon E5-2696 v3 (18 cores / 36 threads, AVX2), Huananzhi X99-TF, 128 GB DDR3-1866 ECC, Kingston NV1 500 GB NVMe
-- **OS & Build:** CachyOS Linux (`7.3.1-1-cachyos`), NVIDIA `615.78.08`, CUDA `13.4`, GCC `16.2.1`
-- **Model settings (unchanged quality):** Qwen3.8-Flash-Next **Q8_0** (~119.5 GiB of experts), **MTP-4** drafting, **INT8 KV cache** (`32K` resident in VRAM, up to **256K** context), thinking enabled (`temperature=1.0`, `top_p=0.95`, `top_k=20`)
+- **OS & Build:** CachyOS Linux (`7.3.1-1-cachyos`), NVIDIA `615.78.08`, CUDA `13.5`, GCC `16.2.1`
+- **Model settings (unchanged quality):**
+  - **Qwen3.8-Flash-Next Q8_0** (~119.5 GiB experts): **MTP-4** drafting, **INT8 KV** (`32K` VRAM, up to **256K** context)
+  - **Qwen4-35B-A3B Q8_0**: **MTP** drafting, **INT8 KV**, up to **1M** context
+  - **NemoChonk-Nano-95B-A7B (UD-Q8_K_XL / MXFP4)**: **MTP-3** adaptive drafting, **Q8_0 KV** up to **512K** context, BF16 vision encoder, **48** priority prefix checkpoints, **16 GiB** RAM conversation cache + `/dev/shm` shutdown spill
 - **Ready-to-use files:** [profiles/strata-qwen.json](profiles/strata-qwen.json) (sanitized server config) · [profiles/qwen3.8-flash-next-q8-dual2080ti-learned.bin](profiles/qwen3.8-flash-next-q8-dual2080ti-learned.bin) (pre-ranked expert profile)
 
 ### Highlights (Measured on the Rig Above)
 
-| Workload | Before (Early v0.2.13–v0.2.27 Baseline) | Now (v0.2.29 + Fork Opt-In Stack) | What You Actually Notice |
+| Workload | Before (Baseline) | Now (v0.2.37 + Fork Stack) | What You Actually Notice |
 | --- | --- | --- | --- |
-| **Cold startup** | ~220 s | **~130 s** (−41%) | Direct unbuffered loading stops page-cache thrashing |
+| **Cold startup (`Qwen3.8-Flash` Q8_0)** | ~220 s | **~130 s** (−41%) | Direct unbuffered / layer-wave loading stops page-cache thrashing |
 | **Long prompt reading (`Qwen3.8-Flash` Q8_0)** | `1,313–1,350 tok/s` | **1,645–1,930 tok/s** (+25% to +40%) | Turing FP16 Tensor Cores speed up attention scoring & projections |
 | **Long prompt reading (`Qwen4-35B` Q8_0, 1M ctx)** | `4,168 tok/s` (35K) · `3,986 tok/s` (244K) | **5,329 tok/s** (35K) · **5,610 tok/s** (68K) · **5,356 tok/s** (220K) | Up to **+34.7%** faster; beats 4-bit vLLM on the same 2× 2080 Ti |
-| **Medium prompts & follow-ups (192–2,560 tokens)** | `2.62–7.53 s` fresh · `3.60 s` follow-up | **0.99–3.69 s** fresh · **1.19 s** follow-up (**2–3.2× faster**) | Both GPUs and CPU share the work instead of stalling on one PCIe link |
+| **Medium prompts & follow-ups (`Qwen3.8-Flash`)** | `2.62–7.53 s` fresh · `3.60 s` follow-up | **0.99–3.69 s** fresh · **1.19 s** follow-up (**2–3.2× faster**) | Both GPUs and CPU share the work instead of stalling on one PCIe link |
 | **Sustained decode (`Qwen3.8-Flash` Q8_0)** | `29.7–42.8 tok/s` | **50–62 tok/s** typical (peak **67.6 tok/s**, **98.4 tok/s** on repeated code) | Higher VRAM hit rate, faster Turing & AVX2 kernels, cross-turn suffix reuse |
 | **Long 200K-token coding sessions** | Frequent `8–144 ms` NVMe stutters & `15–20 tok/s` phase-switch stalls | **0.02 ms/window** NVMe overhead · **+9–10 pp** cache hit on `edit ↔ thinking` switches (`+20.4%` tok/s) | Smooth speed up to 203K context without cache lock-in cliffs |
 | **Resume after model swap (`llama-swap`)** | `17.8 s` full re-prefill (22K chat) | **0.96 s** total (**18.5× faster**, **0 bytes** written to SSD) | Conversations flush to `/dev/shm` RAM disk on unload |
 | **1080p image encoding (`1,008` tokens)** | `6.5–7.0 s` on CPU | **0.35 s** (**18–20× faster**, `0.999999` cosine match) | Streams vision weights onto GPU 1's idle scratch with 0 expert slots lost |
+| **NemoChonk-Nano-95B DSA prefill & hot TTFT** | Slow FP32 indexer/top-k + 10 s warm TTFT cliffs | **3.71×** top-k (`0.70 ms` @ 240K) · **3.54×** 64×64 WMMA indexer · **0.3–1.5 s** warm TTFT | Eliminates long-chat warm-reply stalls via smart 48-slot checkpoints & 16 GiB RAM cache |
 
 ### What Was Added (Plain-English Summary)
 
-- **Turing FP16 Tensor Cores for prefill:** Turing lacks BF16/TF32 Tensor Cores, so several prefill stages fell back to slow FP32 math. Porting Ozaki 3×FP16 Tensor-Core kernels to `sm_75` (`STRATA_BF16_TC=1`, `STRATA_SELECT_F16=3`, `STRATA_GDN_TC=1`) sped up prompt reading by **25–40%** with FP32-grade accuracy.
-- **No more decode cliffs or NVMe stutters:** Replaced the 16-thread `pread` pool with a zero-dependency Linux `io_uring` path (`2.24×` faster NVMe reads), upgraded the PLE row cache to 3-bit Clock replacement that protects decode rows from prompt pollution, and extended prefetching across suffix drafts (`stage` holds at `0.02–0.08 ms/window` even at 76K–203K context).
-- **Smarter expert caching across coding & thinking phases:** Long code-edit turns previously filled VRAM with high-score code experts and locked out reasoning experts on the next turn. `STRATA_ADAPT_SHIFT=1` makes scoring window-size invariant and relaxes swap hysteresis only during real hit-rate drops — keeping steady-state speed intact while recovering **+9–10 pp** VRAM hit rate (up to **+20.4% tok/s**) on phase transitions.
-- **Faster dual-GPU & CPU decode:** Added Turing-tuned Q8 kernels (`STRATA_EXP_MODE=8`, `STRATA_Q8_LOADX=1`), NVLink P2P decode scatter (`STRATA_P2P_DECODE_SCATTER=1`), fused AVX2 quantization + barrier reduction (`STRATA_KQ256=1`, `STRATA_POOL_DEP_FUSE=1`, `STRATA_Q8_NT8=1`), and persistent cross-request suffix drafting (`STRATA_SUFFIX_CACHE=1`, `STRATA_SUFFIX_DELTA=1`).
-- **Zero-SSD-wear prompt persistence & fast GPU vision:** `STRATA_SPILL_ON_SHUTDOWN=1` parks active chats to `/dev/shm` when `llama-swap` unloads a model, and `STRATA_VISION_GPU_STREAM=1` runs vision encoding on GPU 1's idle prefill buffer without giving up a single expert cache slot.
+- **Turing FP16 Tensor Cores for prefill (`Qwen` & `NemoChonk`):** Turing lacks BF16/TF32 Tensor Cores, so several prefill stages fell back to slow FP32 math. Porting FP16 Tensor-Core kernels to `sm_75` (`STRATA_BF16_TC=1`, `STRATA_SELECT_F16=3`, `STRATA_GDN_TC=1`, and NemoChonk's 64×64 WMMA DSA indexer + warp-fast top-k) cut prompt times by **25–40%** on Qwen and **3.5–3.7×** on NemoChonk attention selection.
+- **No more decode cliffs or NVMe stutters:** Added zero-dependency Linux `io_uring` reads (`2.24×` faster NVMe), upgraded the PLE row cache to 3-bit Clock replacement, and extended prefetching across suffix drafts (`0.02–0.08 ms/window` at 76K–203K context).
+- **Smarter expert caching across coding & thinking phases:** `STRATA_ADAPT_SHIFT=1` makes expert scoring window-size invariant and relaxes swap hysteresis during real hit-rate drops, recovering **+9–10 pp** VRAM hit rate (up to **+20.4% tok/s**) on `edit ↔ thinking` phase transitions.
+- **Faster dual-GPU & CPU decode:** Turing-tuned Q8 kernels (`STRATA_EXP_MODE=8`, `STRATA_Q8_LOADX=1`), NVLink P2P decode scatter (`STRATA_P2P_DECODE_SCATTER=1`), fused AVX2 quantization + barrier reduction (`STRATA_KQ256=1`, `STRATA_POOL_DEP_FUSE=1`, `STRATA_Q8_NT8=1`), and persistent cross-request suffix drafting (`STRATA_SUFFIX_CACHE=1`, `STRATA_SUFFIX_DELTA=1`).
+- **NemoChonk-Nano-95B Turing & multi-turn stack:** Native `sm_75` FP16-TC dense & MXFP4 grouped WMMA (`7.26×` vs scalar), adaptive zero-VRAM dense tiles (`dyn_tile`), 48-slot priority prefix checkpoints (system + first turn + deepest + recent turns), 16 GiB host-RAM conversation parking, checksummed UID-scoped `/dev/shm` shutdown spill (`NCSPIL02`), and fast GPU-streamed BF16 vision encoding.
+- **Zero-SSD-wear prompt persistence, GPU vision & video:** `STRATA_SPILL_ON_SHUTDOWN=1` / `--conversation-spill-persist` parks active chats to `/dev/shm` on unload; `STRATA_VISION_GPU_STREAM=1` streams single/batched images (`VENC`/`VENCB`) and sampled video frames (`video_url` with per-frame token caps) onto idle GPU scratch with zero expert slots lost.
 
-**Validation:** Built and tested on Linux CUDA `sm_75` (unit/parity suites + live multi-turn and 76K–203K serving). HIP, SYCL, and Metal backends were not built or tested on this machine.
+**Validation:** Built and tested on Linux CUDA `sm_75` (C++/CUDA unit & parity suites including `nv_defaults_test`, `adapt_history_test`, `adapt_shift_test`, `suffix_drafter_test`, `nc_unit_test`, Python serve/vision/video tests, `check_no_ggml` + `check_no_mmq`, and live dual-2080 Ti serving). HIP, SYCL, and Metal backends were not built or tested on this machine.
 
 ---
 

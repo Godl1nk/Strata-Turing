@@ -32,6 +32,7 @@ if sys.platform == "win32":
     sys.modules["_wmi"] = None
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import collections
 import base64
@@ -361,7 +362,7 @@ from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_EN
                             parser_for_template, anthropic_to_messages, anthropic_tools,
                             forced_call, images_of, literal_tags, mark_json_literals, mark_think_literals, openai_to_messages, require_messages,
                             tool_choice_of, unmark_think_literals, thinking_enabled, WRITTEN_CALLS,
-                            continuation_of, CONTINUE_KEY)
+                            continuation_of, CONTINUE_KEY, videos_of)
 from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
 from serve import appendlog  # noqa: E402
 from serve.hy4_flash_pictures import Hy4FlashPictures
@@ -1003,6 +1004,7 @@ class StrataEngine:
         self.can_hold = False            # the engine takes GEN hold=N:ID (READY <ctx> ... hold)
         self.can_hold_batch = False      # ... and its --batch slots end at the hold too, BDONE hold (READY ... holdb)
         self.can_venc = False            # opt-in STRATA_VISION_GPU_STREAM=1: embedded GPU vision via VENC (READY ... venc)
+        self.can_venc_batch = False      # opt-in STRATA_VISION_GPU_STREAM=1: multi-frame batched GPU vision via VENCB (READY ... vencb)
         self.last = {}
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
         self.terminal_stages: list[dict] = []  # final layer ranges from this engine start's bounded stderr log
@@ -1094,6 +1096,7 @@ class StrataEngine:
                 self.can_hold = "hold" in f[2:]
                 self.can_hold_batch = "holdb" in f[2:]
                 self.can_venc = "venc" in f[2:]
+                self.can_venc_batch = "vencb" in f[2:]
                 break
         loading.set()
         if self.max_context <= 0:
@@ -1631,6 +1634,30 @@ class StrataEngine:
                     return s
                 if deadline is not None and time.time() > deadline:
                     raise RuntimeError(f"the image could not be read: engine VENC silent for {timeout:.0f} s")
+
+    def venc_batch(self, pairs: list[tuple[str, str]], max_tokens: int = 0, timeout: float = VISION_ENCODE_S) -> str:
+        """Opt-in STRATA_VISION_GPU_STREAM=1: encode a batch of images sharing one PCIe ViT weight stream via VENCB."""
+        with self._exclusive_control():
+            if not self.alive():
+                raise EngineDied("the engine is not running")
+            flat = " ".join(f"{ip} {op}" for ip, op in pairs)
+            self.proc.stdin.write(f"VENCB {int(max_tokens)} {len(pairs)} {flat}\n")
+            self.proc.stdin.flush()
+            eff_timeout = timeout if timeout <= 0 else max(timeout, 30.0 * len(pairs))
+            deadline = None if eff_timeout <= 0 else time.time() + eff_timeout
+            while True:
+                left = None if deadline is None else max(0.1, deadline - time.time())
+                try:
+                    line = self.lines.get(timeout=left)
+                except queue.Empty:
+                    raise RuntimeError(f"the images could not be read: engine VENCB silent for {eff_timeout:.0f} s") from None
+                if line is None:
+                    raise EngineDied("the engine ended during VENCB")
+                s = line.strip()
+                if s.startswith(("OKB ", "ERR ")):
+                    return s
+                if deadline is not None and time.time() > deadline:
+                    raise RuntimeError(f"the images could not be read: engine VENCB silent for {eff_timeout:.0f} s")
 
     def pen_from_key(self, orig_len: int, prompt_len: int) -> str:
         """` pen_from=N` for a leg that continues a request (prompt + what it generated): where the reply began, Strata's penalty window start. The all-cards split engine
@@ -3547,7 +3574,18 @@ class Vision:
         (a %TEMP% under a user name with a space) broke every image.  The system temp directory is used while its path
         has no space, then the working directory, then the system drive's root; the plain temp directory is the last
         resort (the encoder's own files are then named relative to it, see `_start`)."""
-        for parent in (None, Path.cwd(), Path(os.environ.get("SystemDrive", "C:") + os.sep)):
+        parents: list = []
+        if os.name != "nt" and os.environ.get("STRATA_VISION_SHM") == "1":
+            shm = Path("/dev/shm")
+            try:
+                if shm.is_dir() and os.access(shm, os.W_OK):
+                    st = os.statvfs(shm)
+                    if st.f_bavail * st.f_frsize >= (256 << 20):
+                        parents.append(shm)
+            except OSError:
+                pass
+        parents += [None, Path.cwd(), Path(os.environ.get("SystemDrive", "C:") + os.sep)]
+        for parent in parents:
             try:
                 d = Path(tempfile.mkdtemp(prefix="strata-vision-", dir=parent))
             except OSError:
@@ -3846,13 +3884,19 @@ class Vision:
             self.spawn, self.fallback, self.on_cpu = self.gpu_spawn, self.cpu_spawn, False
             self.cpu_note = None
 
-    def all_cached(self, sources: list) -> bool:
+    def all_cached(self, sources: list, item_caps: list[int | None] | None = None) -> bool:
         """Every picture of `sources` was encoded already (a conversation sends its pictures with each turn): no reader has to run."""
+        caps = item_caps if item_caps is not None and len(item_caps) == len(sources) else [None] * len(sources)
         try:
             with self.lock:
                 self._ensure_dir()
-                return all(hashlib.sha256(self.normalize(src if isinstance(src, bytes) else self.load(src))).hexdigest()[:32] in self.cache
-                           for src in sources)
+                for src, cap in zip(sources, caps):
+                    key = hashlib.sha256(self.normalize(src if isinstance(src, bytes) else self.load(src))).hexdigest()[:32]
+                    if cap is not None:
+                        key = f"{key}_m{int(cap)}"
+                    if key not in self.cache:
+                        return False
+                return True
         except (ValueError, OSError):
             return False                                # encode() says what is wrong with it
 
@@ -4056,22 +4100,144 @@ class Vision:
             yield
 
 
-    def encode_all(self, sources: list, cancel=None) -> list[tuple[Path, int]]:
+    def encode_all(self, sources: list, cancel=None, *, max_tokens_override: int | None = None,
+                   item_caps: list[int | None] | None = None) -> list[tuple[Path, int]]:
         """encode() for every image of one request: the files of this request's earlier images are never evicted to
         make room for a later one (#1072: with more than 64 unique images the first was deleted before the request
         had read it).  `cancel` (#1999): a request whose client left does not encode its next pictures."""
-        out: list[tuple[Path, int]] = []
-        for src in sources:
+        if not sources:
+            return []
+        caps = (list(item_caps) if item_caps is not None and len(item_caps) == len(sources)
+                else [max_tokens_override] * len(sources))
+        has_cap = any(c is not None for c in caps)
+        eng = getattr(self, "engine", None)
+        batch_enabled = os.environ.get("STRATA_VISION_BATCH", "1") != "0"
+        use_venc = bool(eng is not None and getattr(eng, "can_venc", False) and hasattr(eng, "alive") and eng.alive())
+        use_venc_batch = bool(use_venc and batch_enabled and getattr(eng, "can_venc_batch", False))
+        if not has_cap and (len(sources) == 1 or not use_venc_batch or getattr(self, "lock", None) is None):
+            out_seq: list[tuple[Path, int]] = []
+            for src in sources:
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone()
+                out_seq.append(self.encode(src, keep=[p for p, _ in out_seq]))
+            return out_seq
+
+        # Parallelize load + normalize + SHA-256 across CPU threads for multi-image / video bursts
+        def _prep_one(item):
+            src, cap = item
             if cancel is not None and cancel.is_set():
                 raise ClientGone()
-            out.append(self.encode(src, keep=[p for p, _ in out]))
-        return out
+            data = self.normalize(src if isinstance(src, bytes) else self.load(src))
+            key = hashlib.sha256(data).hexdigest()[:32]
+            if cap is not None:
+                key = f"{key}_m{int(cap)}"
+            return key, data, cap
 
-    def encode(self, source: str | bytes, keep=()) -> tuple[Path, int]:
+        pairs = list(zip(sources, caps))
+        if len(pairs) >= 2:
+            workers = min(len(pairs), 8)
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                prepped = list(ex.map(_prep_one, pairs))
+        else:
+            prepped = [_prep_one(pairs[0])]
+
+        if cancel is not None and cancel.is_set():
+            raise ClientGone()
+
+        base_cap = getattr(self, "max_tokens", 0) or 0
+
+        with self.lock:
+            if self._ensure_dir() and self.alive():
+                self.restart()
+            use_venc = bool(eng is not None and getattr(eng, "can_venc", False) and hasattr(eng, "alive") and eng.alive())
+            use_venc_batch = bool(use_venc and batch_enabled and getattr(eng, "can_venc_batch", False))
+
+            # Collect unique uncached entries grouped by effective max_tokens cap
+            missing_by_cap: dict[int, list[tuple[str, bytes, int | None]]] = {}
+            seen_missing: set[str] = set()
+            for key, data, cap in prepped:
+                if key not in self.cache and key not in seen_missing:
+                    seen_missing.add(key)
+                    eff = int(cap) if cap is not None else base_cap
+                    missing_by_cap.setdefault(eff, []).append((key, data, cap))
+
+            any_batched = False
+            if missing_by_cap and use_venc_batch and " " not in str(self.dir):
+                for eff_cap, group in missing_by_cap.items():
+                    if len(group) < 2:
+                        continue
+                    any_batched = True
+                    # Encode in chunks of up to 16 frames per VENCB call (shares one PCIe ViT weight stream)
+                    for c0 in range(0, len(group), 16):
+                        if cancel is not None and cancel.is_set():
+                            raise ClientGone()
+                        chunk = group[c0:c0 + 16]
+                        paths: list[tuple[str, bytes, int | None, Path, Path]] = []
+                        for key, data, cap in chunk:
+                            img, out = self.dir / f"{key}.img", self.dir / f"{key}.sve"
+                            img.write_bytes(data)
+                            paths.append((key, data, cap, img, out))
+                        try:
+                            line = eng.venc_batch([(str(ip), str(op)) for _, _, _, ip, op in paths], eff_cap)
+                        finally:
+                            for _, _, _, ip, _ in paths:
+                                ip.unlink(missing_ok=True)
+                        if line.startswith("OKB "):
+                            parts = line.split()
+                            toks = [int(x) for x in parts[2:]]
+                            if len(toks) == len(paths):
+                                for (key, _, _, _, out), nt in zip(paths, toks):
+                                    self.cache[key] = (out, nt)
+                                    self.warn_if_over_limit(nt)
+                                continue
+                        # Batch failed (e.g. an exotic image needing force-normalize): fall back cleanly per item
+                        for key, data, cap, _, _ in paths:
+                            if cancel is not None and cancel.is_set():
+                                raise ClientGone()
+                            self.encode(data, keep=[self.cache[k][0] for k, _, _ in prepped if k in self.cache],
+                                        max_tokens_override=cap, precomputed=(key, data))
+            if any_batched:
+                # Encode any remaining singleton groups through standard encode()
+                for key, data, cap in prepped:
+                    if key not in self.cache:
+                        if cancel is not None and cancel.is_set():
+                            raise ClientGone()
+                        self.encode(data, keep=[self.cache[k][0] for k, _, _ in prepped if k in self.cache],
+                                    max_tokens_override=cap, precomputed=(key, data))
+                result: list[tuple[Path, int]] = []
+                for key, _, _ in prepped:
+                    self.cache[key] = self.cache.pop(key)
+                    result.append(self.cache[key])
+                if not self.cache_batches:
+                    held = {str(p) for p, _ in result}
+                    for old in list(self.cache):
+                        if len(self.cache) <= 64:
+                            break
+                        if str(self.cache[old][0]) not in held:
+                            self.cache.pop(old)[0].unlink(missing_ok=True)
+                return result
+
+        # Standard path (cached, single image, or external strata-vision)
+        out_list: list[tuple[Path, int]] = []
+        for key, data, cap in prepped:
+            if cancel is not None and cancel.is_set():
+                raise ClientGone()
+            out_list.append(self.encode(data, keep=[p for p, _ in out_list],
+                                        max_tokens_override=cap, precomputed=(key, data)))
+        return out_list
+
+    def encode(self, source: str | bytes, keep=(), *, max_tokens_override: int | None = None,
+               precomputed: tuple[str, bytes] | None = None) -> tuple[Path, int]:
         """-> (embeddings file, number of image tokens).  `source`: what load() reads, or the image's bytes.
         `keep`: files the caller still needs (never evicted by this call)."""
-        data = self.normalize(source if isinstance(source, bytes) else self.load(source))
-        key = hashlib.sha256(data).hexdigest()[:32]
+        if precomputed is not None:
+            key, data = precomputed
+        else:
+            data = self.normalize(source if isinstance(source, bytes) else self.load(source))
+            key = hashlib.sha256(data).hexdigest()[:32]
+            if max_tokens_override is not None:
+                key = f"{key}_m{int(max_tokens_override)}"
+        eff_max_tokens = int(max_tokens_override) if max_tokens_override is not None else (getattr(self, "max_tokens", 0) or 0)
         with self.lock:
             if self._ensure_dir() and self.alive():
                 self.restart()              # #5755: that reader's cwd is the removed folder, so the file written below is
@@ -4087,12 +4253,12 @@ class Vision:
             img.write_bytes(data)
             try:
                 if use_venc:
-                    line = eng.venc(str(img), str(out), getattr(self, "max_tokens", 0) or 0)
+                    line = eng.venc(str(img), str(out), eff_max_tokens)
                     if line.startswith("ERR cannot read the image"):
                         converted = self.normalize(data, force=True)
                         if converted != data:
                             img.write_bytes(converted)
-                            line = eng.venc(str(img), str(out), getattr(self, "max_tokens", 0) or 0)
+                            line = eng.venc(str(img), str(out), eff_max_tokens)
                 else:
                     self.proc.stdin.write(f"ENC {img.name} {out.name}\n")      # relative to the encoder's cwd (#480)
                     self.proc.stdin.flush()
@@ -6639,22 +6805,31 @@ class Service:
         def fetch(src):
             if cancel is not None and cancel.is_set():
                 raise ClientGone()
-            if src.startswith(("http://", "https://")):
+            if isinstance(src, str) and src.startswith(("http://", "https://")):
                 return fetched[src] if fetched is not None and src in fetched else Vision.download(src)
             return src
         return [fetch(src) for src in images]
 
-    def expand_image_tokens(self, images, ids, cancel=None, fetched=None, count_only=False):
+    @staticmethod
+    def _image_caps_of(messages: list[dict]) -> list[int | None]:
+        return [
+            item.get("max_tokens")
+            for m in messages if isinstance(m.get("content"), list)
+            for item in m["content"] if isinstance(item, dict) and item.get("type") == "image"
+        ]
+
+    def expand_image_tokens(self, images, ids, cancel=None, fetched=None, count_only=False, item_caps=None):
         """-> (ids, encoded).  The rendered prompt's ids with each image placeholder replaced by the run of image
         tokens its picture takes - the prompt a request's answer would read.  `encoded`: the encoder's
         (embeddings file, token count) pairs, which prepare() combines into the GENI file.  Shared by `prepare()`
         and POST /tokenize, so both count the same prompt."""
-        if self.offline and any(src.startswith(("http://", "https://")) for src in images):
+        if self.offline and any(isinstance(src, str) and src.startswith(("http://", "https://")) for src in images):
             raise ValueError("offline mode cannot download an image URL; send a data: image instead")
         if self.vision is None:
             raise ValueError("this server was started without the vision encoder (run setup again and choose "
                              "'vision'), so it cannot read images")
         images = self._fetch_images(images, fetched, cancel)
+        has_caps = bool(item_caps and any(c is not None for c in item_caps))
         pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
         start = self.tok.encode(VISION_START, parse_special=True)[0]
         # Encode only while the engine is idle: the engine and the image encoder (a separate process) must not
@@ -6662,25 +6837,32 @@ class Service:
         # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
         # same FIFO as the requests.
         encoded = None
+        def _is_all_cached():
+            cached = getattr(self.vision, "all_cached", None)
+            if cached is None:
+                return False
+            return cached(images, item_caps=item_caps) if has_caps else cached(images)
+        def _do_encode():
+            if hasattr(self.vision, "encode_all"):
+                return (self.vision.encode_all(images, cancel, item_caps=item_caps)
+                        if has_caps else self.vision.encode_all(images, cancel))
+            return [self.vision.encode(src) for src in images]
         # A cached CPU image count only needs the rows already in the reader cache. It can answer while the engine
         # is generating, without touching the encoder process or its cache files. Keep the cache lock across the
         # lookup and read so an engine turn cannot evict a path between them. New images and every generation request
         # retain the FIFO turn, which also protects generation's temporary embedding inputs from cache eviction.
         if count_only and not getattr(self.vision, "requires_engine_turn", True):
             lock = getattr(self.vision, "lock", None)
-            cached = getattr(self.vision, "all_cached", None)
-            if lock is not None and cached is not None:
+            if lock is not None:
                 with lock:
-                    if cached(images):
-                        encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
-                                   else [self.vision.encode(src) for src in images])
+                    if _is_all_cached():
+                        encoded = _do_encode()
         if encoded is None:
             with self._turn(cancel):
-                if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
+                if not _is_all_cached():
                     self._vision_up()
                 try:
-                    encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
-                               else [self.vision.encode(src) for src in images])
+                    encoded = _do_encode()
                 finally:
                     self.last_image_at = time.time()
         # one placeholder per image -> one per image token.  Only the markers the template writes for an image
@@ -6718,6 +6900,40 @@ class Service:
         finally:
             self.fifo.release()
 
+    def _expand_video_parts(self, messages, cancel=None) -> bool:
+        """Expand any `video` content items into sampled `image` items with per-frame token caps."""
+        has_vid = any(isinstance(m.get("content"), list) and any(
+            isinstance(p, dict) and p.get("type") == "video" for p in m["content"]) for m in messages)
+        if not has_vid:
+            return False
+        from serve import video as _vid
+        base_cap = getattr(self.vision, "max_tokens", 0) or 1024
+        vid_cap = min(base_cap, _vid.default_frame_tokens())
+        for m in messages:
+            content = m.get("content")
+            if not isinstance(content, list):
+                continue
+            expanded = []
+            changed = False
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "video":
+                    if cancel is not None and cancel.is_set():
+                        raise ClientGone()
+                    src = part.get("source")
+                    if self.offline:
+                        urls = src if isinstance(src, list) else [src]
+                        if any(isinstance(u, str) and u.startswith(("http://", "https://")) for u in urls):
+                            raise ValueError("offline mode cannot download a video URL; send a data: video instead")
+                    frames = _vid.extract_frames(src, fps=part.get("fps"), max_frames=part.get("max_frames"))
+                    for fr in frames:
+                        expanded.append({"type": "image", "source": fr, "max_tokens": vid_cap})
+                    changed = True
+                else:
+                    expanded.append(part)
+            if changed:
+                m["content"] = expanded
+        return True
+
     def _note_unreadable_tool_images(self, messages, cancel=None, retained=None):
         """A picture a tool returned (Claude Code's Read of an image file) that this server cannot read - it has no
         image encoder, or the encoder refuses that picture - becomes a short note in its place instead of a 400.
@@ -6738,9 +6954,9 @@ class Service:
                     try:
                         if cancel is not None and cancel.is_set():
                             raise ClientGone()
-                        if self.offline and src.startswith(("http://", "https://")):
+                        if isinstance(src, str) and self.offline and src.startswith(("http://", "https://")):
                             raise ValueError("offline mode cannot download an image URL")
-                        if src.startswith(("http://", "https://")):
+                        if isinstance(src, str) and src.startswith(("http://", "https://")):
                             src = fetched[item["source"]] = Vision.download(src)   # outside the FIFO, as in prepare()
                         if self.vision is not None:
                             with self._turn(cancel):  # the encoder takes its turn with the requests (see below)
@@ -6749,7 +6965,11 @@ class Service:
                                     retained.enter_context(self.vision.retain_cache())
                                     retained = None
                                 self._vision_up()         # an elastic encoder is not running until a picture needs it
-                                self.vision.encode(src)
+                                item_cap = item.get("max_tokens")
+                                if item_cap is not None and isinstance(self.vision, Vision):
+                                    self.vision.encode(src, max_tokens_override=item_cap)
+                                else:
+                                    self.vision.encode(src)
                         else:
                             # Hy4-Flash in-process vision: validate readability without invoking a sidecar encoder
                             Vision.normalize(src if isinstance(src, bytes) else Vision.load(src))
@@ -6795,6 +7015,7 @@ class Service:
                         part["source"] = str(image)
         if getattr(self, "ling32", False):   # the thinking switch is always explicit (the template's own default is ON): the request's, else the config's `thinking`
             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
+        self._expand_video_parts(messages, cancel)
         fetched = self._note_unreadable_tool_images(messages, cancel, retained)
         self._restore_reasoning(messages, log=kwargs.get("enable_thinking") is not False)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
@@ -6803,6 +7024,7 @@ class Service:
         self.embeddings.path = None
         self.embeddings.keys = None
         images = images_of(messages)
+        image_caps = self._image_caps_of(messages)
         had_images = bool(images)
         self.embeddings.hy4 = self._drop_hy4_images(getattr(self.embeddings, "hy4", None))
         self.embeddings.inkling = self._drop_hy4_images(getattr(self.embeddings, "inkling", None))      # an earlier pass of this request left its files: gone first
@@ -6811,7 +7033,7 @@ class Service:
             kind_mod = inkling_kind if self.inkling else ling32_kind if getattr(self, "ling32", False) else nemochonk_kind if getattr(self, "nemochonk", False) else hy4_kind
             if (getattr(self.engine, "info", None) or {}).get("images") != 1:
                 raise ValueError(kind_mod.NO_IMAGES_REPLY)
-            if self.offline and any(src.startswith(("http://", "https://")) for src in images):
+            if self.offline and any(isinstance(src, str) and src.startswith(("http://", "https://")) for src in images):
                 raise ValueError("offline mode cannot download an image URL; send a data: image instead")
             sizes: list[int] = []
 
@@ -6837,7 +7059,7 @@ class Service:
                     sizes.append(inkling_kind.picture_pixels(data))
                 return data
             written = kind_mod.write_images(
-                images, lambda s: fetched[s] if s in fetched else Vision.load(s), picture, cancel)
+                images, lambda s: s if isinstance(s, bytes) else (fetched[s] if s in fetched else Vision.load(s)), picture, cancel)
             if self.inkling:
                 self.embeddings.inkling = written
                 # #7043: where the reader is the CPU, the engine says nothing while it reads a picture: this request may stay silent for as long as the
@@ -6853,7 +7075,7 @@ class Service:
                     ids = nemochonk_images.expand(ids, written)     # ncx: every grid cell's [IMG] with [IMG_BREAK] / [IMG_END], the template writes one per picture
             images = []
         if images:
-            if self.offline and any(src.startswith(("http://", "https://")) for src in images):
+            if self.offline and any(isinstance(src, str) and src.startswith(("http://", "https://")) for src in images):
                 raise ValueError("offline mode cannot download an image URL; send a data: image instead")
             if self.vision is None:
                 raise ValueError("this server was started without the vision encoder (run setup again and choose "
@@ -6863,6 +7085,8 @@ class Service:
             def fetch(src):
                 if cancel is not None and cancel.is_set():
                     raise ClientGone()
+                if not isinstance(src, str):
+                    return src
                 return fetched[src] if src in fetched else Vision.download(src) \
                     if src.startswith(("http://", "https://")) else src
             images = [fetch(src) for src in images]
@@ -6880,11 +7104,17 @@ class Service:
         with (self._turn(cancel) if images else contextlib.nullcontext()), \
                 (self.vision.batch() if images and hasattr(self.vision, "batch") else contextlib.nullcontext()):
             if images:
-                if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
+                has_caps = any(c is not None for c in image_caps)
+                all_cached_fn = getattr(self.vision, "all_cached", None)
+                is_cached = (all_cached_fn(images, item_caps=image_caps) if has_caps else all_cached_fn(images)) if all_cached_fn else False
+                if not is_cached:
                     self._vision_up()
                 try:
-                    encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
-                               else [self.vision.encode(src) for src in images])
+                    if hasattr(self.vision, "encode_all"):
+                        encoded = (self.vision.encode_all(images, cancel, item_caps=image_caps)
+                                   if has_caps else self.vision.encode_all(images, cancel))
+                    else:
+                        encoded = [self.vision.encode(src) for src in images]
                 finally:
                     self.last_image_at = time.time()
                 # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
@@ -9730,8 +9960,8 @@ def make_handler(svc: Service):
             in (["*"]: every page) could name any file and, CORS allowing, read what the model says about it.  data:
             and http(s) images are the page's own to send; files come from Strata's own page, a trusted origin or a
             client that is no browser.  ValueError (a 400)."""
-            if self._foreign_origin() and any(not src.startswith(("data:", "http://", "https://"))
-                                              for src in images_of(messages)):
+            if self._foreign_origin() and any(isinstance(src, str) and not src.startswith(("data:", "http://", "https://"))
+                                              for src in images_of(messages) + videos_of(messages)):
                 raise ValueError("a web page of another origin cannot have a file on this computer read as an "
                                  "image: send it as a data: URL (or add the page's origin to the config's "
                                  "trusted_origins)")
@@ -10262,12 +10492,14 @@ def make_handler(svc: Service):
                 if validator is not None and req.get("strata_mcp"):
                     raise ValueError("structured response_format with MCP is not supported")   # as the chat route says it
                 kw["add_generation_prompt"] = bool(req.get("add_generation_prompt", True))
+                svc._expand_video_parts(messages)
                 ids = svc.encode_prompt(messages, tools, kw, store=False)
                 if force and kw.get("enable_thinking", True) is False:
                     ids = ids + svc.tok.encode(force, parse_special=True)
                 images = images_of(messages)
+                image_caps = svc._image_caps_of(messages)
                 if images:
-                    ids, _ = svc.expand_image_tokens(images, ids, count_only=True)
+                    ids, _ = svc.expand_image_tokens(images, ids, count_only=True, item_caps=image_caps)
             self._json(200, {"count": len(ids), "tokens": ids,
                              "max_model_len": svc.reported_ctx(), "token_strs": None})
 
