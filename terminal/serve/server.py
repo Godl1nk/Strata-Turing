@@ -489,6 +489,14 @@ def end_leftover_engines(exe: str) -> None:
         print(f"[strata] could not check for engines left by an earlier run: {type(e).__name__}", flush=True)
 
 
+def _emb_img_key(p: Path | str) -> str:
+    """16-hex engine conversation cache key for an encoded image; distinguishes `_m<cap>` video frames from full-size."""
+    stem = Path(p).stem
+    if "_m" in stem:
+        return hashlib.sha256(stem.encode("utf-8")).hexdigest()[:16]
+    return stem[:16]
+
+
 def combined_embeddings_path(vision_dir: Path, nbytes: int) -> Path:
     """#874: where one request's combined image-embeddings file goes.  Every request with images rewrites it (it is
     deleted after the request), which on a disk is steady heavy writing: on Linux it goes to /dev/shm when that has
@@ -1626,14 +1634,14 @@ class StrataEngine:
                 try:
                     line = self.lines.get(timeout=left)
                 except queue.Empty:
-                    raise RuntimeError(f"the image could not be read: engine VENC silent for {timeout:.0f} s") from None
+                    raise self._silent(f"the image could not be read: engine VENC silent for {timeout:.0f} s") from None
                 if line is None:
                     raise EngineDied("the engine ended during VENC")
                 s = line.strip()
                 if s.startswith(("OK ", "ERR ")):
                     return s
                 if deadline is not None and time.time() > deadline:
-                    raise RuntimeError(f"the image could not be read: engine VENC silent for {timeout:.0f} s")
+                    raise self._silent(f"the image could not be read: engine VENC silent for {timeout:.0f} s")
 
     def venc_batch(self, pairs: list[tuple[str, str]], max_tokens: int = 0, timeout: float = VISION_ENCODE_S) -> str:
         """Opt-in STRATA_VISION_GPU_STREAM=1: encode a batch of images sharing one PCIe ViT weight stream via VENCB."""
@@ -1650,14 +1658,14 @@ class StrataEngine:
                 try:
                     line = self.lines.get(timeout=left)
                 except queue.Empty:
-                    raise RuntimeError(f"the images could not be read: engine VENCB silent for {eff_timeout:.0f} s") from None
+                    raise self._silent(f"the images could not be read: engine VENCB silent for {eff_timeout:.0f} s") from None
                 if line is None:
                     raise EngineDied("the engine ended during VENCB")
                 s = line.strip()
                 if s.startswith(("OKB ", "ERR ")):
                     return s
                 if deadline is not None and time.time() > deadline:
-                    raise RuntimeError(f"the images could not be read: engine VENCB silent for {eff_timeout:.0f} s")
+                    raise self._silent(f"the images could not be read: engine VENCB silent for {eff_timeout:.0f} s")
 
     def pen_from_key(self, orig_len: int, prompt_len: int) -> str:
         """` pen_from=N` for a leg that continues a request (prompt + what it generated): where the reply began, Strata's penalty window start. The all-cards split engine
@@ -7189,8 +7197,9 @@ class Service:
                 self.embeddings.path = combined             # first, so a half-written one is found as well
                 # #2228: each picture's key is its normalized bytes' hash (the encoder's file name), so the engine's
                 # conversation cache matches a picture by what it is, not by its embedding floats: a picture encoded again
-                # (an encoder restart, the cache's eviction) with other bits still matches its checkpoints
-                self.embeddings.keys = [Path(p).stem[:16] for p, _ in encoded]
+                # (an encoder restart, the cache's eviction) with other bits still matches its checkpoints.
+                # Video frames carry a `_m<cap>` suffix; hash the full stem so capped frames never collide with full-size images.
+                self.embeddings.keys = [_emb_img_key(p) for p, _ in encoded]
                 write_temporary(combined, [p for p, _ in encoded])
         auto_prefix = False
         inkling_shared_ok = str((getattr(self.engine, "info", None) or {}).get("shared_prefix")) == "1"
@@ -9960,7 +9969,7 @@ def make_handler(svc: Service):
             in (["*"]: every page) could name any file and, CORS allowing, read what the model says about it.  data:
             and http(s) images are the page's own to send; files come from Strata's own page, a trusted origin or a
             client that is no browser.  ValueError (a 400)."""
-            if self._foreign_origin() and any(isinstance(src, str) and not src.startswith(("data:", "http://", "https://"))
+            if self._foreign_origin() and any((not isinstance(src, str)) or not src.startswith(("data:", "http://", "https://"))
                                               for src in images_of(messages) + videos_of(messages)):
                 raise ValueError("a web page of another origin cannot have a file on this computer read as an "
                                  "image: send it as a data: URL (or add the page's origin to the config's "

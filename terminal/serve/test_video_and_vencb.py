@@ -208,6 +208,67 @@ class VideoAndVencBatchTests(unittest.TestCase):
             self.assertTrue(v.all_cached(imgs, item_caps=caps))
             self.assertFalse(v.all_cached(imgs))
 
+    def test_foreign_origin_blocks_dict_video_local_path_and_capped_img_key_distinct(self):
+        # Dict video frames must unwrap in videos_of() so _no_local_images catches local paths from foreign origins
+        msgs_bad, _, _ = frontend.openai_to_messages({
+            "messages": [{
+                "role": "user",
+                "content": [{
+                    "type": "video",
+                    "video": [{"image_url": {"url": "C:/Users/secret/x.png"}}],
+                }],
+            }]
+        })
+        self.assertEqual(frontend.videos_of(msgs_bad), ["C:/Users/secret/x.png"])
+
+        msgs_ok, _, _ = frontend.openai_to_messages({
+            "messages": [{
+                "role": "user",
+                "content": [{
+                    "type": "video",
+                    "video": [{"image_url": {"url": "data:image/png;base64,AA=="}}],
+                }],
+            }]
+        })
+        self.assertEqual(frontend.videos_of(msgs_ok), ["data:image/png;base64,AA=="])
+
+        # Verify _no_local_images rejects both local dict paths and non-string/unparseable entries on foreign origin
+        svc = object.__new__(server.Service)
+        svc.trusted_origins = set()
+        hcls = server.make_handler(svc)
+        h = object.__new__(hcls)
+        h.headers = {"Origin": "https://evil.example", "Host": "127.0.0.1:8080"}
+        with self.assertRaises(ValueError):
+            h._no_local_images(msgs_bad)
+        h._no_local_images(msgs_ok)  # data: URL allowed
+
+        # Capped video frame stem `<hex>_m256` must produce a distinct valid 16-hex img_key from uncapped `<hex>`
+        k_full = server._emb_img_key(Path("0123456789abcdef0123456789abcdef.sve"))
+        k_cap = server._emb_img_key(Path("0123456789abcdef0123456789abcdef_m256.sve"))
+        self.assertEqual(k_full, "0123456789abcdef")
+        self.assertEqual(len(k_cap), 16)
+        self.assertTrue(all(c in "0123456789abcdef" for c in k_cap))
+        self.assertNotEqual(k_full, k_cap)
+
+        # VENC timeout must invoke _silent() (ending desynced engine) rather than leaving stale queue replies
+        eng = object.__new__(server.StrataEngine)
+        eng.lines = server.queue.Queue()
+        eng.proc = mock.MagicMock()
+        eng.proc.poll.return_value = None
+        eng.ended = False
+        eng._exclusive_control = lambda: server.contextlib.nullcontext()
+        eng.alive = lambda: True
+        silent_called = []
+        def fake_silent(what):
+            silent_called.append(what)
+            eng.ended = True
+            return server.EngineSilent(what)
+        eng._silent = fake_silent
+        with self.assertRaises(server.EngineSilent):
+            eng.venc("/tmp/a.img", "/tmp/a.sve", 0, timeout=0.05)
+        self.assertEqual(len(silent_called), 1)
+        self.assertTrue(eng.ended)
+
 
 if __name__ == "__main__":
     unittest.main()

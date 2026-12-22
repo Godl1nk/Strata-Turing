@@ -545,7 +545,7 @@ def images_of(messages: list[dict]) -> list[str]:
 
 
 def videos_of(messages: list[dict]) -> list:
-    """The raw video sources (URL string or list of frame URL strings) before frame expansion."""
+    """The raw video sources (URL string or unpacked frame URLs from list items) before frame expansion."""
     out = []
     for m in messages:
         if isinstance(m.get("content"), list):
@@ -553,7 +553,13 @@ def videos_of(messages: list[dict]) -> list:
                 if item.get("type") == "video":
                     src = item.get("source")
                     if isinstance(src, list):
-                        out.extend(src)
+                        for entry in src:
+                            if isinstance(entry, dict):
+                                iu = entry.get("image_url")
+                                url = (iu.get("url") if isinstance(iu, dict) else iu) or entry.get("url") or entry.get("source")
+                                out.append(url if isinstance(url, str) and url else entry)
+                            else:
+                                out.append(entry)
                     elif src:
                         out.append(src)
     return out

@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import urllib.request
 from http.client import HTTPException
 from pathlib import Path
@@ -205,7 +206,11 @@ def _try_pyav(raw: bytes, fps: float, max_frames: int) -> list[bytes] | None:
             step = max(step, total_frames // max_frames)
         all_imgs: list[bytes] = []
         keep_cap = max(max_frames * 2, 32)
+        deadline = time.monotonic() + 60.0
         for idx, frame in enumerate(container.decode(video=0)):
+            if time.monotonic() > deadline:
+                container.close()
+                return None
             if idx % step == 0:
                 buf = io.BytesIO()
                 frame.to_image().convert("RGB").save(buf, format="JPEG", quality=92)
@@ -275,7 +280,11 @@ def _try_gstreamer(in_path: Path, out_dir: Path, fps: float, max_frames: int) ->
     exe = shutil.which("gst-launch-1.0")
     if not exe:
         return None
-    num = max(1, round(fps * 100))
+    dur = _probe_duration_ffprobe(in_path)
+    eff_fps = fps
+    if dur > 0.0 and dur * fps > max_frames:
+        eff_fps = max(1e-2, float(max_frames) / dur)
+    num = max(1, round(eff_fps * 100))
     den = 100
     loc = str(out_dir / "g_%05d.jpg")
     cmd = [
