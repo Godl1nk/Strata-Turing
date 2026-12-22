@@ -5505,6 +5505,25 @@ struct NcSpillHeader {
     uint64_t payload_hash;
 };
 
+static inline uint64_t nc_spill_hash_mix(uint64_t h, const void* data, size_t n) {
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(data);
+    while (n >= 8) {
+        uint64_t w = 0;
+        std::memcpy(&w, p, 8);
+        h ^= w;
+        h *= 0x9e3779b97f4a7c15ull;
+        h ^= (h >> 33);
+        p += 8;
+        n -= 8;
+    }
+    while (n > 0) {
+        h ^= (uint64_t)(*p++);
+        h *= 1099511628211ull;
+        --n;
+    }
+    return h;
+}
+
 struct NcSpillHashWriter {
     FILE* fp = nullptr;
     uint64_t bytes = 0;
@@ -5515,11 +5534,7 @@ struct NcSpillHashWriter {
         if (n == 0) return true;
         if (std::fwrite(data, 1, n, fp) != n) return false;
         if (do_hash) {
-            const uint8_t* p = reinterpret_cast<const uint8_t*>(data);
-            for (size_t i = 0; i < n; ++i) {
-                hash ^= (uint64_t)p[i];
-                hash *= 1099511628211ull;
-            }
+            hash = nc_spill_hash_mix(hash, data, n);
             bytes += (uint64_t)n;
         }
         return true;
@@ -5549,11 +5564,7 @@ struct NcSpillHashReader {
         if (n == 0) return true;
         if (std::fread(data, 1, n, fp) != n) return false;
         if (do_hash) {
-            const uint8_t* p = reinterpret_cast<const uint8_t*>(data);
-            for (size_t i = 0; i < n; ++i) {
-                hash ^= (uint64_t)p[i];
-                hash *= 1099511628211ull;
-            }
+            hash = nc_spill_hash_mix(hash, data, n);
             bytes += (uint64_t)n;
         }
         return true;
@@ -5600,9 +5611,11 @@ bool NcEngine::save_spill_state(const std::string& path, std::string& err) {
     std::filesystem::path spath(path);
     std::error_code ec;
     if (spath.has_parent_path()) {
-        std::filesystem::create_directories(spath.parent_path(), ec);
+        const bool created_dir = std::filesystem::create_directories(spath.parent_path(), ec);
 #ifdef __linux__
-        (void)::chmod(spath.parent_path().c_str(), 0700);
+        if (created_dir) (void)::chmod(spath.parent_path().c_str(), 0700);
+#else
+        (void)created_dir;
 #endif
     }
 
@@ -5695,8 +5708,8 @@ bool NcEngine::save_spill_state(const std::string& path, std::string& err) {
 
     NcSpillHashWriter w{fp};
     NcSpillHeader hdr{};
-    std::memcpy(hdr.magic, "NCSPIL02", 8);
-    hdr.version = 2;
+    std::memcpy(hdr.magic, "NCSPIL03", 8);
+    hdr.version = 3;
     hdr.kv_type = (uint32_t)opts_.kv_type;
     hdr.fingerprint = impl_->model_fingerprint;
     hdr.num_dsa = (uint32_t)cfg_.num_dsa_layers;
@@ -5778,10 +5791,19 @@ bool NcEngine::load_spill_state(const std::string& path, std::string& err) {
     NcSpillHashReader r{fp};
     NcSpillHeader hdr{};
     if (!r.read_pod(hdr, false) ||
-        std::memcmp(hdr.magic, "NCSPIL02", 8) != 0 ||
-        hdr.version != 2 ||
-        hdr.fingerprint != impl_->model_fingerprint ||
-        hdr.kv_type != (uint32_t)opts_.kv_type ||
+        std::memcmp(hdr.magic, "NCSPIL03", 8) != 0 ||
+        hdr.version != 3) {
+        std::fclose(fp);
+        err = "spill state ignored: unrecognized format or old spill version";
+        std::filesystem::remove(path, ec);
+        return false;
+    }
+    if (hdr.fingerprint != impl_->model_fingerprint) {
+        std::fclose(fp);
+        err = "spill state skipped: belongs to a different model (left untouched)";
+        return false;
+    }
+    if (hdr.kv_type != (uint32_t)opts_.kv_type ||
         hdr.num_dsa != (uint32_t)cfg_.num_dsa_layers ||
         hdr.num_gdp != (uint32_t)cfg_.num_gdp_layers ||
         hdr.head_dim != (uint32_t)cfg_.head_dim ||
@@ -5792,6 +5814,7 @@ bool NcEngine::load_spill_state(const std::string& path, std::string& err) {
         hdr.live_mtp_pos < 0 || hdr.live_mtp_pos > opts_.max_ctx ||
         sizeof(NcSpillHeader) + hdr.payload_bytes != fsz) {
         std::fclose(fp);
+        err = "spill state discarded: incompatible runtime config or truncated file";
         std::filesystem::remove(path, ec);
         return false;
     }

@@ -9695,6 +9695,7 @@ int Verifier::slot_row_draw(int S, int t, strata::kernels::SamplerParams& sp, co
     if (slot_hist_cap_ < need) {
         if (slot_hist_d_ != nullptr) cudaFree(slot_hist_d_);
         slot_hist_d_ = nullptr;
+        slot_hist_cap_ = 0;
         if (cudaMalloc((void**) &slot_hist_d_, need * sizeof(int32_t)) != cudaSuccess) { err = "verify batch: the penalty-history allocation failed"; return -1; }
         slot_hist_cap_ = need;
     }

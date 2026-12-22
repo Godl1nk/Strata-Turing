@@ -2537,7 +2537,7 @@ int SuffixDrafter::propose_after(const int32_t* extra, int n_extra, int max_k, i
 int SuffixDrafter::propose_query(const int32_t* query, int n_query, int max_k, int32_t* out) {
     last_match_ = 0;
     const size_t n = hist_.size();
-    if (n < 4 || query == nullptr || n_query < 3 || max_k <= 0) return 0;
+    if (table_.empty() || n < 4 || query == nullptr || n_query < 3 || max_k <= 0) return 0;
     const uint64_t a = (uint32_t) query[n_query - 3];
     const uint64_t b = (uint32_t) query[n_query - 2];
     const uint64_t c = (uint32_t) query[n_query - 1];

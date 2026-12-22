@@ -258,7 +258,9 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
     const std::string spill_path = resolve_spill_file(opts);
     if (!spill_path.empty()) {
         std::string serr;
-        eng.load_spill_state(spill_path, serr);
+        if (!eng.load_spill_state(spill_path, serr) && !serr.empty() && !opts.quiet) {
+            std::fprintf(stderr, "[nc] spill-load: %s\n", serr.c_str());
+        }
     }
 
     const int total_gpu_experts = pl.total_vram_experts + pl.total_peer_experts;
@@ -841,6 +843,7 @@ int main(int argc, char** argv) {
     float temp = 0.0f, top_p = 1.0f, min_p = 0.005f;
     int top_k = 0;
     uint64_t seed = 42;
+    bool explicit_seed = false;
     bool do_info = false, do_bench = false, do_serve = false;
     NcHttpServerConfig http_cfg;
     int http_port = 0;
@@ -906,7 +909,7 @@ int main(int argc, char** argv) {
         else if (a == "--top-p") top_p = std::strtof(nx().c_str(), nullptr);
         else if (a == "--min-p") min_p = std::strtof(nx().c_str(), nullptr);
         else if (a == "--top-k") top_k = std::atoi(nx().c_str());
-        else if (a == "--seed") { uint64_t uv = seed; if (parse_u64_safe(nx(), uv)) seed = uv; }
+        else if (a == "--seed") { uint64_t uv = seed; if (parse_u64_safe(nx(), uv)) { seed = uv; explicit_seed = true; } }
         else if (a == "--mtp") opts.load_mtp = (std::atoi(nx().c_str()) != 0);
         else if (a == "--mtp-dir" || a == "--mtp-gguf") { opts.mtp_dir = nx(); opts.load_mtp = true; }
         else if (a == "--mtp-depth") opts.mtp_depth = std::atoi(nx().c_str());
@@ -1001,6 +1004,7 @@ int main(int argc, char** argv) {
         http_cfg.default_min_p = min_p;
         http_cfg.default_top_k = top_k;
         http_cfg.default_seed = seed;
+        http_cfg.has_default_seed = explicit_seed;
         http_cfg.default_max_tokens = (gen_n > 128) ? gen_n : 2048;
         return run_openai_http_server(eng, tok, opts, http_cfg, sample_logits);
     }

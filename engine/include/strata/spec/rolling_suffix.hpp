@@ -20,7 +20,11 @@ public:
     explicit RollingSuffixSource(int min_match = 4, int max_match = 64, size_t capacity_tokens = 1u << 18)
         : min_match_(std::max(3, min_match)),
           cap_(std::max<size_t>(capacity_tokens, 8192)),
-          d_(std::max(3, min_match), max_match, std::max<size_t>(capacity_tokens, 8192)) {}
+          d_(std::max(3, min_match), max_match, std::max<size_t>(capacity_tokens, 8192)) {
+        // propose_query() reads the trigram hash table, so keep the cross-request rolling cache in hash-table mode
+        // even when global SAM mode is enabled (Mac / AMD / RTX 30 fast defaults or STRATA_R9700_Q4_SAM=1).
+        d_.set_sam_mode(false);
+    }
 
     const char* name() const override { return "rolling-suffix"; }
 

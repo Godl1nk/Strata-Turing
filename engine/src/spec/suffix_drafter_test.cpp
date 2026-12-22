@@ -223,6 +223,25 @@ void unit_tests() {
         check(rc.size() <= rc.capacity(), "RollingSuffixSource stays bounded after compaction");
         const int k2 = rc.propose_direct(q_hit, 4, 4, out, &m);
         check(k2 == 4 && out[0] == 60 && out[3] == 90, "RollingSuffixSource keeps recent turns after compaction");
+
+        // Regression: RollingSuffixSource + propose_query must stay safe & functional when global SAM mode is on
+        const bool prev_sam = strata::spec::SuffixDrafter::sam_default();
+        strata::spec::SuffixDrafter::set_sam_default(true);
+        {
+            strata::spec::RollingSuffixSource rc_sam(4, 32, 8192);
+            rc_sam.commit_turn(turn1.data(), turn1.size());
+            rc_sam.reset();
+            int m_sam = 0;
+            int32_t out_sam[8] = {};
+            const int ks = rc_sam.propose_direct(q_hit, 4, 4, out_sam, &m_sam);
+            check(ks == 4 && m_sam == 4 && out_sam[0] == 60 && out_sam[3] == 90,
+                  "RollingSuffixSource works when global SAM default is enabled");
+            strata::spec::SuffixDrafter d_sam(4, 32, 8192);
+            d_sam.append(turn1.data(), turn1.size());
+            check(d_sam.propose_query(q_hit, 4, 4, out_sam) == 0,
+                  "SuffixDrafter::propose_query returns 0 safely in SAM mode");
+        }
+        strata::spec::SuffixDrafter::set_sam_default(prev_sam);
     }
     {   // 10. shadow_json_escape exactness
         const std::string raw = std::string("a\"b\\c\nd\re\tf") + std::string(1, '\x01') + std::string(1, '\x1f');

@@ -3802,6 +3802,11 @@ static bool test_bf16_to_f16_nan_and_http_cors() {
     ok &= http_detail::is_loopback_host_header("localhost:5801");
     ok &= http_detail::is_loopback_host_header("[::1]:8080");
     ok &= !http_detail::is_loopback_host_header("evil.example:8080");
+    NcHttpServerConfig def_cfg;
+    ok &= !def_cfg.has_default_seed;
+    const uint64_t rs1 = http_detail::nc_http_random_seed();
+    const uint64_t rs2 = http_detail::nc_http_random_seed();
+    ok &= (rs1 != 0 && rs2 != 0);
 
     std::printf("[%s] BF16->FP16 NaN preservation + HTTP loopback CORS/Host guards: %s\n",
                 ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "FAIL");

@@ -1057,9 +1057,13 @@ k_dequant_q8_0_f16_vec(const uint8_t* __restrict__ src, __half* __restrict__ dst
     reinterpret_cast<uint2*>(dst)[(size_t)b * 8u + (size_t)q4] = out;
 }
 
+__device__ __forceinline__ float kq_sat_f16_preserve_nan(float x) {
+    return isnan(x) ? x : fminf(fmaxf(x, -65504.f), 65504.f);
+}
+
 __global__ void k_kq_bf16_to_f16(const __nv_bfloat16* __restrict__ in, __half* __restrict__ out, int64_t n) {
     int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) out[i] = __float2half_rn(fminf(fmaxf(kq_bf16_to_f32(in[i]), -65504.f), 65504.f));
+    if (i < n) out[i] = __float2half_rn(kq_sat_f16_preserve_nan(kq_bf16_to_f32(in[i])));
 }
 
 __global__ void k_kq_bf16_to_f16_vec8(const uint4* __restrict__ in, uint4* __restrict__ out, int64_t n8) {
@@ -1070,8 +1074,8 @@ __global__ void k_kq_bf16_to_f16_vec8(const uint4* __restrict__ in, uint4* __res
         uint32_t o[4];
         #pragma unroll
         for (int q = 0; q < 4; ++q) {
-            const float lo = fminf(fmaxf(__uint_as_float(w[q] << 16), -65504.f), 65504.f);
-            const float hi = fminf(fmaxf(__uint_as_float(w[q] & 0xFFFF0000u), -65504.f), 65504.f);
+            const float lo = kq_sat_f16_preserve_nan(__uint_as_float(w[q] << 16));
+            const float hi = kq_sat_f16_preserve_nan(__uint_as_float(w[q] & 0xFFFF0000u));
             const __half2 h = __floats2half2_rn(lo, hi);
             o[q] = *reinterpret_cast<const uint32_t*>(&h);
         }

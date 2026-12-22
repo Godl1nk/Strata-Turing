@@ -56,7 +56,8 @@ struct NcHttpServerConfig {
     float default_top_p = 0.95f;
     float default_min_p = 0.005f;
     int default_top_k = 0;
-    uint64_t default_seed = 42;
+    uint64_t default_seed = 0;
+    bool has_default_seed = false;
     int default_max_tokens = 2048;
 };
 
@@ -418,6 +419,13 @@ static inline bool send_all(nc_sock_t fd, const char* data, size_t len) {
 
 static inline bool send_str(nc_sock_t fd, const std::string& s) {
     return send_all(fd, s.data(), s.size());
+}
+
+static inline uint64_t nc_http_random_seed() {
+    std::random_device rd;
+    uint64_t s = ((uint64_t)rd() << 32) ^ (uint64_t)rd();
+    s ^= (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count();
+    return s ? s : 1ull;
 }
 
 static inline std::string to_lower_ascii(std::string s) {
@@ -917,7 +925,14 @@ inline int run_openai_http_server(NcEngine& eng,
         float top_p = jreq.get("top_p") ? (float)jreq.get("top_p")->as_num(scfg.default_top_p) : scfg.default_top_p;
         float min_p = jreq.get("min_p") ? (float)jreq.get("min_p")->as_num(scfg.default_min_p) : scfg.default_min_p;
         int top_k = jreq.get("top_k") ? jreq.get("top_k")->as_int(scfg.default_top_k) : scfg.default_top_k;
-        uint64_t seed = jreq.get("seed") ? (uint64_t)std::llround(jreq.get("seed")->as_num((double)scfg.default_seed)) : scfg.default_seed;
+        uint64_t seed = 0;
+        if (const auto* js = jreq.get("seed")) {
+            seed = (uint64_t)std::llround(js->as_num((double)scfg.default_seed));
+        } else if (scfg.has_default_seed) {
+            seed = scfg.default_seed;
+        } else {
+            seed = http_detail::nc_http_random_seed();
+        }
 
         std::string reasoning_effort = scfg.default_reasoning_effort;
         if (const auto* re = jreq.get("reasoning_effort")) reasoning_effort = re->as_str(reasoning_effort);
