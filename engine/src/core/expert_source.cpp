@@ -42,6 +42,7 @@
 #include <cassert>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -4765,6 +4766,96 @@ bool FileExpertSource::pin_cache_complement(
                     // hottest experts come first in the arena: they are the pinned ones; the rest is locked pageable
                     // memory, as when the driver refuses the page-locking.
                     constexpr uint64_t kStep = 1ull << 30, kPage = 4096;
+                    const bool fast_load = [] {
+                        const char* v = std::getenv("STRATA_FAST_LOAD");
+                        return v != nullptr && v[0] == '1';
+                    }();
+                    struct ParallelTouch {
+                        std::mutex mu;
+                        std::condition_variable cv_go, cv_done;
+                        volatile uint8_t* base = nullptr;
+                        uint64_t lo = 0, hi = 0, epoch = 0;
+                        size_t active = 0;
+                        bool stop = false;
+                        unsigned n_threads = 1;
+                        std::vector<std::thread> workers;
+                        explicit ParallelTouch(bool enable) {
+                            if (!enable) return;
+                            const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+                            n_threads = std::min<unsigned>(16u, hw);
+                            if (n_threads <= 1) return;
+                            workers.reserve(n_threads - 1);
+                            for (unsigned tid = 1; tid < n_threads; ++tid) {
+                                workers.emplace_back([this, tid]() {
+#if defined(__linux__)
+                                    cpu_set_t full;
+                                    CPU_ZERO(&full);
+                                    const unsigned ncpu = std::min<unsigned>(CPU_SETSIZE, std::max(1u, std::thread::hardware_concurrency()));
+                                    for (unsigned c = 0; c < ncpu; ++c) CPU_SET(c, &full);
+                                    (void) sched_setaffinity(0, sizeof(full), &full);
+#endif
+                                    uint64_t seen = 0;
+                                    for (;;) {
+                                        uint64_t s_lo = 0, s_hi = 0;
+                                        volatile uint8_t* p = nullptr;
+                                        {
+                                            std::unique_lock<std::mutex> lk(mu);
+                                            cv_go.wait(lk, [&] { return stop || epoch != seen; });
+                                            if (stop) return;
+                                            seen = epoch;
+                                            s_lo = lo; s_hi = hi; p = base;
+                                        }
+                                        const uint64_t pages = (s_hi - s_lo + kPage - 1) / kPage;
+                                        const uint64_t p0 = (pages * tid) / n_threads;
+                                        const uint64_t p1 = (pages * (tid + 1)) / n_threads;
+                                        for (uint64_t idx = p0; idx < p1; ++idx) {
+                                            const uint64_t at = s_lo + idx * kPage;
+                                            if (at < s_hi) p[at] = 0;
+                                        }
+                                        std::lock_guard<std::mutex> lk(mu);
+                                        if (--active == 0) cv_done.notify_one();
+                                    }
+                                });
+                            }
+                        }
+                        ~ParallelTouch() {
+                            if (workers.empty()) return;
+                            {
+                                std::lock_guard<std::mutex> lk(mu);
+                                stop = true;
+                                ++epoch;
+                            }
+                            cv_go.notify_all();
+                            for (auto& t : workers) t.join();
+                        }
+                        void touch(void* ptr, uint64_t step_lo, uint64_t step_hi) {
+                            if (workers.empty()) {
+                                for (uint64_t at = step_lo; at < step_hi; at += kPage) ((volatile uint8_t*) ptr)[at] = 0;
+                                return;
+                            }
+                            {
+                                std::lock_guard<std::mutex> lk(mu);
+                                base = (volatile uint8_t*) ptr;
+                                lo = step_lo;
+                                hi = step_hi;
+                                active = workers.size();
+                                ++epoch;
+                            }
+                            cv_go.notify_all();
+                            const uint64_t pages = (step_hi - step_lo + kPage - 1) / kPage;
+                            const uint64_t p1 = pages / n_threads;
+                            for (uint64_t idx = 0; idx < p1; ++idx) {
+                                const uint64_t at = step_lo + idx * kPage;
+                                if (at < step_hi) ((volatile uint8_t*) ptr)[at] = 0;
+                            }
+                            std::unique_lock<std::mutex> lk(mu);
+                            cv_done.wait(lk, [&] { return active == 0; });
+                        }
+                    } ptouch(fast_load
+#if defined(__linux__)
+                             && !numa.place
+#endif
+                    );
                     uint64_t got = 0;
                     const char* stop = nullptr;
                     while (got < bytes) {
@@ -4778,7 +4869,7 @@ bool FileExpertSource::pin_cache_complement(
                         if (numa.place) numa.touch_step((uint8_t*) arena, got, got + step);   // slices on their nodes
                         else
 #endif
-                            for (uint64_t at = got; at < got + step; at += kPage) ((volatile uint8_t*) arena)[at] = 0;
+                            ptouch.touch(arena, got, got + step);
                         got += step;
                     }
                     // cut at an expert boundary: a blob that runs past the registered range would be refused by a
@@ -7177,6 +7268,105 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
         st.bytes = lay.total;
         st.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         return st;
+    }
+#elif defined(__linux__)
+    const bool fast_load_gguf = [] {
+        const char* v = std::getenv("STRATA_FAST_LOAD");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (unbuffered && fast_load_gguf) {
+        uint64_t max_chunk = 0;
+        for (int64_t l = 0; l < lay.n_layers; ++l) {
+            const auto& fm = lay.fmt[(size_t) l];
+            max_chunk = std::max<uint64_t>(max_chunk, std::max<uint64_t>(fm.up_off, lay.bytes[(size_t) l] - fm.down_off) * 16);
+        }
+        const int dthreads = std::max(1, std::min(threads, 4));
+        std::atomic<bool> direct_failed{false};
+        auto dworker = [&]() {
+            constexpr uint64_t kSector = 4096;
+            const uint64_t cap = (max_chunk + 2 * kSector + kSector - 1) / kSector * kSector;
+            void* p = nullptr;
+            uint8_t* buf = posix_memalign(&p, (size_t) kSector, (size_t) cap) == 0 ? (uint8_t*) p : nullptr;
+            int ufd = -1, bfd = -1;
+            uint64_t file_sz = 0;
+            std::string open_name;
+            auto close_fds = [&]() {
+                if (ufd >= 0) { ::close(ufd); ufd = -1; }
+                if (bfd >= 0) { ::close(bfd); bfd = -1; }
+            };
+            auto pread_full = [](int fd, uint8_t* out, uint64_t len, uint64_t off) -> bool {
+                uint64_t done = 0;
+                while (done < len) {
+                    const ssize_t r = pread(fd, out + done, (size_t) (len - done), (off_t) (off + done));
+                    if (r < 0) { if (errno == EINTR) continue; return false; }
+                    if (r == 0) return false;
+                    done += (uint64_t) r;
+                }
+                return true;
+            };
+            if (buf == nullptr) { direct_failed = true; return; }
+            for (;;) {
+                const int64_t l = next.fetch_add(1);
+                if (l >= lay.n_layers || bad || direct_failed) break;
+                wait_ready(l);
+                const auto& fm = lay.fmt[(size_t) l];
+                const uint64_t blob = lay.bytes[(size_t) l];
+                const uint64_t per[3] = {fm.up_off, fm.up_off, blob - fm.down_off};
+                const uint64_t at[3] = {0, fm.up_off, fm.down_off};
+                for (int r = 0; r < 3 && !bad && !direct_failed; ++r) {
+                    const std::string name = expert_gguf_file(gguf, lay, l, r);
+                    if (name != open_name) {
+                        close_fds();
+                        bfd = ::open(name.c_str(), O_RDONLY | O_CLOEXEC);
+                        if (bfd < 0) { bad = true; break; }
+                        struct stat sb{};
+                        file_sz = (fstat(bfd, &sb) == 0 && sb.st_size > 0) ? (uint64_t) sb.st_size : 0;
+                        ufd = ::open(name.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+                        if (ufd < 0) { direct_failed = true; break; }
+                        open_name = name;
+                    }
+                    const uint64_t src = lay.gguf_off[(size_t) (3 * l + r)];
+                    const uint64_t total = per[r] * (uint64_t) lay.n_expert;
+                    const uint64_t chunk = per[r] * 16;
+                    for (uint64_t done = 0; done < total; done += chunk) {
+                        const uint64_t n = std::min<uint64_t>(chunk, total - done);
+                        const uint64_t a0 = (src + done) / kSector * kSector;
+                        const uint64_t a1 = (src + done + n + kSector - 1) / kSector * kSector;
+                        bool ok_r = false;
+                        if (a1 <= file_sz && pread_full(ufd, buf, a1 - a0, a0)) {
+                            ok_r = true;
+                        } else if (pread_full(bfd, buf + (src + done - a0), n, src + done)) {
+                            (void) posix_fadvise(bfd, (off_t) (src + done), (off_t) n, POSIX_FADV_DONTNEED);
+                            ok_r = true;
+                        }
+                        if (!ok_r) { bad = true; break; }
+                        const uint8_t* q = buf + (src + done - a0);
+                        for (uint64_t k = 0; k < n / per[r]; ++k) {
+                            const uint64_t e = done / per[r] + k;
+                            std::memcpy(dst + dst_blob(l, (int64_t) e) + at[r], q + k * per[r], (size_t) per[r]);
+                        }
+                    }
+                }
+            }
+            close_fds();
+            std::free(buf);
+        };
+        std::vector<std::thread> pool;
+        for (int i = 1; i < dthreads; ++i) pool.emplace_back(dworker);
+        dworker();
+        for (auto& t : pool) t.join();
+        if (!bad && !direct_failed) {
+            st.bytes = lay.total;
+            st.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            return st;
+        }
+        if (bad) {
+            st.seconds = -1.0;
+            st.ok = false;
+            st.error = "short unbuffered read while reading the experts from the GGUF";
+            return st;
+        }
+        next.store(0);
     }
 #else
     (void) unbuffered;

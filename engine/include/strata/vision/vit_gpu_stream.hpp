@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace strata::vision {
 
@@ -26,6 +27,13 @@ public:
                      int min_tokens, int max_tokens,
                      int device, void* buf0, size_t bytes0, void* buf1, size_t bytes1,
                      int& n_out, int& nx_out, int& ny_out, double& ms_out, std::string& err);
+
+    /// Encode a batch of image files, sharing PCIe ViT layer weight streaming across same-resolution
+    /// frames while keeping attention strictly per-frame (zero cross-frame mixing).
+    bool encode_batch(const std::vector<std::string>& img_paths, const std::vector<std::string>& out_sve_paths,
+                      int min_tokens, int max_tokens,
+                      int device, void* buf0, size_t bytes0, void* buf1, size_t bytes1,
+                      std::vector<int>& n_outs, double& ms_out, std::string& err);
 
 private:
     struct Impl;

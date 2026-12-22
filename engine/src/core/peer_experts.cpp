@@ -21,11 +21,13 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <future>
 #include <stdexcept>
 #include <vector>
 #if defined(__linux__)
 #include <cctype>
 #include <climits>
+#include <sched.h>
 #include <unistd.h>
 #endif
 
@@ -179,6 +181,7 @@ void PeerExperts::close() {
         async_thr_.join();
     }
     async_on_ = false;
+    async_pending_ = false;
     async_stop_.store(false, std::memory_order_relaxed);
     req_seq_.store(0, std::memory_order_relaxed);
     done_seq_.store(0, std::memory_order_relaxed);
@@ -353,24 +356,165 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
     // open() zeroes the arena with cudaMemset on the legacy stream, which is not ordered against the non-blocking
     // refill stream: wait for it, or the zeroing can land on top of the fills
     if (!ck(cudaDeviceSynchronize(), "arena zeroing", err)) { close(); return false; }
-    // mapped reads: advise the next kAhead pairs so their reads overlap
-    constexpr size_t kAhead = 256;
-    const bool advise = src.advise_pairs(pick.data(), (int64_t) std::min(kAhead, pick.size()));
-    for (size_t i = 0; i < pick.size(); ++i) {
-        const auto& pr = pick[i];
-        if (advise && i + kAhead < pick.size()) (void) src.advise_pairs(&pick[i + kAhead], 1);
-        const int32_t slot = cache_.admit(pr.first, pr.second);
-        const uint8_t* b = src.blob(pr.first, pr.second);
-#if defined(STRATA_HAVE_Q4S)
-        if (slot < 0 || b == nullptr || !cache_.fill_slot_blocking(slot, b, err, (int64_t) lay.blob_bytes(pr.first, pr.second))) {
-#else
-        if (slot < 0 || b == nullptr || !cache_.fill_slot_blocking(slot, b, err, (int64_t) lay.blob_bytes(pr.first))) {
-#endif
-            err = "peer experts: fill failed: " + err;
-            close();
-            return false;
+    // Opt-in STRATA_FAST_LOAD=1: admit in exact profile rank order (identical slot indices), then read in
+    // file-sequential (layer, expert) order using batched copy_blobs + double-buffered pinned async H2D.
+    const bool fast_load = [] {
+        const char* v = std::getenv("STRATA_FAST_LOAD");
+        return v != nullptr && v[0] == '1';
+    }();
+    bool fast_filled = false;
+    if (fast_load && dynamic_cast<FileExpertSource*>(&src) != nullptr && pick.size() > 1) {
+        size_t batch_n = 64;
+        uint8_t* stage[2] = {nullptr, nullptr};
+        while (batch_n >= 16) {
+            const size_t sb = batch_n * (size_t) lay.max_blob;
+            if (cudaHostAlloc((void**) &stage[0], sb, cudaHostAllocPortable) == cudaSuccess &&
+                cudaHostAlloc((void**) &stage[1], sb, cudaHostAllocPortable) == cudaSuccess) {
+                break;
+            }
+            if (stage[0]) { (void) cudaFreeHost(stage[0]); stage[0] = nullptr; }
+            if (stage[1]) { (void) cudaFreeHost(stage[1]); stage[1] = nullptr; }
+            (void) cudaGetLastError();
+            batch_n /= 2;
         }
-        res_[(size_t) (pr.first * n_expert + pr.second)] = slot;
+        cudaEvent_t ev[2] = {nullptr, nullptr};
+        const bool stage_ok = stage[0] != nullptr && stage[1] != nullptr &&
+                              cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming) == cudaSuccess &&
+                              cudaEventCreateWithFlags(&ev[1], cudaEventDisableTiming) == cudaSuccess;
+        if (stage_ok) {
+            struct FillItem { int32_t slot, layer, expert; int64_t bytes; };
+            std::vector<FillItem> items;
+            items.reserve(pick.size());
+            for (size_t i = 0; i < pick.size(); ++i) {
+                const auto& pr = pick[i];
+                const int32_t slot = cache_.admit(pr.first, pr.second);
+                if (slot < 0) {
+                    for (int k = 0; k < 2; ++k) { (void) cudaEventDestroy(ev[k]); (void) cudaFreeHost(stage[k]); }
+                    err = "peer experts: admit failed during fast fill";
+                    close();
+                    return false;
+                }
+                res_[(size_t) (pr.first * n_expert + pr.second)] = slot;
+#if defined(STRATA_HAVE_Q4S)
+                items.push_back({slot, pr.first, pr.second, (int64_t) lay.blob_bytes(pr.first, pr.second)});
+#else
+                items.push_back({slot, pr.first, pr.second, (int64_t) lay.blob_bytes(pr.first)});
+#endif
+            }
+            std::sort(items.begin(), items.end(), [](const FillItem& a, const FillItem& b) {
+                return a.layer != b.layer ? a.layer < b.layer : a.expert < b.expert;
+            });
+            const size_t n_batches = (items.size() + batch_n - 1) / batch_n;
+            auto read_batch = [&](size_t bi, uint8_t* dst_buf) -> bool {
+#if defined(__linux__)
+                cpu_set_t full;
+                CPU_ZERO(&full);
+                const unsigned ncpu = std::min<unsigned>(CPU_SETSIZE, std::max(1u, std::thread::hardware_concurrency()));
+                for (unsigned c = 0; c < ncpu; ++c) CPU_SET(c, &full);
+                (void) sched_setaffinity(0, sizeof(full), &full);
+#endif
+                const size_t start = bi * batch_n;
+                const size_t cnt = std::min(batch_n, items.size() - start);
+                const size_t n_thr = cnt >= 32 ? 4u : (cnt >= 16 ? 2u : 1u);
+                std::atomic<bool> rok{true};
+                auto rsub = [&](size_t tid) {
+#if defined(__linux__)
+                    if (tid > 0) (void) sched_setaffinity(0, sizeof(full), &full);
+#endif
+                    const size_t lo = (cnt * tid) / n_thr;
+                    const size_t hi = (cnt * (tid + 1)) / n_thr;
+                    if (lo >= hi) return;
+                    const size_t sub = hi - lo;
+                    std::vector<int32_t> ls(sub), es(sub);
+                    std::vector<uint8_t*> ptrs(sub);
+                    for (size_t j = 0; j < sub; ++j) {
+                        ls[j] = items[start + lo + j].layer;
+                        es[j] = items[start + lo + j].expert;
+                        ptrs[j] = dst_buf + (lo + j) * (size_t) lay.max_blob;
+                    }
+                    if (!src.copy_blobs(ls.data(), es.data(), ptrs.data(), sub)) rok.store(false, std::memory_order_relaxed);
+                };
+                if (n_thr > 1) {
+                    std::vector<std::thread> rpool;
+                    for (size_t t = 1; t < n_thr; ++t) rpool.emplace_back(rsub, t);
+                    rsub(0);
+                    for (auto& t : rpool) t.join();
+                } else {
+                    rsub(0);
+                }
+                return rok.load(std::memory_order_relaxed);
+            };
+            std::future<bool> reader = std::async(std::launch::async, read_batch, 0, stage[0]);
+            bool ok = true;
+            for (size_t bi = 0; bi < n_batches; ++bi) {
+                const int cur = (int) (bi & 1), nxt = (int) ((bi + 1) & 1);
+                if (!reader.get()) {
+                    err = "peer experts: batched read failed during fast fill";
+                    ok = false;
+                    break;
+                }
+                if (bi + 1 < n_batches) {
+                    if (bi >= 1 && !ck(cudaEventSynchronize(ev[nxt]), "fast fill stage wait", err)) {
+                        ok = false;
+                        break;
+                    }
+                    reader = std::async(std::launch::async, read_batch, bi + 1, stage[nxt]);
+                }
+                const size_t start = bi * batch_n;
+                const size_t cnt = std::min(batch_n, items.size() - start);
+                for (size_t j = 0; j < cnt; ++j) {
+                    const FillItem& it = items[start + j];
+                    if (!cache_.fill_slot(it.slot, stage[cur] + j * (size_t) lay.max_blob, refill_, err, it.bytes)) {
+                        err = "peer experts: fill failed: " + err;
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok) {
+                    if (reader.valid()) (void) reader.get();
+                    break;
+                }
+                if (!ck(cudaEventRecord(ev[cur], refill_), "fast fill event", err)) {
+                    if (reader.valid()) (void) reader.get();
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok && !ck(cudaStreamSynchronize(refill_), "fast fill sync", err)) ok = false;
+            for (int k = 0; k < 2; ++k) {
+                if (ev[k]) (void) cudaEventDestroy(ev[k]);
+                if (stage[k]) (void) cudaFreeHost(stage[k]);
+            }
+            if (!ok) { close(); return false; }
+            fast_filled = true;
+        } else {
+            for (int k = 0; k < 2; ++k) {
+                if (ev[k]) (void) cudaEventDestroy(ev[k]);
+                if (stage[k]) (void) cudaFreeHost(stage[k]);
+            }
+            (void) cudaGetLastError();
+        }
+    }
+    if (!fast_filled) {
+        // mapped reads: advise the next kAhead pairs so their reads overlap
+        constexpr size_t kAhead = 256;
+        const bool advise = src.advise_pairs(pick.data(), (int64_t) std::min(kAhead, pick.size()));
+        for (size_t i = 0; i < pick.size(); ++i) {
+            const auto& pr = pick[i];
+            if (advise && i + kAhead < pick.size()) (void) src.advise_pairs(&pick[i + kAhead], 1);
+            const int32_t slot = cache_.admit(pr.first, pr.second);
+            const uint8_t* b = src.blob(pr.first, pr.second);
+#if defined(STRATA_HAVE_Q4S)
+            if (slot < 0 || b == nullptr || !cache_.fill_slot_blocking(slot, b, err, (int64_t) lay.blob_bytes(pr.first, pr.second))) {
+#else
+            if (slot < 0 || b == nullptr || !cache_.fill_slot_blocking(slot, b, err, (int64_t) lay.blob_bytes(pr.first))) {
+#endif
+                err = "peer experts: fill failed: " + err;
+                close();
+                return false;
+            }
+            res_[(size_t) (pr.first * n_expert + pr.second)] = slot;
+        }
     }
     const auto& f0 = pick.front();
     if (!cache_.verify_slot(res_[(size_t) (f0.first * n_expert + f0.second)], src.blob(f0.first, f0.second), err,
@@ -389,24 +533,29 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
         return e != nullptr && std::atoi(e) != 0;
     }();
     if (auto_env && direct_mode()) {
-        if (cudaMalloc((void**) &d_res_peer_, res_.size() * sizeof(int32_t)) == cudaSuccess) {
-            cudaMemcpy(d_res_peer_, res_.data(), res_.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+        bool auto_ok = true;
+        if (cudaMalloc((void**) &d_res_peer_, res_.size() * sizeof(int32_t)) != cudaSuccess ||
+            cudaMemcpy(d_res_peer_, res_.data(), res_.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+            auto_ok = false;
         }
-        if (cache_.slot_offsets() != nullptr) {
+        if (auto_ok && cache_.slot_offsets() != nullptr) {
             size_t n_slots = (size_t) cache_.slots();
-            if (cudaMalloc((void**) &d_slot_off_peer_, (n_slots + 1) * sizeof(unsigned long long)) == cudaSuccess) {
-                cudaMemcpy(d_slot_off_peer_, cache_.slot_offsets(), (n_slots + 1) * sizeof(unsigned long long), cudaMemcpyHostToDevice);
+            if (cudaMalloc((void**) &d_slot_off_peer_, (n_slots + 1) * sizeof(unsigned long long)) != cudaSuccess ||
+                cudaMemcpy(d_slot_off_peer_, cache_.slot_offsets(), (n_slots + 1) * sizeof(unsigned long long), cudaMemcpyHostToDevice) != cudaSuccess) {
+                auto_ok = false;
             }
         }
-        cudaMalloc((void**) &d_plans_, 256 * sizeof(PeerPlanDevice));
-        cudaMalloc((void**) &d_blocks_finished_arr_, 256 * sizeof(int));
-        cudaMemset(d_blocks_finished_arr_, 0, 256 * sizeof(int));
-        autonomous_ = (d_res_peer_ != nullptr && d_plans_ != nullptr && d_blocks_finished_arr_ != nullptr);
+        if (auto_ok && (cudaMalloc((void**) &d_plans_, 256 * sizeof(PeerPlanDevice)) != cudaSuccess ||
+                        cudaMalloc((void**) &d_blocks_finished_arr_, 256 * sizeof(int)) != cudaSuccess ||
+                        cudaMemset(d_blocks_finished_arr_, 0, 256 * sizeof(int)) != cudaSuccess)) {
+            auto_ok = false;
+        }
+        autonomous_ = auto_ok && (d_res_peer_ != nullptr && d_plans_ != nullptr && d_blocks_finished_arr_ != nullptr);
         if (autonomous_) {   // the table's later uploads (apply_pending, flip_pending) go from pinned memory and are ordered by an event
             autonomous_ = cudaHostAlloc((void**) &h_res_pin_, res_.size() * sizeof(int32_t), cudaHostAllocPortable) == cudaSuccess &&
                           cudaEventCreateWithFlags(&res_ev_, cudaEventDisableTiming) == cudaSuccess;
-            if (!autonomous_) (void) cudaGetLastError();
         }
+        if (!autonomous_) (void) cudaGetLastError();
     } else {
         autonomous_ = false;
     }
@@ -722,7 +871,7 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
         bool any = false;
         for (int64_t i = 0; i < n; ++i)
             if (kind[i] == 2) { any = true; break; }
-        if (!any) { launched_rows_ = 0; return true; }
+        if (!any) { async_pending_ = false; return true; }
         async_req_.layer = layer;
         async_req_.n_tok = n_tok;
         async_req_.k = k;
@@ -735,7 +884,7 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
         std::memcpy(async_req_.ids.data(), ids, (size_t) n * sizeof(int32_t));
         std::memcpy(async_req_.kind.data(), kind, (size_t) n * sizeof(int32_t));
         launched_direct_ = direct;
-        launched_rows_ = 1;
+        async_pending_ = true;
         req_seq_.fetch_add(1, std::memory_order_seq_cst);
         if (async_sleeping_.load(std::memory_order_seq_cst) != 0) {
             std::lock_guard<std::mutex> lk(async_mu_);
@@ -748,26 +897,28 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
 
 bool PeerExperts::finish(float* out, std::string& err) {
     if (autonomous_) return true;
-    if (launched_rows_ == 0) return true;
     if (async_on_) {
+        if (!async_pending_) return true;
         const auto t0 = std::chrono::steady_clock::now();
         const uint64_t want = req_seq_.load(std::memory_order_relaxed);
         while (done_seq_.load(std::memory_order_acquire) < want) {
             strata_cpu_pause();
         }
+        async_pending_ = false;
         ms_wait += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         if (!async_ok_) {
             err = async_err_;
             launched_rows_ = 0;
             return false;
         }
-        if (!launched_direct_) {
+        if (launched_rows_ > 0 && !launched_direct_) {
             for (size_t r = 0; r < row_of_.size(); ++r)
                 std::memcpy(out + (size_t) row_of_[r] * H, h_out_ + r * H, (size_t) H * sizeof(float));
         }
         launched_rows_ = 0;
         return true;
     }
+    if (launched_rows_ == 0) return true;
     ++launches;
     if (signaled_target_flag_) {
         signaled_target_flag_ = false;

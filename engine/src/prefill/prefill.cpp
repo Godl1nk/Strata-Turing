@@ -4123,14 +4123,26 @@ bool peer_layer_i8_ok(int64_t l) {
 
 bool Prefill::vision_scratch(int& dev, void*& buf0, size_t& bytes0, void*& buf1, size_t& bytes1) const {
     const Impl& m = *impl_;
-    if (!m.pp || m.pp->dev < 0 || !m.pp->Dm_b[0] || !m.pp->Dm_b[1] || m.pp->G <= 0 || !m.g) return false;
-    const size_t sz = (size_t) m.pp->G * (size_t) m.g->n_embd * sizeof(float);
-    dev = m.pp->dev;
-    buf0 = m.pp->Dm_b[0];
-    bytes0 = sz;
-    buf1 = m.pp->Dm_b[1];
-    bytes1 = sz;
-    return true;
+    if (m.pp && m.pp->dev >= 0 && m.pp->Dm_b[0] && m.pp->Dm_b[1] && m.pp->G > 0 && m.g) {
+        const size_t sz = (size_t) m.pp->G * (size_t) m.g->n_embd * sizeof(float);
+        dev = m.pp->dev;
+        buf0 = m.pp->Dm_b[0];
+        bytes0 = sz;
+        buf1 = m.pp->Dm_b[1];
+        bytes1 = sz;
+        return true;
+    }
+    constexpr size_t kMinRegion = 200u << 20;
+    constexpr size_t kBuf1Bytes = 104u << 20;
+    if (!m.borrowed && m.region != nullptr && m.region_bytes >= kMinRegion) {
+        dev = m.device;
+        buf1 = m.region;
+        bytes1 = kBuf1Bytes;
+        buf0 = (uint8_t*) m.region + kBuf1Bytes;
+        bytes0 = (size_t) m.region_bytes - kBuf1Bytes;
+        return true;
+    }
+    return false;
 }
 
 bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& err) {

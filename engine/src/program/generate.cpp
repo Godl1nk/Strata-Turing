@@ -345,6 +345,9 @@ void dense_take_back();
 #include "strata/core/token_mask.hpp"
 #include <fstream>
 #include <sstream>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 #include <exception>
 #include <stdexcept>
 #include <string>
@@ -13119,7 +13122,166 @@ int main(int argc, char** argv) {
                 free_wave_bufs();
             }
         }
-        for (int64_t i = 0; i < want && !wave_fill; ++i) {
+        const bool fast_load = [] {
+            const char* v = std::getenv("STRATA_FAST_LOAD");
+            return v != nullptr && v[0] == '1';
+        }();
+        bool fast_filled_primary = false;
+        if (!wave_fill && fast_load && !per_layer && srcp == &src && !nib_x.active() && want > 1
+#if defined(STRATA_HAVE_Q4S)
+            && !fill_lay.sk
+#endif
+        ) {
+            // ExpertCache::open() zeroes the arena on the legacy stream, which is unordered against the
+            // non-blocking fast-fill stream when --expert-cache skips auto_cache's sync above.
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                err = std::string("fast fill arena sync: ") + cudaGetErrorString(cudaGetLastError());
+                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                return 1;
+            }
+            const uint64_t max_b = strata::kernels::cpu::expert_layout().max_blob;
+            size_t batch_n = 64;
+            uint8_t* stage[2] = {nullptr, nullptr};
+            while (batch_n >= 16) {
+                const size_t sb = batch_n * (size_t) max_b;
+                if (cudaHostAlloc((void**) &stage[0], sb, cudaHostAllocPortable) == cudaSuccess &&
+                    cudaHostAlloc((void**) &stage[1], sb, cudaHostAllocPortable) == cudaSuccess) {
+                    break;
+                }
+                if (stage[0]) { (void) cudaFreeHost(stage[0]); stage[0] = nullptr; }
+                if (stage[1]) { (void) cudaFreeHost(stage[1]); stage[1] = nullptr; }
+                (void) cudaGetLastError();
+                batch_n /= 2;
+            }
+            cudaStream_t fstream = nullptr;
+            cudaEvent_t ev[2] = {nullptr, nullptr};
+            const bool stage_ok = stage[0] != nullptr && stage[1] != nullptr &&
+                                  cudaStreamCreateWithFlags(&fstream, cudaStreamNonBlocking) == cudaSuccess &&
+                                  cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming) == cudaSuccess &&
+                                  cudaEventCreateWithFlags(&ev[1], cudaEventDisableTiming) == cudaSuccess;
+            if (stage_ok) {
+                struct FillItem { int32_t slot, layer, expert; int64_t bytes; };
+                std::vector<FillItem> items;
+                items.reserve((size_t) want);
+                for (int64_t i = 0; i < want; ++i) {
+                    const int32_t fl = profile[(size_t) i].first, fe = profile[(size_t) i].second;
+                    const int32_t slot = xcache.admit(fl, fe);
+                    if (slot == strata::core::kNotResident) break;
+#if defined(STRATA_HAVE_Q4S)
+                    const int64_t eb = (int64_t) fill_lay.blob_bytes(fl, fe);
+#else
+                    const int64_t eb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(fl);
+#endif
+                    items.push_back({slot, fl, fe, eb});
+                    fill_bytes += (uint64_t) eb;
+                    ++prefilled;
+                }
+                std::sort(items.begin(), items.end(), [](const FillItem& a, const FillItem& b) {
+                    return a.layer != b.layer ? a.layer < b.layer : a.expert < b.expert;
+                });
+                const size_t n_batches = (items.size() + batch_n - 1) / batch_n;
+                auto read_b = [&](size_t bi, uint8_t* dst_buf) -> bool {
+#if defined(__linux__)
+                    cpu_set_t full;
+                    CPU_ZERO(&full);
+                    const unsigned ncpu = std::min<unsigned>(CPU_SETSIZE, std::max(1u, std::thread::hardware_concurrency()));
+                    for (unsigned c = 0; c < ncpu; ++c) CPU_SET(c, &full);
+                    (void) sched_setaffinity(0, sizeof(full), &full);
+#endif
+                    const size_t start = bi * batch_n;
+                    const size_t cnt = std::min(batch_n, items.size() - start);
+                    const size_t n_thr = cnt >= 32 ? 4u : (cnt >= 16 ? 2u : 1u);
+                    std::atomic<bool> rok{true};
+                    auto rsub = [&](size_t tid) {
+#if defined(__linux__)
+                        if (tid > 0) (void) sched_setaffinity(0, sizeof(full), &full);
+#endif
+                        const size_t lo = (cnt * tid) / n_thr;
+                        const size_t hi = (cnt * (tid + 1)) / n_thr;
+                        if (lo >= hi) return;
+                        const size_t sub = hi - lo;
+                        std::vector<int32_t> ls(sub), es(sub);
+                        std::vector<uint8_t*> ptrs(sub);
+                        for (size_t j = 0; j < sub; ++j) {
+                            ls[j] = items[start + lo + j].layer;
+                            es[j] = items[start + lo + j].expert;
+                            ptrs[j] = dst_buf + (lo + j) * (size_t) max_b;
+                        }
+                        if (!src.copy_blobs(ls.data(), es.data(), ptrs.data(), sub)) rok.store(false, std::memory_order_relaxed);
+                    };
+                    if (n_thr > 1) {
+                        std::vector<std::thread> rpool;
+                        for (size_t t = 1; t < n_thr; ++t) rpool.emplace_back(rsub, t);
+                        rsub(0);
+                        for (auto& t : rpool) t.join();
+                    } else {
+                        rsub(0);
+                    }
+                    return rok.load(std::memory_order_relaxed);
+                };
+                bool ok = true;
+                if (n_batches > 0) {
+                    std::future<bool> reader = std::async(std::launch::async, read_b, 0, stage[0]);
+                    for (size_t bi = 0; bi < n_batches; ++bi) {
+                        const int cur = (int) (bi & 1), nxt = (int) ((bi + 1) & 1);
+                        if (!reader.get()) {
+                            err = "batched read failed during primary fast fill";
+                            ok = false;
+                            break;
+                        }
+                        if (bi + 1 < n_batches) {
+                            if (bi >= 1 && cudaEventSynchronize(ev[nxt]) != cudaSuccess) {
+                                err = std::string("fast fill stage wait: ") + cudaGetErrorString(cudaGetLastError());
+                                ok = false;
+                                break;
+                            }
+                            reader = std::async(std::launch::async, read_b, bi + 1, stage[nxt]);
+                        }
+                        const size_t start = bi * batch_n;
+                        const size_t cnt = std::min(batch_n, items.size() - start);
+                        for (size_t j = 0; j < cnt; ++j) {
+                            const FillItem& it = items[start + j];
+                            if (!xcache.fill_slot(it.slot, stage[cur] + j * (size_t) max_b, fstream, err, it.bytes)) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (!ok) {
+                            if (reader.valid()) (void) reader.get();
+                            break;
+                        }
+                        if (cudaEventRecord(ev[cur], fstream) != cudaSuccess) {
+                            err = std::string("fast fill event: ") + cudaGetErrorString(cudaGetLastError());
+                            if (reader.valid()) (void) reader.get();
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (ok && cudaStreamSynchronize(fstream) != cudaSuccess) {
+                    err = std::string("fast fill sync: ") + cudaGetErrorString(cudaGetLastError());
+                    ok = false;
+                }
+                for (int k = 0; k < 2; ++k) {
+                    if (ev[k]) (void) cudaEventDestroy(ev[k]);
+                    if (stage[k]) (void) cudaFreeHost(stage[k]);
+                }
+                if (fstream) (void) cudaStreamDestroy(fstream);
+                if (!ok) {
+                    std::fprintf(stderr, "strata generate: the profile fast fill failed: %s\n", err.c_str());
+                    return 1;
+                }
+                fast_filled_primary = true;
+            } else {
+                for (int k = 0; k < 2; ++k) {
+                    if (ev[k]) (void) cudaEventDestroy(ev[k]);
+                    if (stage[k]) (void) cudaFreeHost(stage[k]);
+                }
+                if (fstream) (void) cudaStreamDestroy(fstream);
+                (void) cudaGetLastError();
+            }
+        }
+        for (int64_t i = 0; i < want && !wave_fill && !fast_filled_primary; ++i) {
             if (!per_layer && srcp == &src && src.unbuffered() && i % 64 == 0) {
                 if (ahead.valid()) ahead.get();
                 else read_batch(i);
@@ -22009,28 +22171,104 @@ int main(int argc, char** argv) {
         std::unique_ptr<strata::vision::VitGpuStream> vit_stream;
         std::string vit_mmproj;
         bool vit_stream_ok = false;
+        int vit_transient_dev = -1;
+        auto find_vit_idle_scratch = [&](int& vdev, void*& vb0, size_t& vs0, void*& vb1, size_t& vs1) -> bool {
+            if (sp.vision_scratch(vdev, vb0, vs0, vb1, vs1)) return true;
+            for (size_t si = stages.size(); si-- > 0;)
+                if (stages[si]->sp.vision_scratch(vdev, vb0, vs0, vb1, vs1)) return true;
+            return false;
+        };
+        struct VitScratchLease {
+            int dev = -1;
+            void *b0 = nullptr, *b1 = nullptr;
+            size_t s0 = 0, s1 = 0;
+            bool owned = false;
+            ~VitScratchLease() {
+                if (owned && dev >= 0) {
+                    const strata::core::OnDevice on(dev);
+                    if (b0) (void) cudaFree(b0);
+                    if (b1) (void) cudaFree(b1);
+                }
+            }
+            bool acquire(int tdev, bool want_batch, std::string& e) {
+                if (tdev < 0) { e = "idle GPU vision scratch unavailable"; return false; }
+                const strata::core::OnDevice on(tdev);
+                size_t fb = 0, tb = 0;
+                if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    e = "cudaMemGetInfo failed on GPU " + std::to_string(tdev);
+                    return false;
+                }
+                constexpr size_t kHeadroom = 96u << 20;
+                constexpr size_t kB1 = 104u << 20;
+                constexpr size_t kMinB0 = 96u << 20;
+                if (fb <= kHeadroom + kB1 + kMinB0) {
+                    e = "transient GPU" + std::to_string(tdev) + " VRAM too tight (" + std::to_string(fb >> 20) + " MiB free)";
+                    return false;
+                }
+                const size_t avail0 = fb - kHeadroom - kB1;
+                const size_t cap0 = want_batch ? (288u << 20) : (144u << 20);
+                const size_t take0 = std::min(avail0, cap0) & ~((size_t) (1u << 20) - 1);
+                if (cudaMalloc(&b1, kB1) != cudaSuccess || cudaMalloc(&b0, take0) != cudaSuccess) {
+                    if (b0) { (void) cudaFree(b0); b0 = nullptr; }
+                    if (b1) { (void) cudaFree(b1); b1 = nullptr; }
+                    (void) cudaGetLastError();
+                    e = "transient GPU" + std::to_string(tdev) + " vision scratch cudaMalloc failed";
+                    return false;
+                }
+                dev = tdev; s0 = take0; s1 = kB1; owned = true;
+                return true;
+            }
+        };
         {
             const char* ven = std::getenv("STRATA_VISION_GPU_STREAM");
             const char* vmm = std::getenv("STRATA_VISION_MMPROJ");
             int vdev = -1; void *vb0 = nullptr, *vb1 = nullptr; size_t vs0 = 0, vs1 = 0;
             if (ven != nullptr && ven[0] == '1' && vmm != nullptr && vmm[0] != '\0' &&
-                o.vision && o.batch == 0 && sp.vision_scratch(vdev, vb0, vs0, vb1, vs1)) {
-                vit_mmproj = vmm;
-                vit_stream = std::make_unique<strata::vision::VitGpuStream>();
-                vit_stream_ok = true;
-                std::fprintf(stderr, "strata serve: embedded GPU vision streaming ON (STRATA_VISION_GPU_STREAM=1, GPU%d idle scratch %zu + %zu MiB, lazy load %s)\n",
-                             vdev, vs0 >> 20, vs1 >> 20, vit_mmproj.c_str());
+                o.vision && o.batch == 0) {
+                if (find_vit_idle_scratch(vdev, vb0, vs0, vb1, vs1)) {
+                    vit_mmproj = vmm;
+                    vit_stream = std::make_unique<strata::vision::VitGpuStream>();
+                    vit_stream_ok = true;
+                    std::fprintf(stderr, "strata serve: embedded GPU vision streaming ON (STRATA_VISION_GPU_STREAM=1, GPU%d idle scratch %zu + %zu MiB, lazy load %s)\n",
+                                 vdev, vs0 >> 20, vs1 >> 20, vit_mmproj.c_str());
+                } else {
+                    // Pick the GPU with the most free VRAM (preferring higher stage GPU on ties) for zero-permanent-VRAM transient scratch
+                    std::vector<int> cands;
+                    for (size_t si = stages.size(); si-- > 0;) cands.push_back(stages[si]->dev);
+                    cands.push_back(strata::core::primary_device());
+                    int best_dev = -1;
+                    size_t best_free = 0;
+                    for (int cd : cands) {
+                        const strata::core::OnDevice on(cd);
+                        size_t fb = 0, tb = 0;
+                        if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb > best_free) {
+                            best_free = fb;
+                            best_dev = cd;
+                        } else {
+                            (void) cudaGetLastError();
+                        }
+                    }
+                    if (best_dev >= 0 && best_free >= (300u << 20)) {
+                        vit_transient_dev = best_dev;
+                        vit_mmproj = vmm;
+                        vit_stream = std::make_unique<strata::vision::VitGpuStream>();
+                        vit_stream_ok = true;
+                        std::fprintf(stderr, "strata serve: embedded GPU vision streaming ON (STRATA_VISION_GPU_STREAM=1, GPU%d transient scratch, %zu MiB free, lazy load %s)\n",
+                                     vit_transient_dev, best_free >> 20, vit_mmproj.c_str());
+                    }
+                }
             }
         }
 #endif
         std::printf("READY %lld stop hold holdb%s%s\n", (long long) o.max_context,
                     exact_limit ? " exact_limit" : "",
 #if defined(STRATA_HAVE_VIT_STREAM)
-                    vit_stream_ok ? " venc" : ""
+                    vit_stream_ok ? " venc vencb" : ""
 #else
                     ""
 #endif
-        );   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold); "venc": embedded GPU vision encoder
+        );   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold); "venc"/"vencb": embedded GPU vision encoder
         std::fflush(stdout);
         std::string line;
         int64_t rounds = 0;
@@ -26864,38 +27102,83 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
                 continue;
             }
-            if (line.rfind("VENC ", 0) == 0) {   // Opt-in STRATA_VISION_GPU_STREAM=1: VENC <max_tokens> <image_path> <out_path>
+            if (line.rfind("VENC ", 0) == 0 || line.rfind("VENCB ", 0) == 0) {
 #if defined(STRATA_HAVE_VIT_STREAM)
+                const bool is_batch = line.rfind("VENCB ", 0) == 0;
                 std::string verr;
+                VitScratchLease lease;
                 int vdev = -1; void *vb0 = nullptr, *vb1 = nullptr; size_t vs0 = 0, vs1 = 0;
                 if (!vit_stream_ok || !vit_stream) {
-                    verr = "VENC: embedded GPU vision streaming is not enabled";
+                    verr = std::string(is_batch ? "VENCB" : "VENC") + ": embedded GPU vision streaming is not enabled";
                 } else if (batch_on()) {
-                    verr = "VENC: not while batch slots are decoding";
-                } else if (!sp.vision_scratch(vdev, vb0, vs0, vb1, vs1)) {
-                    verr = "VENC: idle GPU vision scratch unavailable";
+                    verr = std::string(is_batch ? "VENCB" : "VENC") + ": not while batch slots are decoding";
+                } else if (!ver.wait_commit(verr)) {
+                    verr = std::string(is_batch ? "VENCB: " : "VENC: ") + verr;
                 } else {
-                    const std::string rest = line.substr(5);
-                    const size_t sp1 = rest.find(' ');
-                    const size_t sp2 = rest.rfind(' ');
-                    if (sp1 == std::string::npos || sp2 == std::string::npos || sp2 <= sp1 + 1 || sp2 + 1 >= rest.size()) {
-                        verr = "VENC: expected VENC <max_tokens> <image_path> <out_path>";
+                    adapt_quiesce();
+                    bool stage_ok = true;
+                    for (auto& st : stages) {
+                        if (!st->ver.wait_commit(verr)) { stage_ok = false; break; }
+                    }
+                    if (!stage_ok) {
+                        verr = std::string(is_batch ? "VENCB: " : "VENC: ") + verr;
                     } else {
-                        const int vmax = std::atoi(rest.substr(0, sp1).c_str());
-                        const std::string vimg = rest.substr(sp1 + 1, sp2 - sp1 - 1);
-                        const std::string vout = rest.substr(sp2 + 1);
-                        if (!ver.wait_commit(verr)) {
-                            verr = "VENC: " + verr;
-                        } else {
-                            adapt_quiesce();
-                            if (!vit_stream->loaded() && !vit_stream->load(vit_mmproj, verr)) {
-                                verr = "VENC: " + verr;
+                        bool have_scratch = find_vit_idle_scratch(vdev, vb0, vs0, vb1, vs1);
+                        if (!have_scratch && vit_transient_dev >= 0) {
+                            if (lease.acquire(vit_transient_dev, is_batch, verr)) {
+                                vdev = lease.dev; vb0 = lease.b0; vs0 = lease.s0; vb1 = lease.b1; vs1 = lease.s1;
+                                have_scratch = true;
+                            }
+                        }
+                        if (!have_scratch) {
+                            if (verr.empty()) verr = "idle GPU vision scratch unavailable";
+                            verr = std::string(is_batch ? "VENCB: " : "VENC: ") + verr;
+                        } else if (!vit_stream->loaded() && !vit_stream->load(vit_mmproj, verr)) {
+                            verr = std::string(is_batch ? "VENCB: " : "VENC: ") + verr;
+                        } else if (!is_batch) {
+                            const std::string rest = line.substr(5);
+                            const size_t sp1 = rest.find(' ');
+                            const size_t sp2 = rest.rfind(' ');
+                            if (sp1 == std::string::npos || sp2 == std::string::npos || sp2 <= sp1 + 1 || sp2 + 1 >= rest.size()) {
+                                verr = "VENC: expected VENC <max_tokens> <image_path> <out_path>";
                             } else {
+                                const int vmax = std::atoi(rest.substr(0, sp1).c_str());
+                                const std::string vimg = rest.substr(sp1 + 1, sp2 - sp1 - 1);
+                                const std::string vout = rest.substr(sp2 + 1);
                                 int vn = 0, vnx = 0, vny = 0; double vms = 0.0;
                                 if (vit_stream->encode_file(vimg, vout, 0, vmax, vdev, vb0, vs0, vb1, vs1, vn, vnx, vny, vms, verr)) {
                                     std::printf("OK %d %d %d %.0f\n", vn, vnx, vny, vms);
                                     std::fflush(stdout);
                                     continue;
+                                }
+                            }
+                        } else {
+                            // VENCB <max_tokens> <count> <img0> <out0> ...
+                            std::istringstream iss(line.substr(6));
+                            int vmax = 0, vcnt = 0;
+                            if (!(iss >> vmax >> vcnt) || vcnt <= 0 || vcnt > 128) {
+                                verr = "VENCB: expected VENCB <max_tokens> <count> <img0> <out0> ...";
+                            } else {
+                                std::vector<std::string> vimgs, vouts;
+                                vimgs.reserve((size_t) vcnt);
+                                vouts.reserve((size_t) vcnt);
+                                std::string ip, op;
+                                while ((int) vimgs.size() < vcnt && (iss >> ip >> op)) {
+                                    vimgs.push_back(ip);
+                                    vouts.push_back(op);
+                                }
+                                if ((int) vimgs.size() != vcnt) {
+                                    verr = "VENCB: argument count mismatch";
+                                } else {
+                                    std::vector<int> vns;
+                                    double vms = 0.0;
+                                    if (vit_stream->encode_batch(vimgs, vouts, 0, vmax, vdev, vb0, vs0, vb1, vs1, vns, vms, verr)) {
+                                        std::printf("OKB %.0f", vms);
+                                        for (int vn : vns) std::printf(" %d", vn);
+                                        std::printf("\n");
+                                        std::fflush(stdout);
+                                        continue;
+                                    }
                                 }
                             }
                         }

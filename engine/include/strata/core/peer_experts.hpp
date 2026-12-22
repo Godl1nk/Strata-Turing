@@ -183,6 +183,7 @@ private:
         std::vector<int32_t> kind;
     };
     bool async_on_ = false;
+    bool async_pending_ = false;   ///< host-only: a request is in flight on async_thr_
     std::thread async_thr_;
     std::atomic<bool> async_stop_{false};
     std::atomic<uint64_t> req_seq_{0};

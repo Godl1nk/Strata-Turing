@@ -23,6 +23,7 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 #include <algorithm>
@@ -688,12 +689,21 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
                 };
 
                 const auto t0 = std::chrono::steady_clock::now();
+                const bool fast_load = [] {
+                    const char* v = std::getenv("STRATA_FAST_LOAD");
+                    return v != nullptr && v[0] == '1';
+                }();
                 const int bfd = ::open(gguf_path.c_str(), O_RDONLY);
                 const bool align_ok = (table_offset % kAlign) == 0;
-                const uint64_t bulk_bytes = align_ok ? (need / kAlign * kAlign) : need;
+                uint64_t file_size = 0;
+                if (bfd >= 0) {
+                    struct stat sb{};
+                    if (fstat(bfd, &sb) == 0 && sb.st_size > 0) file_size = (uint64_t) sb.st_size;
+                }
+                const uint64_t bulk_bytes = (align_ok || fast_load) ? (align_ok ? (need / kAlign * kAlign) : need) : need;
                 const uint64_t tail_bytes = need - bulk_bytes;
 #if defined(O_DIRECT)
-                const int ufd = (bfd >= 0 && align_ok && bulk_bytes >= kAlign)
+                const int ufd = (bfd >= 0 && (align_ok || fast_load) && bulk_bytes >= kAlign)
                                     ? ::open(gguf_path.c_str(), O_RDONLY | O_DIRECT)
                                     : -1;
 #else
@@ -707,8 +717,15 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
                 std::atomic<uint64_t> next_chunk{0};
                 if (read_ok && n_chunks > 0) {
                     const unsigned hw = std::thread::hardware_concurrency();
-                    const uint64_t n_workers = std::min<uint64_t>({kMaxWorkers, n_chunks, hw > 0 ? (uint64_t) hw : 1ull});
+                    const uint64_t cap_w = (fast_load && ufd >= 0) ? 2ull : kMaxWorkers;
+                    const uint64_t n_workers = std::min<uint64_t>({cap_w, n_chunks, hw > 0 ? (uint64_t) hw : 1ull});
                     auto worker = [&] {
+                        uint8_t* bounce = nullptr;
+                        if (fast_load && !align_ok && ufd >= 0) {
+                            void* p = nullptr;
+                            if (posix_memalign(&p, (size_t) kAlign, (size_t) (kChunk + 2 * kAlign)) == 0)
+                                bounce = static_cast<uint8_t*>(p);
+                        }
                         for (;;) {
                             if (failed.load(std::memory_order_relaxed)) break;
                             const uint64_t c = next_chunk.fetch_add(1, std::memory_order_relaxed);
@@ -717,11 +734,26 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
                             const uint64_t step = std::min(kChunk, bulk_bytes - pos);
                             bool ok = false;
                             if (direct_ok.load(std::memory_order_acquire)) {
-                                if (pread_all(ufd, static_cast<uint8_t*>(dst) + pos, step, table_offset + pos)) {
-                                    any_direct.store(true, std::memory_order_relaxed);
-                                    ok = true;
-                                } else {
-                                    direct_ok.store(false, std::memory_order_release);
+                                if (align_ok && (step % kAlign) == 0) {
+                                    if (pread_all(ufd, static_cast<uint8_t*>(dst) + pos, step, table_offset + pos)) {
+                                        any_direct.store(true, std::memory_order_relaxed);
+                                        ok = true;
+                                    } else {
+                                        direct_ok.store(false, std::memory_order_release);
+                                    }
+                                } else if (bounce != nullptr) {
+                                    const uint64_t fpos = table_offset + pos;
+                                    const uint64_t a0 = fpos & ~(kAlign - 1);
+                                    const uint64_t a1 = (fpos + step + kAlign - 1) & ~(kAlign - 1);
+                                    if (a1 <= file_size && (a1 - a0) <= (kChunk + 2 * kAlign)) {
+                                        if (pread_all(ufd, bounce, a1 - a0, a0)) {
+                                            std::memcpy(static_cast<uint8_t*>(dst) + pos, bounce + (fpos - a0), (size_t) step);
+                                            any_direct.store(true, std::memory_order_relaxed);
+                                            ok = true;
+                                        } else {
+                                            direct_ok.store(false, std::memory_order_release);
+                                        }
+                                    }
                                 }
                             }
                             if (!ok) {
@@ -732,6 +764,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
                                 (void) posix_fadvise(bfd, (off_t) (table_offset + pos), (off_t) step, POSIX_FADV_DONTNEED);
                             }
                         }
+                        std::free(bounce);
                     };
                     std::vector<std::thread> pool;
                     for (uint64_t w = 1; w < n_workers; ++w) pool.emplace_back(worker);
