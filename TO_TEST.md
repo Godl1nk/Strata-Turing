@@ -1672,6 +1672,20 @@ Tested 4 code patches + 1 existing upstream flag (`STRATA_PEER_HEAD_SPLIT=1`) on
     - `16K`: `pipe=0` **`4,544.6 tok/s`** (`3,709.0 ms`) vs `512` `4,479.8` vs `1024` `4,534.1` vs `2048` `4,524.7`.
 - **Validation:** `build/strata` + `build-q4lite/strata` built on CUDA `sm_75`, `check_no_mmq.py` CLEAN (4,130 & 4,391 device funcs), `check_no_ggml.py --sources` CLEAN (0 problems), live spill-on-split diagnostic confirmed. Not run: HIP/SYCL/Metal.
 
+## 2026-12-22 — Qwen3.8-Flash-Next (`v0.2.37` / `0.1.89`) Medium-Prompt CPU Share, Q8 In-Place, Profile & Config Cleanup
+
+- **Setup:** 2× RTX 2080 Ti 22 GB (`sm_75`, CUDA 13.5), `build/strata`, `--peer-device 1` (`2,806` GPU 0 + `4,146` GPU 1 = `6,952 / 24,576` resident), `--prefill auto:16384`, `--kv-resident 32768`, `--max-context 262144`, `--pcie-frac 0`. Xeon `package_throttle_count = 0` (`5.04–5.81 ms/expert`).
+- **Medium-prompt prefill A/D/B (`200` to `8,192` fresh tokens, 8-tok greedy check):**
+  - **Arm A (`STRATA_PREFILL_CPU_SHARE=0`, floor `1024`):** `200t` `1,995.4 ms` (`100.2`) · `512t` `2,534.3 ms` (`202.0`) · `1,024t` `3,084.8 ms` (`332.0`) · `1,753t` `3,888.7 ms` (`450.8`) · `2,560t` `4,089.0 ms` (`626.1`) · `8,192t` `5,687.0 ms` (`1,440.5 tok/s`).
+  - **Arm D (`CPU_SHARE=0`, `STRATA_PREFILL_STREAM_MIN=3072`):** `200t` `1,954.7 ms` (`+2.0%`) · `512t` `2,542.7 ms` (`-0.3%`) · `1,024t` `3,088.0 ms` (`-0.1%`) · `1,753t` `3,606.0 ms` (`+7.3%`) · `2,560t` `4,028.4 ms` (`+1.5%`) · `8,192t` `5,698.1 ms` (`-0.2%`).
+  - **Arm B (`CPU_SHARE` ON — upstream default `<= 3,072` tokens, DEPLOYED):** `200t` **`1,031.4 ms` (`193.9 tok/s`, `1.93×`)** · `512t` **`1,307.5 ms` (`391.6 tok/s`, `1.94×`)** · `1,024t` **`1,720.0 ms` (`595.3 tok/s`, `1.79×`)** · `1,753t` **`2,161.4 ms` (`811.0 tok/s`, `1.80×`)** · `2,560t` **`2,602.4 ms` (`983.7 tok/s`, `1.57×`)** · `8,192t` `5,706.7 ms` (`1,435.5 tok/s`, unchanged). All 5 medium prompts (`200–2,560`) matched Arm A 8/8 greedy tokens.
+- **`STRATA_Q8_INPLACE=1` + `STRATA_Q8_FAST=1` vs OFF (`STRATA_Q8_LOADX=1`):**
+  - `GPU-reach wait` mean across 4 decode prompts (`greedy_code`, `samp_reason`, `samp_code`, `samp_repeat`): **`13.58 ms`** (`A`: `14.54 / 13.59 / 13.82 / 12.31`, `B`: `14.28 / 13.66 / 13.88 / 12.53`) vs **`13.79 ms`** (`D_loadx`: `14.44 / 13.24 / 13.85 / 13.63`). Slightly faster on wide `T=5` suffix-repeat windows (`−1.2 ms`), neutral elsewhere, `+0 MiB` VRAM — **KEPT**.
+- **`spec_min_p` per-request sweep (`T=1.0`, 2 prompts × 2 reps):** `0.35` `48.6` · `0.45` `47.1` · `0.55` `50.7 tok/s` (high run-to-run adaptive variance ~10 tok/s — **kept `0.45`**).
+- **Config fixes deployed to rig `strata-qwen.json` (`.bak` saved) & `profiles/strata-qwen.json`:**
+  - Changed `--conversation-spill-dir` to `/dev/shm/strata-spill-qwen38` (prevents cross-model cleanup under `--conversation-spill-persist`).
+  - Removed `STRATA_PREFILL_CPU_SHARE=0` (restoring 1.57–1.94× medium-prompt speedup + re-enabling `STRATA_PF_PEER_CPU=1` / `STRATA_PF_PEER_STAGED_STREAM=0.50`), removed `STRATA_PROFILE_RANK_HEAT=1` (prevents short-session profile drift), and removed no-ops (`STRATA_SPILL_ON_SHUTDOWN`, `STRATA_PCIE_BY_ROWS`, `STRATA_POOL_FUSE_QH`, `STRATA_ROUTE_TAIL_SKIP`).
+
 
 
 
