@@ -6364,19 +6364,22 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
     return true;
 }
 
-bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_tokens, std::string& err) {
-    return step_mtp_impl(last_token, depth, nullptr, nullptr, out_tokens, err);
+bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_tokens, std::string& err,
+                               int stop_token_id, int max_emit) {
+    return step_mtp_impl(last_token, depth, nullptr, nullptr, out_tokens, err, stop_token_id, max_emit);
 }
 
 bool NcEngine::step_mtp_sample(int last_token, int depth, const NcSamplingParams& sp, std::mt19937_64& rng,
-                               std::vector<int>& out_tokens, std::string& err) {
-    return step_mtp_impl(last_token, depth, &sp, &rng, out_tokens, err);
+                               std::vector<int>& out_tokens, std::string& err,
+                               int stop_token_id, int max_emit) {
+    return step_mtp_impl(last_token, depth, &sp, &rng, out_tokens, err, stop_token_id, max_emit);
 }
 
 // sp == nullptr: greedy verification (accept drafts while they equal the target argmax).
 // sp != nullptr: speculative sampling against the target distribution sp (nc_spec_verify_drafts).
 bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,
-                             std::vector<int>& out_tokens, std::string& err) {
+                             std::vector<int>& out_tokens, std::string& err,
+                             int stop_token_id, int max_emit) {
     out_tokens.clear();
     depth = std::min(depth, std::min(5, std::max(0, opts_.max_ctx - cur_pos_ - 1))); // history holds up to 1 + 5 = 6 positions
     const bool have_lookup = (impl_->suffix_drafter && opts_.lookup_min_match > 0 &&
@@ -6635,6 +6638,10 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
             }
         }
     }
+
+    // Clamp accepted drafts at stop_token_id (EOS) or remaining output budget (max_emit) BEFORE
+    // rollback so GPU GDP/KV state and active_tokens_ never overshoot past the end of a reply.
+    accepted = nc_clamp_mtp_accepted(out_tokens, accepted, stop_token_id, max_emit);
 
     // 4. ZERO-REPLAY on-device GDP state rollback to exact index `accepted` (one copy kernel per GPU)
     if (accepted < (int)draft_ids.size()) {

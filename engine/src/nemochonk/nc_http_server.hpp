@@ -1336,10 +1336,11 @@ inline int run_openai_http_server(NcEngine& eng,
             if (!consume_token(next_id)) break;
             if ((pl.mtp_loaded || opts.lookup_min_match > 0) && (temp <= 0.0f || opts.mtp_sample)) {
                 std::vector<int> step_toks;
+                const int rem_emit = max_tokens - gen_cnt;
                 const bool step_ok = temp <= 0.0f
-                    ? eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)
+                    ? eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err, TekkenTokenizer::ID_EOS, rem_emit)
                     : eng.step_mtp_sample(next_id, opts.mtp_depth, NcSamplingParams{temp, top_p, min_p, top_k}, rng,
-                                          step_toks, err);
+                                          step_toks, err, TekkenTokenizer::ID_EOS, rem_emit);
                 if (!step_ok) {
                     std::fprintf(stderr, "[nc-http] MTP step error: %s\n", err.c_str());
                     break;

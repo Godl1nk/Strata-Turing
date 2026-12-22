@@ -308,6 +308,24 @@ inline int nc_max_verify_drafts(int requested, int max_chunk) {
     return std::max(0, std::min(requested, max_chunk - 1));
 }
 
+// Clamp accepted MTP draft count when stop_token_id (EOS) or remaining output budget (max_emit)
+// lands inside the accepted draft window so GPU GDP/KV state rolls back cleanly without overshoot.
+// Before clamping, out_tokens has size (accepted + 1): out_tokens[0..accepted-1] were already fed
+// into forward_tokens; out_tokens[accepted] is the bonus/corrected token not yet fed.
+static inline int nc_clamp_mtp_accepted(std::vector<int>& out_tokens, int accepted,
+                                        int stop_token_id, int max_emit) {
+    if (accepted <= 0) return accepted;
+    const int lim = std::min(accepted, (int)out_tokens.size());
+    for (int j = 0; j < lim; ++j) {
+        if ((stop_token_id >= 0 && out_tokens[(size_t)j] == stop_token_id) ||
+            (max_emit > 0 && j + 1 >= max_emit)) {
+            out_tokens.resize((size_t)j + 1);
+            return j;
+        }
+    }
+    return accepted;
+}
+
 class NcEngine {
 public:
     NcEngine();
@@ -373,13 +391,15 @@ public:
     // Given the last accepted token id and the trunk's final normalized hidden state (saved internally),
     // drafts up to `depth` tokens, verifies them in one trunk batch, rolls back state for rejected tokens,
     // and appends all accepted tokens (plus bonus token) to `out_tokens`.
-    bool step_mtp_greedy(int last_token, int depth, std::vector<int>& out_tokens, std::string& err);
+    bool step_mtp_greedy(int last_token, int depth, std::vector<int>& out_tokens, std::string& err,
+                         int stop_token_id = -1, int max_emit = -1);
 
     // Same draft + verify step for temperature > 0: each draft is accepted with its probability under the target
     // distribution `sp` and the first rejected one is resampled (nc_sampling.hpp), so out_tokens is distributed exactly
     // as plain sampling with the same parameters. Draws from `rng`.
     bool step_mtp_sample(int last_token, int depth, const NcSamplingParams& sp, std::mt19937_64& rng,
-                         std::vector<int>& out_tokens, std::string& err);
+                         std::vector<int>& out_tokens, std::string& err,
+                         int stop_token_id = -1, int max_emit = -1);
 
     const NcConfig& config() const { return cfg_; }
     const NcPlacementSummary& placement() const { return placement_; }
@@ -391,7 +411,8 @@ public:
 
 private:
     bool step_mtp_impl(int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,
-                       std::vector<int>& out_tokens, std::string& err);
+                       std::vector<int>& out_tokens, std::string& err,
+                       int stop_token_id, int max_emit);
     bool forward_input_impl(const int* token_ids, const uint16_t* emb_bf16, int T,
                             bool need_full_logits,
                             std::vector<float>* out_last_logits,

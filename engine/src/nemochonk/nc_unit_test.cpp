@@ -3808,7 +3808,30 @@ static bool test_bf16_to_f16_nan_and_http_cors() {
     const uint64_t rs2 = http_detail::nc_http_random_seed();
     ok &= (rs1 != 0 && rs2 != 0);
 
-    std::printf("[%s] BF16->FP16 NaN preservation + HTTP loopback CORS/Host guards: %s\n",
+    // 3. MTP stop_token / max_emit clamping (prevents post-EOS GPU state overshoot).
+    {
+        std::vector<int> v1 = {10, 2, 30, 40}; // EOS=2 at index 1 of accepted=3
+        const int a1 = nc_clamp_mtp_accepted(v1, 3, 2, 100);
+        ok &= (a1 == 1 && v1.size() == 2 && v1[0] == 10 && v1[1] == 2);
+
+        std::vector<int> v2 = {2, 30, 40}; // EOS=2 at index 0 of accepted=2
+        const int a2 = nc_clamp_mtp_accepted(v2, 2, 2, 100);
+        ok &= (a2 == 0 && v2.size() == 1 && v2[0] == 2);
+
+        std::vector<int> v3 = {10, 20, 2}; // EOS=2 at bonus token (index 2 == accepted): no clamp needed
+        const int a3 = nc_clamp_mtp_accepted(v3, 2, 2, 100);
+        ok &= (a3 == 2 && v3.size() == 3);
+
+        std::vector<int> v4 = {10, 20, 30, 40}; // max_emit=2 stops at index 1
+        const int a4 = nc_clamp_mtp_accepted(v4, 3, 2, 2);
+        ok &= (a4 == 1 && v4.size() == 2 && v4[0] == 10 && v4[1] == 20);
+
+        std::vector<int> v5 = {10, 20, 30}; // max_emit=1 stops at index 0
+        const int a5 = nc_clamp_mtp_accepted(v5, 2, 2, 1);
+        ok &= (a5 == 0 && v5.size() == 1 && v5[0] == 10);
+    }
+
+    std::printf("[%s] BF16->FP16 NaN preservation + HTTP loopback CORS/Host guards + MTP EOS clamp: %s\n",
                 ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "FAIL");
     return ok;
 }

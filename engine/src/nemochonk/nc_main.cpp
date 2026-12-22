@@ -744,9 +744,10 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 }
                 if ((pl.mtp_loaded || opts.lookup_min_match > 0) && (temp <= 0.0f || opts.mtp_sample)) {
                     std::vector<int> step_toks;
+                    const int rem_emit = max_new - gen_cnt;
                     const bool step_ok = temp <= 0.0f
-                        ? eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)
-                        : eng.step_mtp_sample(next_id, opts.mtp_depth, sp, rng, step_toks, err);
+                        ? eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err, TekkenTokenizer::ID_EOS, rem_emit)
+                        : eng.step_mtp_sample(next_id, opts.mtp_depth, sp, rng, step_toks, err, TekkenTokenizer::ID_EOS, rem_emit);
                     if (!step_ok) {
                         std::printf("ERR %s\n", err.c_str());
                         std::fflush(stdout);
