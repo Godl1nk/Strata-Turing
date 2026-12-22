@@ -1659,6 +1659,19 @@ Tested 4 code patches + 1 existing upstream flag (`STRATA_PEER_HEAD_SPLIT=1`) on
   - **Passed:** `terminal/serve/test_video_and_vencb.py` + `test_frontend.py` (`29/29` on rig `.venv` with Pillow), `nv_defaults_test`, `adapt_shift_test`, `suffix_drafter_test`, `rope_table_skip_test`, `kv_stream_parity` (default & `FAST=1`), `vit_parity` (Qwen3.8 & Qwen4 mmproj), `build/strata` + `build-q4lite/strata` builds and live smoke/bench runs.
   - **Not run:** HIP, SYCL, Metal builds; live MP4 decode via `ffmpeg` (not installed on rig; animated GIF + frame lists tested via Pillow).
 
+## 2026-12-22 — Qwen4-35B-A3B (`v0.2.37` / `0.1.89`) Pipeline, RoPE Skip & `prefill_pipe` Check
+
+- **Setup:** 2× RTX 2080 Ti 22 GB (`sm_75`, CUDA 13.5), `build-q4lite/strata`, `--layer-split 21`, `--max-context 1048576`, `--kv int8`, `--kv-resident 196608`, `--mtp-q4 head`, `STRATA_SPEC_COUPLED=1`, `STRATA_SPEC_GUMBEL=1`, `STRATA_SUFFIX_CACHE=1`.
+- **Code changes (`engine/src/program/generate.cpp`, `README.md`):**
+  - Wired `propose_suffix` / `rolling_sfx` fallback into the overlapped pipeline loop (`pick_lookup` and `STRATA_PIPELINE_LOOKUP_RUN`), clamped overlapped `A.T` at `max_context` instead of stopping up to 7 tokens early, and added a startup diagnostic when spill flags are set on `--layer-split` (also clarified in `README.md`).
+- **Live measurements on dual 2080 Ti:**
+  - **`STRATA_ROPE_TABLE_SKIP=1` (DEPLOYED to rig `strata-qwen4-35b.json`):** Freed `256.0 MiB`/card (zero quality change). GPU 0 stayed **100% resident (`5,376/5,376`, zero-doorbell graph, `967 MiB` free)**; GPU 1 jumped **`4,567 → 4,650 / 4,864` (+83 slots, 95.6%; total `10,026 / 10,240 = 97.9%`)**. Decode (`C1`, `max_new=256`): `greedy_code` **`169.9 tok/s`** (`176/240` drafts, `99.2%` hit), sampled `T=1.0` (`top_p=0.95`, `top_k=20`): `samp_reason` **`145.6`**, `samp_code` **`134.1`**, `samp_repeat` **`223.2`** (`146/160` suffix drafts), `samp_prose` **`150.7 tok/s`** (mean **`163.4 tok/s`**, `99.3–99.8%` hit rate). Also removed no-op `STRATA_EXP_MODE=8` (`not covered` on `n_embd 2048, n_ff 512`).
+  - **`--pipeline-windows 2` (REJECTED — deadlocks on Qwen4 `sm_75` split):** Hung at `0%` GPU util on 3/3 runs (`toks=22`, `toks=200`, and `toks=25` even with plain `--pipeline-windows 2` and `STRATA_SUFFIX_CACHE=0`), and dropped GPU 0 cache `5,376 → 4,720` (`99.8% → 93.1%` hit rate). Kept `--pipeline-windows 0` + `STRATA_SPEC_COUPLED=1` + `STRATA_SPEC_GUMBEL=1`.
+  - **`prefill_pipe` sweep at 4K (`4,241` tok) & 16K (`16,856` tok) (REJECTED — default `0` fastest):**
+    - `4K`: `pipe=0` **`2,603.9 tok/s`** (`1,628.7 ms`) vs `512` `2,545.8` vs `1024` `2,557.9` vs `2048` `2,566.9` (`−1.4%` to `−2.2%`).
+    - `16K`: `pipe=0` **`4,544.6 tok/s`** (`3,709.0 ms`) vs `512` `4,479.8` vs `1024` `4,534.1` vs `2048` `4,524.7`.
+- **Validation:** `build/strata` + `build-q4lite/strata` built on CUDA `sm_75`, `check_no_mmq.py` CLEAN (4,130 & 4,391 device funcs), `check_no_ggml.py --sources` CLEAN (0 problems), live spill-on-split diagnostic confirmed. Not run: HIP/SYCL/Metal.
+
 
 
 

@@ -18755,6 +18755,14 @@ int main(int argc, char** argv) {
             } else {
                 std::fprintf(stderr, "strata serve: conversation cache: no SSD tier: %s\n", why.c_str());
             }
+        } else if (conversations.enabled() && !stages.empty() && o.conversation_spill_mib != 0) {
+            const char* ss = std::getenv("STRATA_SPILL_ON_SHUTDOWN");
+            const bool spill_asked = o.conversation_spill_persist || !o.conversation_spill_dir.empty() ||
+                                     (ss != nullptr && ss[0] != '\0' && ss[0] != '0');
+            if (spill_asked) {
+                std::fprintf(stderr, "strata serve: conversation cache: spill tier is not supported on --layer-split "
+                                     "(single-GPU / --peer-device only)\n");
+            }
         }
         std::mutex spill_cost_mu;   // (the background writer measures writes while the serve loop asks the rule)
         // On the serve thread: whether `img` goes to the SSD tier at all - the tier is on, one stage, the cost rule says it pays -
@@ -33202,9 +33210,8 @@ int main(int argc, char** argv) {
                 }();
                 auto pick_lookup = [&](PW& w, const int32_t* chain0) {
                     if (o.suffix_draft <= 0 || w.seq == 0) return;
-                    const int k = sfx.propose(2 * S - 1, pl_sbuf.data());
-                    const int match = sfx.last_match();
-                    const int sfx_src = sfx.last_source();
+                    int match = 0, sfx_src = 0;
+                    const int k = propose_suffix(2 * S - 1, pl_sbuf.data(), match, &sfx_src);
                     const auto pk=DraftControl::offer(policy,{pl_sbuf.data(),k,match,sfx_src,sfx.draft_copy_enabled()},
                                                       {w.T,DraftReady::ready,chain0},S-1).pick;
                     if (!pk.lookup) return;
@@ -33443,7 +33450,10 @@ int main(int argc, char** argv) {
                     // state)
                     if (A.ready && !A.fl && A.fr < pl_nf && !doomed) {
                         const int st = A.fr;
-                        if (st == 0 && A.p + A.T > o.max_context) { ending = true; continue; }
+                        if (st == 0 && A.p + A.T > o.max_context) {
+                            if (A.p >= o.max_context) { ending = true; continue; }
+                            A.T = (int) (o.max_context - A.p);
+                        }
                         if (strata::core::qsa_kv_host_lazy() && A.p + A.T + 64 > strata::core::qsa_kv_host_pinned_cells() &&
                             !strata::core::qsa_kv_host_ensure(std::min<int64_t>(o.max_context, A.p + A.T + 64)))
                             return die("the K/V cannot grow: no pinned RAM is left");
@@ -33618,7 +33628,26 @@ int main(int argc, char** argv) {
                         PW nB;
                         if (lookup_run && B.lk && o.suffix_draft > 0 && pl_lookup_pon > 0.0f) {
                             int m_nb = 0, src_nb = 0;
-                            const int k = sfx.propose_after(B.tok + 1, B.T - 1, S, pl_sbuf.data(), &m_nb, &src_nb);
+                            int k = sfx.propose_after(B.tok + 1, B.T - 1, S, pl_sbuf.data(), &m_nb, &src_nb);
+                            if (rolling_sfx != nullptr && rolling_sfx->size() >= 4) {
+                                const auto& h = sfx.history();
+                                const int extra_n = std::max(0, B.T - 1);
+                                const int take_h = (int) std::min<size_t>(h.size(), (size_t) std::max(0, 64 - extra_n));
+                                const int nq = take_h + std::min(extra_n, 64 - take_h);
+                                if (nq >= 4) {
+                                    int32_t qbuf[64], rbuf[64];
+                                    for (int qi = 0; qi < take_h; ++qi) qbuf[qi] = h[h.size() - (size_t) take_h + (size_t) qi];
+                                    for (int qi = 0; qi < nq - take_h; ++qi) qbuf[take_h + qi] = B.tok[1 + qi];
+                                    int m2 = 0;
+                                    const int k2 = rolling_sfx->propose_direct(qbuf, nq, std::min(S, 64), rbuf, &m2);
+                                    if (k2 > 0 && m2 > m_nb) {
+                                        for (int qi = 0; qi < k2; ++qi) pl_sbuf[(size_t) qi] = rbuf[qi];
+                                        k = k2;
+                                        m_nb = m2;
+                                        src_nb = 1;
+                                    }
+                                }
+                            }
                             if (k >= 1) {
                                 nB.seq = B.seq + 1;
                                 nB.p = B.p + B.T;
