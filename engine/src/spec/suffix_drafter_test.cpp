@@ -243,20 +243,36 @@ void unit_tests() {
         }
         strata::spec::SuffixDrafter::set_sam_default(prev_sam);
 
-        // Disk persistence roundtrip (save_file / load_file)
+        // Disk persistence roundtrip (save_file / load_file: fingerprint, vocab bounds, and smaller-cap tail load)
         {
             const std::string p = "strata_test_rolling_sfx.bin";
-            strata::spec::RollingSuffixSource saver(4, 32, 8192);
+            constexpr uint64_t kFp = 0x123456789ABCDEF0ull;
+            strata::spec::RollingSuffixSource saver(4, 32, 16384);
             saver.commit_turn(turn1.data(), turn1.size());
-            check(saver.save_file(p), "RollingSuffixSource::save_file succeeds");
+            check(saver.save_file(p, kFp, 200), "RollingSuffixSource::save_file succeeds");
+            strata::spec::RollingSuffixSource bad_fp(4, 32, 8192);
+            check(!bad_fp.load_file(p, kFp ^ 1ull, 200), "RollingSuffixSource::load_file rejects mismatched model_fp");
+            strata::spec::RollingSuffixSource bad_voc(4, 32, 8192);
+            check(!bad_voc.load_file(p, kFp, 50), "RollingSuffixSource::load_file rejects out-of-range vocab");
             strata::spec::RollingSuffixSource loader(4, 32, 8192);
-            check(loader.load_file(p), "RollingSuffixSource::load_file succeeds");
+            check(loader.load_file(p, kFp, 200), "RollingSuffixSource::load_file succeeds with matching fp/vocab");
             check(loader.size() == turn1.size(), "RollingSuffixSource::load_file restores token count");
             int ml = 0;
             int32_t out_l[8] = {};
             const int kl = loader.propose_direct(q_hit, 4, 4, out_l, &ml);
             check(kl == 4 && ml == 4 && out_l[0] == 60 && out_l[3] == 90,
                   "RollingSuffixSource::load_file restores exact suffix index");
+            // Truncation when saved file has more tokens than loader capacity (keeps newest tail!)
+            std::vector<int32_t> big2(10000);
+            for (size_t i = 0; i < big2.size(); ++i) big2[i] = (int32_t) (i % 150);
+            for (size_t i = 0; i < turn1.size(); ++i) big2[big2.size() - turn1.size() + i] = turn1[i];
+            strata::spec::RollingSuffixSource big_saver(4, 32, 16384);
+            big_saver.commit_turn(big2.data(), big2.size());
+            check(big_saver.save_file(p, kFp, 200), "RollingSuffixSource::save_file large succeeds");
+            strata::spec::RollingSuffixSource small_loader(4, 32, 8192);
+            check(small_loader.load_file(p, kFp, 200), "RollingSuffixSource::load_file truncates oversized file to newest tail");
+            check(small_loader.size() <= 8192 && small_loader.propose_direct(q_hit, 4, 4, out_l, &ml) == 4 && out_l[0] == 60,
+                  "RollingSuffixSource::load_file truncated tail preserves newest turns");
             std::remove(p.c_str());
         }
     }

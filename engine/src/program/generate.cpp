@@ -1926,6 +1926,10 @@ bool parse_i64_list(const char* s, std::vector<int64_t>& out, std::string& err) 
 
 /// The pool's adapter plus the wall-clock it spent, so the report can say how much of the token was the CPU.
 struct Drive {
+    Drive() = default;
+    ~Drive() { l3_gpu_close(); }
+    Drive(const Drive&) = delete;
+    Drive& operator=(const Drive&) = delete;
     strata::core::ExpertDispatch d;
     double cpu_ms = 0;
     int64_t calls = 0;
@@ -1939,6 +1943,48 @@ struct Drive {
     strata::core::FileExpertSource* l3_src = nullptr;
     const strata::core::ArenaExpertSource* l3_arena = nullptr;
     int l3_top = 4;
+    /// L3-PF telemetry (exact per-layer hit rate against actual CPU-missed experts, plus GPU side-stream readiness).
+    int64_t l3_last_layer = -1;
+    int64_t l3_pf_hits = 0;
+    int64_t l3_pf_total = 0;
+    int64_t l3_pf_l0_hits = 0;
+    int64_t l3_pf_l0_total = 0;
+    int64_t l3_pf_gpu_hits = 0;
+    int64_t l3_pf_cpu_fallbacks = 0;
+    /// STRATA_L3_PF_L0=1 (opt-in): inter-window layer-0 prefetch after the last layer using decayed CPU-miss heat.
+    bool l3_l0_on = false;
+    std::vector<float> l3_l0_heat;
+    /// STRATA_L3_PF_GPU=1 (opt-in): async next-layer router scoring + miss voting on a non-blocking GPU side stream.
+    bool l3_gpu_on = false;
+    int l3_embd = 0;
+    void* l3_stream = nullptr;
+    std::vector<const uint16_t*> l3_d_routers;
+    const int32_t* l3_d_res = nullptr;
+    float* l3_d_x = nullptr;
+    float* l3_d_logits = nullptr;
+    int32_t* l3_d_peer_res = nullptr;
+    int32_t* l3_h_peer_res = nullptr;
+    int64_t l3_peer_swaps_seen = -1;
+    strata::kernels::L3PfGpuGuess* l3_h_guess = nullptr;
+    strata::kernels::L3PfGpuGuess* l3_d_guess = nullptr;
+    uint32_t l3_seq = 0;
+    void l3_gpu_close() noexcept {
+#if !defined(STRATA_GPU_METAL)
+        if (l3_stream != nullptr) {
+            (void) cudaStreamSynchronize((cudaStream_t) l3_stream);
+            (void) cudaStreamDestroy((cudaStream_t) l3_stream);
+            l3_stream = nullptr;
+        }
+        if (l3_d_x != nullptr) { (void) cudaFree(l3_d_x); l3_d_x = nullptr; }
+        if (l3_d_logits != nullptr) { (void) cudaFree(l3_d_logits); l3_d_logits = nullptr; }
+        if (l3_d_peer_res != nullptr) { (void) cudaFree(l3_d_peer_res); l3_d_peer_res = nullptr; }
+        if (l3_h_peer_res != nullptr) { (void) cudaFreeHost(l3_h_peer_res); l3_h_peer_res = nullptr; }
+        if (l3_h_guess != nullptr) { (void) cudaFreeHost(l3_h_guess); l3_h_guess = nullptr; }
+        l3_d_guess = nullptr;
+        l3_d_res = nullptr;
+        l3_gpu_on = false;
+#endif
+    }
 };
 
 void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd, int64_t k,
@@ -1975,35 +2021,188 @@ void drive_pool_multi_impl(void* user, const float* x_f, const int32_t* ids, int
                            int64_t layer, strata::kernels::cpu::NativeArithmetic arithmetic) {
     Drive* t = (Drive*) user;
     t->d.layers = layer;
+    bool gpu_pf_launched = false;
+    uint32_t gpu_pf_seq = 0;
+#if !defined(STRATA_GPU_METAL)
+    // STRATA_L3_PF_GPU=1: fire next-layer router scoring on a non-blocking GPU side stream BEFORE the CPU pool starts,
+    // so GPU computes the next-layer miss candidates in parallel while CPU works on the current layer's experts.
+    if (t->l3_gpu_on && !t->d.failed && t->l3_d_res != nullptr && t->l3_d_guess != nullptr &&
+        layer + 1 < (int64_t) t->l3_d_routers.size() && n_tok >= 1 && n_tok <= 8 && t->l3_embd > 0) {
+        const int64_t nl = layer + 1;
+        const int64_t E = t->d.n_expert;
+        const strata::core::PeerExperts* pex = t->d.peer;
+        if (pex != nullptr && t->l3_d_peer_res != nullptr && t->l3_h_peer_res != nullptr) {
+            const int64_t sw = pex->swaps();
+            if (sw != t->l3_peer_swaps_seen) {
+                const auto& pres = pex->residency();
+                if (pres.size() == t->l3_d_routers.size() * (size_t) E) {
+                    std::memcpy(t->l3_h_peer_res, pres.data(), pres.size() * sizeof(int32_t));
+                    (void) cudaMemcpyAsync(t->l3_d_peer_res, t->l3_h_peer_res, pres.size() * sizeof(int32_t),
+                                           cudaMemcpyHostToDevice, (cudaStream_t) t->l3_stream);
+                    t->l3_peer_swaps_seen = sw;
+                }
+            }
+        }
+        gpu_pf_seq = ++t->l3_seq;
+        if (gpu_pf_seq == 0) gpu_pf_seq = ++t->l3_seq;
+        (void) cudaMemcpyAsync(t->l3_d_x, x_f, (size_t) n_tok * (size_t) t->l3_embd * sizeof(float),
+                               cudaMemcpyHostToDevice, (cudaStream_t) t->l3_stream);
+        strata::kernels::native_l3_pf_guess_bf16(
+            t->l3_d_routers[(size_t) nl], t->l3_d_x,
+            t->l3_d_res + (size_t) nl * (size_t) E,
+            t->l3_d_peer_res != nullptr ? (t->l3_d_peer_res + (size_t) nl * (size_t) E) : nullptr,
+            t->l3_d_logits, (int) E, t->l3_embd, (int) n_tok, (int) k, t->l3_top,
+            gpu_pf_seq, t->l3_d_guess, t->l3_stream);
+        gpu_pf_launched = true;
+    }
+#endif
     const Clock::time_point a = Clock::now();
     strata::core::expert_pool_dispatch_multi(t->d, x_f, ids, n_tok, k, out, arithmetic);
     t->cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - a).count();
     ++t->calls;
-    // STRATA_L3_PF: while the GPU runs the next layer's attention, the workers read the experts its router is likely to
-    // pick from the RAM copy into their caches (a prediction moves no data the plan depends on)
-    if (!t->l3_routers.empty() && !t->d.failed && t->d.host_res != nullptr && layer + 1 < (int64_t) t->l3_routers.size()) {
-        const int64_t nl = layer + 1;
-        strata::kernels::cpu::ExpertPool::L3Prefetch q;
-        q.router = t->l3_routers[(size_t) nl].data();
-        q.n_expert = (int) t->d.n_expert;
-        q.n_embd = (int) (t->l3_routers[(size_t) nl].size() / (size_t) t->d.n_expert);
-        q.nt = (int) n_tok;
-        q.k = (int) k;
-        q.top = t->l3_top;
-        q.fmt = strata::kernels::cpu::expert_layout().fmt[(size_t) nl];
-        strata::core::FileExpertSource* fsrc = t->l3_src;
-        const strata::core::ArenaExpertSource* asrc = t->l3_arena;
+    // STRATA_L3_PF: measure actual hit rate of previous layer's prefetch, update layer-0 heat if enabled, and kick
+    // next-layer (or inter-window layer-0) L3 prefetch while the GPU runs the next layer's attention.
+    if (!t->l3_routers.empty() && !t->d.failed && t->d.host_res != nullptr) {
+        const int64_t E = t->d.n_expert;
+        const int64_t n_layers = (int64_t) t->l3_routers.size();
         const strata::core::PeerExperts* pex = t->d.peer;
-        if (fsrc != nullptr) {
-            q.blob = [fsrc, pex, nl](int e) -> const uint8_t* {
-                return (pex != nullptr && pex->has(nl, e)) ? nullptr : fsrc->resident_blob(nl, e);
-            };
-        } else {
-            q.blob = [asrc, pex, nl](int e) -> const uint8_t* {
-                return (pex != nullptr && pex->has(nl, e)) ? nullptr : asrc->blob_at(nl, e);
-            };
+        const strata::core::FileExpertSource* fsrc = t->l3_src;
+        const strata::core::ArenaExpertSource* asrc = t->l3_arena;
+
+        // Collect unique actual CPU-missed experts for `layer` (and decay/accumulate layer-0 miss heat).
+        if (layer >= 0 && layer < n_layers && ids != nullptr && n_tok > 0 && k > 0) {
+            const int32_t* res_row = t->d.host_res + (size_t) layer * (size_t) E;
+            if (layer == 0 && t->l3_l0_on && (int64_t) t->l3_l0_heat.size() == E) {
+                for (float& h : t->l3_l0_heat) h *= 0.85f;
+            }
+            int32_t misses[96];
+            int n_miss = 0;
+            const int64_t total_entries = n_tok * k;
+            for (int64_t i = 0; i < total_entries; ++i) {
+                const int32_t e = ids[i];
+                if (e < 0 || e >= E || res_row[e] >= 0 || (pex != nullptr && pex->has(layer, e))) continue;
+                if (layer == 0 && t->l3_l0_on && (int64_t) t->l3_l0_heat.size() == E) {
+                    t->l3_l0_heat[(size_t) e] += 1.0f;
+                }
+                bool seen = false;
+                for (int m = 0; m < n_miss; ++m) {
+                    if (misses[m] == e) { seen = true; break; }
+                }
+                if (!seen && n_miss < 96) misses[n_miss++] = e;
+            }
+            // When n_miss > 0, expert_pool_dispatch_multi ran the pool and waited for any prior prefetch to park,
+            // so reading last_prefetch_picks() here is quiescent and data-race-free.
+            if (n_miss > 0 && t->l3_last_layer == layer) {
+                int32_t prev[16];
+                const int np = t->d.pool->last_prefetch_picks(prev);
+                int hits = 0;
+                for (int m = 0; m < n_miss; ++m) {
+                    for (int p = 0; p < np; ++p) {
+                        if (prev[p] == misses[m]) { ++hits; break; }
+                    }
+                }
+                t->l3_pf_hits += hits;
+                t->l3_pf_total += n_miss;
+                if (layer == 0) {
+                    t->l3_pf_l0_hits += hits;
+                    t->l3_pf_l0_total += n_miss;
+                }
+            }
         }
-        t->d.pool->prefetch_next(q, x_f, t->d.host_res + (size_t) nl * (size_t) t->d.n_expert);
+        t->l3_last_layer = -1;
+
+        auto resolve_blob = [&](int64_t L, int32_t e) -> const uint8_t* {
+            if (e < 0 || e >= E) return nullptr;
+            if (t->d.host_res[(size_t) L * (size_t) E + (size_t) e] >= 0) return nullptr;
+            if (pex != nullptr && pex->has(L, e)) return nullptr;
+            return fsrc != nullptr ? fsrc->resident_blob(L, e) : asrc->blob_at(L, e);
+        };
+
+        if (layer + 1 < n_layers) {
+            const int64_t nl = layer + 1;
+            bool did_gpu = false;
+#if !defined(STRATA_GPU_METAL)
+            if (gpu_pf_launched && t->l3_h_guess != nullptr) {
+                const uint32_t got = *reinterpret_cast<const volatile uint32_t*>(&t->l3_h_guess->seq);
+                if (got == gpu_pf_seq) {
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    const int np = std::max(0, std::min(16, (int) t->l3_h_guess->n_picks));
+                    const uint8_t* blobs[16];
+                    int32_t valid_ids[16];
+                    int nb = 0;
+                    for (int i = 0; i < np && nb < t->l3_top; ++i) {
+                        const int32_t e = t->l3_h_guess->picks[i];
+                        if (const uint8_t* b = resolve_blob(nl, e)) {
+                            blobs[nb] = b;
+                            valid_ids[nb] = e;
+                            ++nb;
+                        }
+                    }
+                    if (nb > 0) {
+                        t->d.pool->prefetch_blobs(strata::kernels::cpu::expert_layout().fmt[(size_t) nl],
+                                                  blobs, valid_ids, nb);
+                        t->l3_last_layer = nl;
+                    }
+                    ++t->l3_pf_gpu_hits;
+                    did_gpu = true;
+                } else {
+                    ++t->l3_pf_cpu_fallbacks;
+                }
+            }
+#endif
+            if (!did_gpu) {
+                strata::kernels::cpu::ExpertPool::L3Prefetch q;
+                q.router = t->l3_routers[(size_t) nl].data();
+                q.n_expert = (int) E;
+                q.n_embd = (int) (t->l3_routers[(size_t) nl].size() / (size_t) E);
+                q.nt = (int) n_tok;
+                q.k = (int) k;
+                q.top = t->l3_top;
+                q.fmt = strata::kernels::cpu::expert_layout().fmt[(size_t) nl];
+                strata::core::FileExpertSource* fsrc_mut = t->l3_src;
+                if (fsrc_mut != nullptr) {
+                    q.blob = [fsrc_mut, pex, nl](int e) -> const uint8_t* {
+                        return (pex != nullptr && pex->has(nl, e)) ? nullptr : fsrc_mut->resident_blob(nl, e);
+                    };
+                } else {
+                    q.blob = [asrc, pex, nl](int e) -> const uint8_t* {
+                        return (pex != nullptr && pex->has(nl, e)) ? nullptr : asrc->blob_at(nl, e);
+                    };
+                }
+                t->d.pool->prefetch_next(q, x_f, t->d.host_res + (size_t) nl * (size_t) E);
+                t->l3_last_layer = nl;
+            }
+        } else if (layer + 1 == n_layers && t->l3_l0_on && (int64_t) t->l3_l0_heat.size() == E) {
+            const uint8_t* blobs[16];
+            int32_t valid_ids[16];
+            int nb = 0;
+            const int lim = std::min(16, t->l3_top);
+            for (int p = 0; p < lim; ++p) {
+                int32_t best = -1;
+                float best_h = 0.0f;
+                const uint8_t* best_b = nullptr;
+                for (int32_t e = 0; e < (int32_t) E; ++e) {
+                    const float h = t->l3_l0_heat[(size_t) e];
+                    if (h <= best_h) continue;
+                    bool dup = false;
+                    for (int j = 0; j < nb; ++j) if (valid_ids[j] == e) { dup = true; break; }
+                    if (dup) continue;
+                    if (const uint8_t* b = resolve_blob(0, e)) {
+                        best = e;
+                        best_h = h;
+                        best_b = b;
+                    }
+                }
+                if (best < 0) break;
+                blobs[nb] = best_b;
+                valid_ids[nb] = best;
+                ++nb;
+            }
+            if (nb > 0) {
+                t->d.pool->prefetch_blobs(strata::kernels::cpu::expert_layout().fmt[0], blobs, valid_ids, nb);
+                t->l3_last_layer = 0;
+            }
+        }
     }
     // the routing trace for the serve path: the same record format drive_pool writes (layer, k, ids, weights),
     // one record per token.  The multi dispatch fuses the router weights into the kernel and does not surface
@@ -14319,22 +14518,31 @@ int main(int argc, char** argv) {
             auto* fsrc = dynamic_cast<strata::core::FileExpertSource*>(srcp);
             auto* asrc = dynamic_cast<strata::core::ArenaExpertSource*>(srcp);
             std::vector<std::vector<uint16_t>> routers((size_t) g.n_layers);
+            std::vector<const uint16_t*> d_routers((size_t) g.n_layers, nullptr);
             bool ok = (fsrc != nullptr || asrc != nullptr) && strata::kernels::cpu::cpu_avx2_ok() && stages.empty();
             for (int64_t l = 0; l < g.n_layers && ok; ++l) {
                 const strata::core::WeightRef* w = wt.find("blk." + std::to_string(l) + ".ffn_gate_inp.weight");
                 ok = w != nullptr && w->kind == strata::core::WeightKind::Bf16InF32 &&
                      w->bytes == (uint64_t) (g.n_expert * g.n_embd) * 2;
                 if (!ok) break;
+                d_routers[(size_t) l] = reinterpret_cast<const uint16_t*>(w->data);
                 routers[(size_t) l].resize((size_t) (g.n_expert * g.n_embd));
                 ok = cudaMemcpy(routers[(size_t) l].data(), w->data, (size_t) w->bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
             }
             if (ok) {
                 drive.l3_routers = std::move(routers);
+                drive.l3_d_routers = std::move(d_routers);
+                drive.l3_embd = (int) g.n_embd;
                 drive.l3_src = fsrc;
                 drive.l3_arena = fsrc == nullptr ? asrc : nullptr;
                 if (const char* v = ::strata::program::RuntimeConfig::value("STRATA_L3_PF_TOP")) drive.l3_top = std::max(1, std::min(16, std::atoi(v)));
-                std::fprintf(stderr, "strata generate: L3 prefetch on: the next layer's top %d non-resident experts, %lld MiB of routers in RAM\n",
-                             drive.l3_top, (long long) (g.n_layers * g.n_expert * g.n_embd * 2 >> 20));
+                if (const char* v = ::strata::program::RuntimeConfig::value("STRATA_L3_PF_L0"); v != nullptr && std::atoi(v) != 0) {
+                    drive.l3_l0_on = true;
+                    drive.l3_l0_heat.assign((size_t) g.n_expert, 0.0f);
+                }
+                std::fprintf(stderr, "strata generate: L3 prefetch on: the next layer's top %d non-resident experts, %lld MiB of routers in RAM%s\n",
+                             drive.l3_top, (long long) (g.n_layers * g.n_expert * g.n_embd * 2 >> 20),
+                             drive.l3_l0_on ? ", layer-0 inter-window prefetch ON" : "");
             } else {
                 (void) cudaGetLastError();
                 std::fprintf(stderr, "strata generate: L3 prefetch off (needs the RAM copy, AVX2, one GPU and BF16 routers)\n");
@@ -14838,6 +15046,36 @@ int main(int argc, char** argv) {
         }
         thits.d_res = d_res;
         thits.n_expert = g.n_expert;
+#if !defined(STRATA_GPU_METAL)
+        if (!drive.l3_routers.empty() && d_res != nullptr && stages.empty() && g.n_expert <= 512 && (g.n_embd & 3) == 0) {
+            const char* gpf = ::strata::program::RuntimeConfig::value("STRATA_L3_PF_GPU");
+            if (gpf != nullptr && std::atoi(gpf) != 0) {
+                cudaStream_t st = nullptr;
+                bool gok = cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess &&
+                           cudaMalloc((void**) &drive.l3_d_x, (size_t) 8 * (size_t) g.n_embd * sizeof(float)) == cudaSuccess &&
+                           cudaMalloc((void**) &drive.l3_d_logits, (size_t) 8 * (size_t) g.n_expert * sizeof(float)) == cudaSuccess &&
+                           cudaHostAlloc((void**) &drive.l3_h_guess, sizeof(strata::kernels::L3PfGpuGuess), cudaHostAllocMapped) == cudaSuccess &&
+                           cudaHostGetDevicePointer((void**) &drive.l3_d_guess, drive.l3_h_guess, 0) == cudaSuccess;
+                if (gok && drive.d.peer != nullptr) {
+                    const size_t res_bytes = (size_t) g.n_layers * (size_t) g.n_expert * sizeof(int32_t);
+                    gok = cudaMalloc((void**) &drive.l3_d_peer_res, res_bytes) == cudaSuccess &&
+                          cudaHostAlloc((void**) &drive.l3_h_peer_res, res_bytes, cudaHostAllocDefault) == cudaSuccess;
+                }
+                if (gok) {
+                    std::memset(drive.l3_h_guess, 0, sizeof(strata::kernels::L3PfGpuGuess));
+                    drive.l3_stream = (void*) st;
+                    drive.l3_d_res = d_res;
+                    drive.l3_gpu_on = true;
+                    std::fprintf(stderr, "strata generate: L3 prefetch GPU side-stream ON (STRATA_L3_PF_GPU=1)\n");
+                } else {
+                    if (st != nullptr) (void) cudaStreamDestroy(st);
+                    (void) cudaGetLastError();
+                    drive.l3_gpu_close();
+                    std::fprintf(stderr, "strata generate: L3 prefetch GPU side-stream failed to init; using CPU router\n");
+                }
+            }
+        }
+#endif
         if (zero_slot_res) {
             drive.d.cache_blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
             drive.d.cache_base = nullptr;
@@ -22326,6 +22564,8 @@ int main(int argc, char** argv) {
             return e != nullptr && e[0] == '1' && (o.suffix_draft > 0 || o.lookup_chain > 0);
         }();
         strata::spec::RollingSuffixSource* rolling_sfx = nullptr;
+        std::string rsfx_path;
+        uint64_t rsfx_fp = 0;
         if (rolling_sfx_on) {
             const char* cap_e = std::getenv("STRATA_SUFFIX_CACHE_CAP");
             const size_t cap_tok = (cap_e != nullptr && std::atoi(cap_e) > 0) ? (size_t) std::atoi(cap_e) : (size_t) (1u << 18);
@@ -22334,9 +22574,20 @@ int main(int argc, char** argv) {
             strata::spec::extra_draft_sources().push_back(std::move(owned));
             std::fprintf(stderr, "strata serve: persistent rolling suffix cache ON (STRATA_SUFFIX_CACHE=1, capacity %zu tokens, min_match %d)\n",
                          rolling_sfx->capacity(), rolling_sfx->min_match());
-            if (spill.enabled() && spill.persistent()) {
-                const std::string rsfx_path = (spill.dir() / "rolling-suffix.bin").string();
-                if (rolling_sfx->load_file(rsfx_path)) {
+            if (const char* pe = std::getenv("STRATA_SUFFIX_CACHE_PATH"); pe != nullptr && pe[0] != '\0') {
+                rsfx_path = pe;
+            } else if (spill.enabled() && spill.persistent()) {
+                rsfx_path = (spill.dir() / "rolling-suffix.bin").string();
+            }
+            if (!rsfx_path.empty()) {
+                if (model_fp) {
+                    rsfx_fp = *model_fp;
+                } else {
+                    strata::core::SessionFileIdentity sid;
+                    std::string se;
+                    if (session_identity(sid, se, {})) rsfx_fp = sid.model;
+                }
+                if (rolling_sfx->load_file(rsfx_path, rsfx_fp, (int32_t) n_vocab)) {
                     std::fprintf(stderr, "strata serve: persistent rolling suffix cache: restored %zu tokens from %s\n",
                                  rolling_sfx->size(), rsfx_path.c_str());
                 }
@@ -37012,9 +37263,29 @@ int main(int argc, char** argv) {
             }
         }
         save_profile("exit");   // #477: QUIT, or the server closed stdin
-        if (rolling_sfx != nullptr && rolling_sfx->size() > 0 && spill.enabled() && spill.persistent()) {
-            const std::string rsfx_path = (spill.dir() / "rolling-suffix.bin").string();
-            if (rolling_sfx->save_file(rsfx_path)) {
+        if (!drive.l3_routers.empty() && drive.l3_pf_total > 0) {
+            std::fprintf(stderr, "strata l3_pf: hit %lld/%lld (%.1f%%)",
+                         (long long) drive.l3_pf_hits, (long long) drive.l3_pf_total,
+                         100.0 * (double) drive.l3_pf_hits / (double) drive.l3_pf_total);
+            if (drive.l3_pf_l0_total > 0) {
+                std::fprintf(stderr, ", l0 %lld/%lld (%.1f%%)",
+                             (long long) drive.l3_pf_l0_hits, (long long) drive.l3_pf_l0_total,
+                             100.0 * (double) drive.l3_pf_l0_hits / (double) drive.l3_pf_l0_total);
+            }
+            if (drive.l3_gpu_on || drive.l3_pf_gpu_hits > 0 || drive.l3_pf_cpu_fallbacks > 0) {
+                std::fprintf(stderr, ", gpu_ready=%lld, cpu_fallback=%lld",
+                             (long long) drive.l3_pf_gpu_hits, (long long) drive.l3_pf_cpu_fallbacks);
+            }
+            std::fprintf(stderr, "\n");
+        }
+        drive.l3_gpu_close();
+        if (rolling_sfx != nullptr && rolling_sfx->size() > 0 && !rsfx_path.empty()) {
+            const std::filesystem::path parent = std::filesystem::path(rsfx_path).parent_path();
+            if (!parent.empty()) {
+                std::error_code ec;
+                std::filesystem::create_directories(parent, ec);
+            }
+            if (rolling_sfx->save_file(rsfx_path, rsfx_fp, (int32_t) n_vocab)) {
                 std::fprintf(stderr, "strata serve: persistent rolling suffix cache: saved %zu tokens to %s\n",
                              rolling_sfx->size(), rsfx_path.c_str());
             }

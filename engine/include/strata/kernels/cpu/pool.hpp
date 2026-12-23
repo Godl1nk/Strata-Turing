@@ -289,6 +289,16 @@ public:
     /// (nt x n_embd, copied), all of them pick the same `top` experts not in VRAM (`res_row[e] >= 0`) by their votes
     /// over the tokens' top k, and each reads its static slices of those blobs.  The next batch of any kind stops it.
     void prefetch_next(const L3Prefetch& q, const float* x, const int32_t* res_row);
+    /// Direct pre-picked prefetch: workers skip router scoring & voting and immediately stream their static slices
+    /// of `blobs[0..n_blobs-1]` into L3 (used by STRATA_L3_PF_GPU=1 and layer-0 inter-window prefetch).
+    void prefetch_blobs(const NativeFmt& fmt, const uint8_t* const* blobs, const int32_t* ids, int n_blobs);
+    /// Copy the expert IDs chosen by the most recent finished prefetch into `out` (returns count in [0, 16]).
+    /// Call only on the host thread after `run_split_multi_native` or `wait_parked` (no concurrent prefetch).
+    int last_prefetch_picks(int32_t out[16]) const {
+        const int n = pf_last_np_;
+        for (int i = 0; i < n; ++i) out[i] = pf_last_picks_[i];
+        return n;
+    }
     /// run_split_multi's phases, accumulated ms: gate/up rows, the intermediate quantization, down rows.
     double ms_multi_gu = 0, ms_multi_q = 0, ms_multi_down = 0;
     int64_t multi_bytes = 0;
@@ -348,6 +358,10 @@ private:
     L3Prefetch pfq_;
     std::vector<float> pf_x_, pf_logits_;
     std::vector<int32_t> pf_res_;
+    const uint8_t* pf_pre_blobs_[16]{};
+    int pf_pre_n_ = 0;
+    int32_t pf_last_picks_[16]{};
+    int pf_last_np_ = 0;
     std::atomic<uint64_t> pf_sink_{0};   // keeps the prefetch reads
     /// Claim the next job of batch `epoch`, or -1 (that batch is exhausted, or it is not the current one).
     int claim(uint32_t epoch);

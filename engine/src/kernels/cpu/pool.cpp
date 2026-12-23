@@ -2015,6 +2015,8 @@ void ExpertPool::prefetch_next(const L3Prefetch& q, const float* x, const int32_
     if (!static_slices_ || q.router == nullptr || q.nt <= 0 || q.top <= 0 || !q.blob) return;
     ensure_started();
     wait_parked("before a prefetch");
+    pf_pre_n_ = 0;
+    pf_last_np_ = 0;
     pfq_ = q;
     pf_x_.assign(x, x + (size_t) q.nt * (size_t) q.n_embd);
     pf_res_.assign(res_row, res_row + q.n_expert);
@@ -2027,10 +2029,52 @@ void ExpertPool::prefetch_next(const L3Prefetch& q, const float* x, const int32_
     pf_epoch_ = begin_batch(n_);   // not waited for: the next batch of any kind stops it (wait_parked), which also waits for every worker to have finished it
 }
 
+void ExpertPool::prefetch_blobs(const NativeFmt& fmt, const uint8_t* const* blobs, const int32_t* ids, int n_blobs) {
+    if (!static_slices_ || blobs == nullptr || n_blobs <= 0) return;
+    ensure_started();
+    wait_parked("before a pre-picked prefetch");
+    const int nb = (std::min)(n_blobs, 16);
+    pfq_ = L3Prefetch{};
+    pfq_.fmt = fmt;
+    pf_pre_n_ = nb;
+    pf_last_np_ = ids != nullptr ? nb : 0;
+    for (int i = 0; i < nb; ++i) {
+        pf_pre_blobs_[i] = blobs[i];
+        if (ids != nullptr) pf_last_picks_[i] = ids[i];
+    }
+    mode_ = 9;
+    njobs_ = n_;
+    per_worker_ = true;
+    pf_inflight_ = true;
+    pf_epoch_ = begin_batch(n_);
+}
+
 void ExpertPool::prefetch_task(int j) {
     const L3Prefetch& q = pfq_;
     const int W = n_;
     auto stop = [&] { return pf_abort_.load(std::memory_order_acquire); };
+    if (pf_pre_n_ > 0) {
+        const NativeFmt& f = q.fmt;
+        const int64_t g0 = f.n_ff * j / W, g1 = f.n_ff * (j + 1) / W;
+        const int64_t d0 = f.n_embd * j / W, d1 = f.n_embd * (j + 1) / W;
+        uint64_t acc = 0;
+        auto touch = [&](const uint8_t* a, size_t n) -> bool {
+            for (size_t i = 0; i < n; i += 64) {
+                acc += *(const volatile uint8_t*) (a + i);
+                if ((i & 4095) == 0 && stop()) return false;
+            }
+            return true;
+        };
+        for (int p = 0; p < pf_pre_n_; ++p) {
+            const uint8_t* b = pf_pre_blobs_[p];
+            if (b == nullptr) continue;
+            if (!touch(b + (size_t) g0 * f.gu_row, (size_t) (g1 - g0) * f.gu_row)) break;
+            if (!touch(b + f.up_off + (size_t) g0 * f.gu_row, (size_t) (g1 - g0) * f.gu_row)) break;
+            if (!touch(b + f.down_off + (size_t) d0 * f.d_row, (size_t) (d1 - d0) * f.d_row)) break;
+        }
+        pf_sink_.fetch_add(acc & 1, std::memory_order_relaxed);
+        return;
+    }
     // 1. this worker's experts of the router: logits [t][e] for e in [e0, e1)
     const int e0 = q.n_expert * j / W, e1 = q.n_expert * (j + 1) / W, ne = e1 - e0;
     if (ne > 0) {
@@ -2115,6 +2159,10 @@ void ExpertPool::prefetch_task(int j) {
         if (best < 0) break;
         picks[np++] = best;
         votes[(size_t) best] = 0;
+    }
+    if (j == 0) {
+        for (int p = 0; p < np; ++p) pf_last_picks_[p] = picks[p];
+        pf_last_np_ = np;
     }
     // 4. read this worker's slices of the picked blobs: the gate and up rows [ff*j/W, ff*(j+1)/W), the down rows
     // [embd*j/W, embd*(j+1)/W) - exactly the rows the static phases give this worker

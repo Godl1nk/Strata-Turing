@@ -1498,11 +1498,21 @@ void launch_kquant_gemv_t(const uint8_t* W, const uint8_t* act_img, OutT* C,
             k_kquant_gemv<QT, 1, 1, OutT, 2><<<blocks, 64, 0, stream>>>(W, act_img, C, 1, N, K, cs, dsz);
         }
     } else if (M <= 4) {
-        const int blocks = (N + 3) / 4;
-        k_kquant_gemv<QT, 4, 1, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, M, N, K, cs, dsz);
+        if (N >= 1024) {
+            const int blocks = (N + 7) / 8;
+            k_kquant_gemv<QT, 4, 2, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, M, N, K, cs, dsz);
+        } else {
+            const int blocks = (N + 3) / 4;
+            k_kquant_gemv<QT, 4, 1, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, M, N, K, cs, dsz);
+        }
     } else {
-        const int blocks = (N + 3) / 4;
-        k_kquant_gemv<QT, 6, 1, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, M, N, K, cs, dsz);
+        if (N >= 1024) {
+            const int blocks = (N + 7) / 8;
+            k_kquant_gemv<QT, 6, 2, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, M, N, K, cs, dsz);
+        } else {
+            const int blocks = (N + 3) / 4;
+            k_kquant_gemv<QT, 6, 1, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, M, N, K, cs, dsz);
+        }
     }
 }
 

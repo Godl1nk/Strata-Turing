@@ -996,28 +996,28 @@ static bool test_mqa16_and_256k_dsa_topk() {
         cudaFree(dso); cudaFree(dsml); cudaFree(dq8_f); cudaFree(dq8_r);
     }
 
-    // 2) Deterministic batched multi-block 11-bit parallel radix Top-2048 over 65,536 tokens (T=1 and T=4)
-    //    Must match k_dsa_topk_fast element-by-element (exact ascending index order + exact tie-breaking!).
+    // 2) Deterministic batched multi-block 11-bit parallel radix Top-2048 over 65,536 tokens (T=1, 4, 6 + heavy ties)
+    //    AND batched shared-key DSA indexer (T=4, 6) bit-exact vs single-row T=1.
     const int KV = 65536, IH = 4, ID = 128, TOPK = 2048;
     const size_t ROW_SCR = (size_t)2180 + (size_t)KV;
-    std::vector<uint16_t> hq((size_t)4 * IH * ID), hw((size_t)4 * IH), hk((size_t)KV * ID);
+    std::vector<uint16_t> hq((size_t)6 * IH * ID), hw((size_t)6 * IH), hk((size_t)KV * ID);
     for (auto& x : hq) x = f32_to_bf16(dist(rng));
     for (auto& x : hw) x = f32_to_bf16(0.2f + std::abs(dist(rng)));
     for (auto& x : hk) x = f32_to_bf16(dist(rng));
 
     __nv_bfloat16 *dq = nullptr, *dw = nullptr, *dk = nullptr;
-    float *dsc = nullptr;
+    float *dsc = nullptr, *dsc_ref = nullptr;
     int32_t *dtop = nullptr, *dtop_ref = nullptr;
     uint32_t *dscr = nullptr;
     cudaMalloc(&dq, hq.size() * 2); cudaMalloc(&dw, hw.size() * 2); cudaMalloc(&dk, hk.size() * 2);
-    cudaMalloc(&dsc, (size_t)4 * KV * 4); cudaMalloc(&dtop, (size_t)4 * TOPK * 4);
-    cudaMalloc(&dtop_ref, (size_t)4 * TOPK * 4);
-    cudaMalloc(&dscr, (size_t)4 * ROW_SCR * 4);
+    cudaMalloc(&dsc, (size_t)6 * KV * 4); cudaMalloc(&dsc_ref, (size_t)6 * KV * 4);
+    cudaMalloc(&dtop, (size_t)6 * TOPK * 4); cudaMalloc(&dtop_ref, (size_t)6 * TOPK * 4);
+    cudaMalloc(&dscr, (size_t)6 * ROW_SCR * 4);
     cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
     cudaMemcpy(dw, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice);
     cudaMemcpy(dk, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice);
 
-    for (int T : {1, 4}) {
+    for (int T : {1, 4, 6}) {
         const int pos0 = KV - T;
         nc_dsa_indexer_topk(dq, dw, dk, dsc, dtop_ref, pos0, T, IH, ID, TOPK, nullptr, nullptr, false, false, KV, 0);
         nc_dsa_indexer_topk(dq, dw, dk, dsc, dtop,     pos0, T, IH, ID, TOPK, nullptr, dscr,    false, false, KV, ROW_SCR);
@@ -1034,8 +1034,51 @@ static bool test_mqa16_and_256k_dsa_topk() {
         std::printf("[PASS/CHECK] 256K DSA batched deterministic radix Top-2048 (T=%d, KV=%d): exact_diff=%d\n",
                     T, KV, exact_bad);
         if (exact_bad != 0) ok = false;
+
+        if (T > 1) {
+            // Verify shared-key batched scorer matches T independent T=1 calls bit-for-bit!
+            for (int r = 0; r < T; ++r) {
+                nc_dsa_indexer_topk(dq + (size_t)r * IH * ID, dw + (size_t)r * IH, dk,
+                                    dsc_ref + (size_t)r * KV, dtop_ref, pos0 + r, 1, IH, ID, TOPK,
+                                    nullptr, nullptr, false, true, KV, 0);
+            }
+            cudaDeviceSynchronize();
+            std::vector<uint32_t> sc_bat((size_t)T * KV), sc_ref((size_t)T * KV);
+            cudaMemcpy(sc_bat.data(), dsc,     (size_t)T * KV * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(sc_ref.data(), dsc_ref, (size_t)T * KV * 4, cudaMemcpyDeviceToHost);
+            int bit_diff = 0;
+            for (int r = 0; r < T; ++r) {
+                const int kv_len = pos0 + r + 1;
+                for (int j = 0; j < kv_len; ++j) {
+                    if (sc_bat[(size_t)r * KV + j] != sc_ref[(size_t)r * KV + j]) ++bit_diff;
+                }
+            }
+            std::printf("[PASS/CHECK] DSA shared-key batched scorer vs T=1 (T=%d, KV=%d): bit_diff=%d\n",
+                        T, KV, bit_diff);
+            if (bit_diff != 0) ok = false;
+        }
     }
-    cudaFree(dq); cudaFree(dw); cudaFree(dk); cudaFree(dsc); cudaFree(dtop); cudaFree(dtop_ref); cudaFree(dscr);
+    // Heavy-tie stress test: force ~50% of keys to identical zero/constant score so boundary bin has massive ties!
+    {
+        std::vector<uint16_t> hk_tie = hk;
+        for (int j = 100; j < KV; j += 2) {
+            for (int d = 0; d < ID; ++d) hk_tie[(size_t)j * ID + d] = hk_tie[(size_t)100 * ID + d];
+        }
+        cudaMemcpy(dk, hk_tie.data(), hk_tie.size() * 2, cudaMemcpyHostToDevice);
+        const int T = 6, pos0 = KV - T;
+        nc_dsa_indexer_topk(dq, dw, dk, dsc, dtop_ref, pos0, T, IH, ID, TOPK, nullptr, nullptr, false, false, KV, 0);
+        nc_dsa_indexer_topk(dq, dw, dk, dsc, dtop,     pos0, T, IH, ID, TOPK, nullptr, dscr,    false, false, KV, ROW_SCR);
+        cudaDeviceSynchronize();
+        std::vector<int32_t> gtop((size_t)T * TOPK), rtop((size_t)T * TOPK);
+        cudaMemcpy(gtop.data(), dtop,     (size_t)T * TOPK * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(rtop.data(), dtop_ref, (size_t)T * TOPK * 4, cudaMemcpyDeviceToHost);
+        int tie_diff = 0;
+        for (int i = 0; i < T * TOPK; ++i) if (gtop[(size_t)i] != rtop[(size_t)i]) ++tie_diff;
+        std::printf("[PASS/CHECK] 256K DSA batched radix Top-2048 heavy-ties (T=6, KV=%d): exact_diff=%d\n", KV, tie_diff);
+        if (tie_diff != 0) ok = false;
+    }
+    cudaFree(dq); cudaFree(dw); cudaFree(dk); cudaFree(dsc); cudaFree(dsc_ref);
+    cudaFree(dtop); cudaFree(dtop_ref); cudaFree(dscr);
     return ok;
 }
 

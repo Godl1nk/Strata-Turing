@@ -28,4 +28,15 @@ void native_router_topk_logits(const float* logits, int32_t* ids, float* weights
 /// `stats` is nullptr or 4 device uint64 counters: tail entries seen, swaps, non-resident before, non-resident after.
 void native_route_resident(const float* logits, int32_t* ids, float* weights, const int32_t* res_layer, int n_tok, float margin,
                            int rank_lo, int rank_hi, unsigned long long* stats, void* stream);
+
+/// STRATA_L3_PF_GPU=1 (opt-in): asynchronous next-layer router scoring + CPU-miss voting on a non-blocking GPU side stream.
+/// Writes picks[0..n_picks-1], issues __threadfence_system(), then publishes `seq` to pinned mapped host memory.
+struct L3PfGpuGuess {
+    int32_t picks[16];
+    int32_t n_picks;
+    uint32_t seq;
+};
+void native_l3_pf_guess_bf16(const uint16_t* router_w, const float* d_x_f, const int32_t* d_res_row,
+                             const int32_t* d_peer_row, float* d_logits, int n_expert, int n_embd,
+                             int n_tok, int k, int top, uint32_t seq, L3PfGpuGuess* out_mapped, void* stream);
 }

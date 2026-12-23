@@ -391,4 +391,117 @@ void native_route_resident(const float* logits, int32_t* ids, float* weights, co
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
+
+namespace {
+__launch_bounds__(256, 2)
+__global__ void l3_pf_logits_bf16_k(const uint16_t* __restrict__ router_w, const float* __restrict__ d_x_f,
+                                    float* __restrict__ d_logits, int n_expert, int n_embd, int n_tok) {
+    const int e = (int) blockIdx.x * 8 + ((int) threadIdx.x >> 5);
+    if (e >= n_expert) return;
+    const int lane = (int) threadIdx.x & 31;
+    const uint16_t* rw = router_w + (size_t) e * (size_t) n_embd;
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int c = lane * 4; c < n_embd; c += 128) {
+        const uint2 w2 = __ldg(reinterpret_cast<const uint2*>(rw + c));
+        const float w0 = __uint_as_float((w2.x & 0xFFFFu) << 16);
+        const float w1 = __uint_as_float(w2.x & 0xFFFF0000u);
+        const float w2f = __uint_as_float((w2.y & 0xFFFFu) << 16);
+        const float w3 = __uint_as_float(w2.y & 0xFFFF0000u);
+        for (int t = 0; t < n_tok; ++t) {
+            const float4 xv = __ldg(reinterpret_cast<const float4*>(d_x_f + (size_t) t * (size_t) n_embd + c));
+            acc[t] = fmaf(w0, xv.x, fmaf(w1, xv.y, fmaf(w2f, xv.z, fmaf(w3, xv.w, acc[t]))));
+        }
+    }
+    for (int t = 0; t < n_tok; ++t) {
+        const float s = warp_sum(acc[t]);
+        if (lane == 0) d_logits[(size_t) t * (size_t) n_expert + (size_t) e] = s;
+    }
+}
+
+__launch_bounds__(256, 1)
+__global__ void l3_pf_vote_k(const float* __restrict__ d_logits, const int32_t* __restrict__ d_res_row,
+                             const int32_t* __restrict__ d_peer_row, int n_expert, int n_tok, int k, int top,
+                             uint32_t seq, L3PfGpuGuess* __restrict__ out_mapped) {
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    __shared__ float s_val[512];
+    __shared__ int32_t s_votes[512];
+    __shared__ uint8_t s_elig[512];
+    __shared__ float s_wmax[8];
+    __shared__ int32_t s_widx[8];
+
+    for (int e = tid; e < n_expert; e += 256) {
+        s_votes[e] = 0;
+        s_elig[e] = (d_res_row[e] < 0 && (d_peer_row == nullptr || d_peer_row[e] < 0)) ? 1u : 0u;
+    }
+    __syncthreads();
+
+    const int kk = k < n_expert ? k : n_expert;
+    for (int t = 0; t < n_tok; ++t) {
+        const float* lt = d_logits + (size_t) t * (size_t) n_expert;
+        for (int e = tid; e < n_expert; e += 256) s_val[e] = lt[e];
+        __syncthreads();
+        for (int r = 0; r < kk; ++r) {
+            float bv = -FLT_MAX;
+            int32_t bi = -1;
+            for (int e = tid; e < n_expert; e += 256) {
+                const float v = s_val[e];
+                if (v > bv || (v == bv && (bi < 0 || e < bi))) { bv = v; bi = e; }
+            }
+#pragma unroll
+            for (int mask = 16; mask; mask >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, mask, 32);
+                const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, mask, 32);
+                if (ov > bv || (ov == bv && oi >= 0 && (bi < 0 || oi < bi))) { bv = ov; bi = oi; }
+            }
+            if (lane == 0) { s_wmax[warp] = bv; s_widx[warp] = bi; }
+            __syncthreads();
+            if (tid == 0) {
+                float gb = -FLT_MAX;
+                int32_t gi = -1;
+                for (int w = 0; w < 8; ++w) {
+                    const float v = s_wmax[w];
+                    const int32_t idx = s_widx[w];
+                    if (idx >= 0 && (v > gb || (v == gb && (gi < 0 || idx < gi)))) { gb = v; gi = idx; }
+                }
+                if (gi >= 0) {
+                    s_val[gi] = -FLT_MAX;
+                    if (s_elig[gi]) s_votes[gi] += (kk - r);
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid == 0) {
+        int np = 0;
+        const int lim = top < 16 ? top : 16;
+        for (int p = 0; p < lim; ++p) {
+            int best = -1;
+            for (int e = 0; e < n_expert; ++e) {
+                if (s_votes[e] > 0 && (best < 0 || s_votes[e] > s_votes[best])) best = e;
+            }
+            if (best < 0) break;
+            out_mapped->picks[np++] = best;
+            s_votes[best] = 0;
+        }
+        out_mapped->n_picks = np;
+        __threadfence_system();
+        out_mapped->seq = seq;
+    }
+}
+}  // namespace
+
+void native_l3_pf_guess_bf16(const uint16_t* router_w, const float* d_x_f, const int32_t* d_res_row,
+                             const int32_t* d_peer_row, float* d_logits, int n_expert, int n_embd,
+                             int n_tok, int k, int top, uint32_t seq, L3PfGpuGuess* out_mapped, void* stream) {
+    if (!stream || !router_w || !d_x_f || !d_res_row || !d_logits || !out_mapped) return;
+    if (n_expert <= 0 || n_expert > 512 || n_tok <= 0 || n_tok > 8 || (n_embd & 3) != 0 || top <= 0) return;
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    l3_pf_logits_bf16_k<<<(unsigned) ((n_expert + 7) / 8), 256, 0, cs>>>(
+        router_w, d_x_f, d_logits, n_expert, n_embd, n_tok);
+    l3_pf_vote_k<<<1, 256, 0, cs>>>(
+        d_logits, d_res_row, d_peer_row, n_expert, n_tok, k, top, seq, out_mapped);
+}
 }

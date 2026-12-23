@@ -86,13 +86,15 @@ public:
         return k;
     }
 
-    /// Atomically persist committed token history to disk (magic STRSFX01 + u64 count + int32[count]).
-    bool save_file(const std::string& path) const {
+    /// Atomically persist committed token history to disk:
+    /// STRSFX02 header = magic[8] + u64 model_fp + i32 n_vocab + u32 flags(0) + u64 count + int32[count].
+    bool save_file(const std::string& path, uint64_t model_fp = 0, int32_t n_vocab = 0) const {
         if (path.empty()) return false;
         const auto& h = d_.history();
         if (h.empty()) return true;
-        static constexpr char kMagic[8] = {'S', 'T', 'R', 'S', 'F', 'X', '0', '1'};
+        static constexpr char kMagic[8] = {'S', 'T', 'R', 'S', 'F', 'X', '0', '2'};
         const uint64_t count = static_cast<uint64_t>(std::min(h.size(), cap_));
+        const uint32_t flags = 0;
         const int32_t* ptr = h.data() + (h.size() - static_cast<size_t>(count));
 #if !defined(_WIN32)
         const std::string tmp = path + ".tmp." + std::to_string(static_cast<long long>(::getpid()));
@@ -110,6 +112,9 @@ public:
             return true;
         };
         const bool ok = write_all(kMagic, sizeof(kMagic)) &&
+                        write_all(&model_fp, sizeof(model_fp)) &&
+                        write_all(&n_vocab, sizeof(n_vocab)) &&
+                        write_all(&flags, sizeof(flags)) &&
                         write_all(&count, sizeof(count)) &&
                         write_all(ptr, static_cast<size_t>(count) * sizeof(int32_t));
         const int rc = ::close(fd);
@@ -128,6 +133,9 @@ public:
             std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
             if (!f) return false;
             f.write(kMagic, sizeof(kMagic));
+            f.write(reinterpret_cast<const char*>(&model_fp), sizeof(model_fp));
+            f.write(reinterpret_cast<const char*>(&n_vocab), sizeof(n_vocab));
+            f.write(reinterpret_cast<const char*>(&flags), sizeof(flags));
             f.write(reinterpret_cast<const char*>(&count), sizeof(count));
             f.write(reinterpret_cast<const char*>(ptr), static_cast<std::streamsize>(count * sizeof(int32_t)));
             if (!f.good()) {
@@ -152,10 +160,19 @@ public:
 #endif
     }
 
-    /// Restore committed token history from a file written by save_file(). Returns true if non-empty history loaded.
-    bool load_file(const std::string& path) {
+    /// Restore committed token history from save_file(). Checks model_fp (when expected != 0) and token bounds
+    /// [0, n_vocab) (when n_vocab > 0). If file holds more tokens than cap_, loads the newest cap_ tokens instead of failing.
+    bool load_file(const std::string& path, uint64_t expected_fp = 0, int32_t n_vocab = 0) {
         if (path.empty()) return false;
-        static constexpr char kMagic[8] = {'S', 'T', 'R', 'S', 'F', 'X', '0', '1'};
+        static constexpr char kMagicV2[8] = {'S', 'T', 'R', 'S', 'F', 'X', '0', '2'};
+        static constexpr char kMagicV1[8] = {'S', 'T', 'R', 'S', 'F', 'X', '0', '1'};
+        constexpr uint64_t kMaxFileTokens = 16ull << 20;   // 64 MiB sanity bound
+        auto validate_tokens = [&](const std::vector<int32_t>& buf) -> bool {
+            for (int32_t t : buf) {
+                if (t < 0 || (n_vocab > 0 && t >= n_vocab)) return false;
+            }
+            return true;
+        };
 #if !defined(_WIN32)
         const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW);
         if (fd < 0) return false;
@@ -175,33 +192,76 @@ public:
             return true;
         };
         char magic[8] = {};
-        uint64_t count = 0;
-        if (!read_all(magic, sizeof(magic)) || std::memcmp(magic, kMagic, sizeof(kMagic)) != 0 ||
-            !read_all(&count, sizeof(count)) || count == 0 || count > static_cast<uint64_t>(cap_) ||
-            static_cast<uint64_t>(st.st_size) != 16u + count * sizeof(int32_t)) {
+        if (!read_all(magic, sizeof(magic))) { (void) ::close(fd); return false; }
+        uint64_t hdr_bytes = 0, count = 0;
+        if (std::memcmp(magic, kMagicV2, sizeof(kMagicV2)) == 0) {
+            uint64_t file_fp = 0;
+            int32_t file_vocab = 0;
+            uint32_t flags = 0;
+            if (!read_all(&file_fp, sizeof(file_fp)) || !read_all(&file_vocab, sizeof(file_vocab)) ||
+                !read_all(&flags, sizeof(flags)) || !read_all(&count, sizeof(count)) || flags != 0) {
+                (void) ::close(fd);
+                return false;
+            }
+            if (expected_fp != 0 && file_fp != expected_fp) { (void) ::close(fd); return false; }
+            if (n_vocab > 0 && file_vocab > 0 && file_vocab != n_vocab) { (void) ::close(fd); return false; }
+            hdr_bytes = 32u;
+        } else if (std::memcmp(magic, kMagicV1, sizeof(kMagicV1)) == 0) {
+            if (expected_fp != 0 || !read_all(&count, sizeof(count))) { (void) ::close(fd); return false; }
+            hdr_bytes = 16u;
+        } else {
             (void) ::close(fd);
             return false;
         }
-        std::vector<int32_t> buf(static_cast<size_t>(count));
+        if (count == 0 || count > kMaxFileTokens ||
+            static_cast<uint64_t>(st.st_size) != hdr_bytes + count * sizeof(int32_t)) {
+            (void) ::close(fd);
+            return false;
+        }
+        const uint64_t keep = std::min<uint64_t>(count, static_cast<uint64_t>(cap_));
+        const uint64_t skip = count - keep;
+        if (skip > 0 && ::lseek(fd, static_cast<off_t>(skip * sizeof(int32_t)), SEEK_CUR) < 0) {
+            (void) ::close(fd);
+            return false;
+        }
+        std::vector<int32_t> buf(static_cast<size_t>(keep));
         const bool ok = read_all(buf.data(), buf.size() * sizeof(int32_t));
         (void) ::close(fd);
-        if (!ok) return false;
+        if (!ok || !validate_tokens(buf)) return false;
         commit_turn(buf.data(), buf.size());
         return true;
 #else
         std::ifstream f(path, std::ios::binary);
         if (!f) return false;
         char magic[8] = {};
+        if (!f.read(magic, sizeof(magic))) return false;
         uint64_t count = 0;
-        if (!f.read(magic, sizeof(magic)) || std::memcmp(magic, kMagic, sizeof(kMagic)) != 0 ||
-            !f.read(reinterpret_cast<char*>(&count), sizeof(count)) ||
-            count == 0 || count > static_cast<uint64_t>(cap_)) {
+        if (std::memcmp(magic, kMagicV2, sizeof(kMagicV2)) == 0) {
+            uint64_t file_fp = 0;
+            int32_t file_vocab = 0;
+            uint32_t flags = 0;
+            if (!f.read(reinterpret_cast<char*>(&file_fp), sizeof(file_fp)) ||
+                !f.read(reinterpret_cast<char*>(&file_vocab), sizeof(file_vocab)) ||
+                !f.read(reinterpret_cast<char*>(&flags), sizeof(flags)) ||
+                !f.read(reinterpret_cast<char*>(&count), sizeof(count)) || flags != 0) {
+                return false;
+            }
+            if (expected_fp != 0 && file_fp != expected_fp) return false;
+            if (n_vocab > 0 && file_vocab > 0 && file_vocab != n_vocab) return false;
+        } else if (std::memcmp(magic, kMagicV1, sizeof(kMagicV1)) == 0) {
+            if (expected_fp != 0 || !f.read(reinterpret_cast<char*>(&count), sizeof(count))) return false;
+        } else {
             return false;
         }
-        std::vector<int32_t> buf(static_cast<size_t>(count));
+        if (count == 0 || count > kMaxFileTokens) return false;
+        const uint64_t keep = std::min<uint64_t>(count, static_cast<uint64_t>(cap_));
+        const uint64_t skip = count - keep;
+        if (skip > 0) f.seekg(static_cast<std::streamoff>(skip * sizeof(int32_t)), std::ios::cur);
+        std::vector<int32_t> buf(static_cast<size_t>(keep));
         if (!f.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size() * sizeof(int32_t)))) {
             return false;
         }
+        if (!validate_tokens(buf)) return false;
         commit_turn(buf.data(), buf.size());
         return true;
 #endif
