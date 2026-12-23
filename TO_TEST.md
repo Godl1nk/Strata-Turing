@@ -1720,6 +1720,49 @@ Tested 4 code patches + 1 existing upstream flag (`STRATA_PEER_HEAD_SPLIT=1`) on
     - Fixed both in `generate.cpp` (`pump0(D)`/`pump0(B)` during `chain_live()`, stage-0 drain before `mtp.prefill` when `mtp_first`, and deferring `pl_apply()` whenever any `PV[st][0/1]->in_flight()`). Rebuilt `build-q4lite/strata` cleanly (`check_no_mmq` CLEAN); **256-tok live PW2 stress & rolling-suffix restart check pending idle GPUs** (`--pipeline-windows` kept at `0` in rig config until verified live).
 - **Validation:** `nc_unit_test` (ALL PASS incl. T=1 & T=4 deterministic Top-K `exact_diff=0`), `suffix_drafter_test` (incl. `save_file`/`load_file` roundtrip), `nv_defaults_test`, `adapt_history_test`, `adapt_shift_test`, `check_no_ggml.py --sources` CLEAN, `check_no_mmq.py` CLEAN on all 3 binaries. Not run: HIP, SYCL, Metal builds; live PW2 256-tok re-test after final `pl_apply()` fix.
 
+## 2026-12-23 — Round 3: Turing Kernel Polish, L3-PF Telemetry/L0/GPU, `STRSFX02`, & `PW2` Verification
+
+- **Setup:** 2× RTX 2080 Ti 22 GB (`sm_75`, NV2), Xeon E5-2696 v3 (18C/36T, AVX2), CUDA 13.5, GCC 16.2.1.
+- **Hardware / environment diagnostics:**
+  - **GPU memory clocks under CUDA load:** both 2080 Tis run at **`P2 6800 MHz`** (vs `7000 MHz` max, `−2.9%`). Reported only; kernel/driver state left untouched.
+  - **`perf` / 2 MB hugepages:** `perf` is not installed (`perf_event_paranoid=2`), so 2 MB hugepage changes were skipped without dTLB walk evidence.
+  - **Dead flag cleanup:** removed compiled-out `STRATA_GR_Q32_G=2` (`#if !STRATA_GR_FAST_BUILD` on CUDA) from `profiles/strata-qwen.json`, rig `strata-qwen.json`, and rig `strata-qwen4-35b.json`.
+- **1. Mistral 5 NemoChonk-Nano-95B (`build-nemochonk/strata-nemochonk`, `UD-Q8_K_XL` / MXFP4, `Q8_0` KV):**
+  - **Code changes (`nc_kquant_kernels.cu`, `nc_kernels.cu`, `nc_unit_test.cpp`):**
+    - `launch_kquant_gemv_t`: `R=2` rows/warp for `M <= 4` and `M <= 6` when `N >= 1024` (matches `M == 1` threshold).
+    - `k_bf16_gemv_m_r2<OutT, M_CONST>`: 2 rows/warp BF16 GEMV reusing activation loads/unpacks for `M = 2..8, N >= 1024`.
+    - `k_dsa_indexer_scores_vec_batched`: single-pass shared-key DSA indexer scorer for `T = 2..6, idx_dim = 128, idx_heads <= 8` (bit-identical to `T=1`, `nc_unit_test`: `bit_diff == 0`).
+    - `k_mqa_attn_mqa16<Q8_0/Q4_0>`: unpacks each 8-token KV tile ONCE into conflict-free 16 KiB FP32 SMEM (`float4 k_lo/k_hi/v_lo/v_hi[8][32]` + `s_pos[8]`) instead of 16× per-head unpacking across 16 warps (accelerates both sparse prefill and sparse decode).
+    - Expanded `nc_unit_test` with `T = 1, 4, 6` + heavy-tie (`~50%` ties at `KV=65536`) Top-K exactness and batched indexer bit-exact parity.
+  - **Live ABBA on dual 2080 Ti (`BASE` vs `CAND`, `--promote 0`, frozen cache):**
+    - **Fixed `T=1` (`--mtp-depth 0 --lookup 0`, zero spec variance):**
+      - `short_128`: pp `473.2 → 477.9` (`+1.0%`) · dec `77.2 → 77.2` (`+0.1%`).
+      - `ctx16k_128`: pp **`1,645.3 → 1,706.1 tok/s` (`+3.70%`)** · dec `72.4 → 72.8` (`+0.47%`).
+      - `ctx64k_96`: pp **`1,517.4 → 1,587.0 tok/s` (`+4.59%`)** · dec **`69.3 → 71.5 tok/s` (`+3.18%`)**.
+    - **Production `MTP-3 + Lookup-3` (`T=4`):**
+      - `short_256`: dec **`116.5 → 125.4 tok/s` (`+7.61%`)**.
+      - `ctx16k_256`: pp **`1,636.2 → 1,695.7 tok/s` (`+3.63%`)** · dec **`86.3 → 93.0 tok/s` (`+7.81%`)** (real 18K English prompt prefill ABBA: `1,700.0 → 1,769.6 tok/s`, **`+4.09%`**).
+      - `ctx64k_128`: pp **`1,520.8 → 1,577.4 tok/s` (`+3.72%`)** · dec **`78.1 → 85.1 tok/s` (`+8.92%`)**.
+- **2. Qwen3.8-Flash-Next Q8_0 (`build/strata`, `--peer-device 1`, frozen cache `--adapt-every 0`, `STRATA_SUFFIX_CACHE=0`):**
+  - **Code changes (`pool.{hpp,cpp}`, `native_router.{hpp,cu}`, `stubs.cpp`, `peer_experts.hpp`, `generate.cpp`):**
+    - Added exact L3-PF miss hit-rate logging (`strata l3_pf: hit X/Y`), `ExpertPool::prefetch_blobs` / `last_prefetch_picks`, opt-in `STRATA_L3_PF_L0=1` (layer-0 inter-window CPU prefetch using decayed miss heat), and opt-in `STRATA_L3_PF_GPU=1` (non-blocking GPU side-stream `native_l3_pf_guess_bf16`).
+  - **Live frozen-cache 256-tok measurements (`2,806` GPU 0 + `4,146` GPU 1 = `6,952 / 24,576`, `greedy_code / samp_reason / samp_code`):**
+    - **`BASE_PF0` (dynamic pool):** `52.2 / 45.7 / 54.4 tok/s` (`CPU 37.51 / 36.54 / 17.55 ms/w`).
+    - **`CAND_STATIC` (static slices alone):** `50.6 / 40.1 / 54.4 tok/s` (`CPU 40.96 / 42.16 / 18.77 ms/w` — slower than dynamic without prefetch).
+    - **`STRATA_L3_PF=1, TOP=6` (CPU L3-PF — CONFIRMED WIN):** **`54.4 / 48.0 / 56.5 tok/s`** (`+4.2% / +5.0% / +3.9%` vs dynamic, `CPU 34.61 / 33.10 / 15.69 ms/w`, `−15.5%` to `−21.5%` CPU vs `STATIC`), exact hit rate **`39.9%` (`40,812 / 102,302`)**, 256-tok greedy parity **`True`**.
+    - **`STRATA_L3_PF_L0=1` (DEPLOYED to rig & `profiles/strata-qwen.json`):** **`54.7 / 48.3 / 56.7 tok/s`** (`CPU 34.32 / 32.79 / 15.61 ms/w`, `−0.5%` to `−0.9%` CPU / `+0.6%` tok/s on matched `acc`, `10.0%` layer-0 hits `374/3,724`, zero GPU cost).
+    - **`STRATA_L3_PF_GPU=1` (KEPT OPT-IN, NOT DEPLOYED):** GPU side-stream finished before CPU on **`94.3%`** of layers (`16,618 / 17,625`), cutting CPU time another **`−5.5%` to `−7.5%`** (`34.6 → 32.7`, `33.1 → 30.6`, `15.7 → 14.7 ms/w`), but GPU 0 side-stream contention reduced end-to-end tok/s by **`−2.0%`** (`53.3 / 47.0 / 55.4`).
+    - **`STRATA_PEER_HEAD_SPLIT=1` (`--peer-reserve-mib 1300`) (REJECTED):** Failed startup (`mtp: the coupled draft sampler's buffers do not fit`) and reduced total GPU experts by `−72` (`+65` on GPU 0, `−137` on GPU 1).
+- **3. Qwen4-35B-A3B Q8_0 (`build-q4lite/strata`, `--layer-split 21`):**
+  - **`--pipeline-windows 2` deadlock fix VERIFIED 100% HANG-FREE** across all 5 prompts (1,056 tokens + 4K `LAYER_AR` check: `0` re-captures):
+    - `PW0` (kept deployed): `greedy_code 224.4`, `samp_reason 121.8`, `samp_code 126.0`, `samp_prose 143.3 tok/s`.
+    - `PW2`: `greedy_code 186.1` (`−17.1%`, greedy parity `False` due to GPU0 cache `98% → 94%`), `samp_reason 124.5` (`+2.2%`), `samp_code 136.8` (`+8.5%`), `samp_prose 160.7` (`+12.2%`, **+7.9% mean** on fresh sampled prompts).
+    - `PW2 + LAZY_CHAIN + LOOKUP_RUN`: `217.4 / 122.7 / 120.7 / 143.0 tok/s` (neutral/slower).
+  - **`STRSFX02` + `STRATA_SUFFIX_CACHE_PATH` (DEPLOYED to rig `strata-qwen4-35b.json`):** upgraded `rolling_suffix.hpp` to `STRSFX02` with `model_fp` + `[0, n_vocab)` validation and tail truncation; verified save→restore across restarts on `--layer-split 21` (`1,004` tokens, `4,048` B, `greedy_code 157.2 → 197.7 tok/s`, `samp_code 120.1 → 152.5 tok/s`).
+- **4. Rejected & reverted across all 3 engines:**
+  - **IEEE-754 `0x4B400000` `i2f_small` hack (`native_mmvq.cu`, `fused_gr.cu`, `nc_kquant_kernels.cu`, `nc_kernels.cu`):** tested bit-exact (`True`) but regressed Turing `sm_75` (`−0.48%` on Qwen4 `greedy_code`, `−1.5%` on Qwen3.8 `BASE_PF0` vs `CAND_PF0`) because `- 12582912.0f` adds FP32 `FADD` pressure while native `I2F.S32` uses Turing's dedicated XU pipe. Fully reverted; post-revert Qwen4 greedy parity `True` (`162.6 → 163.7 tok/s`) and Qwen3.8 `BASE_T6 == CAND_T6` greedy parity `True`.
+- **Validation:** `nc_unit_test` (ALL PASS), `suffix_drafter_test` (`STRSFX02` fingerprint/vocab/truncation PASS), `gr_parity` (0 failures), `native_multi_parity` (0 failures), `check_no_ggml.py --sources` CLEAN (0 problems), `check_no_mmq.py` CLEAN on all 3 binaries (`367`, `4,132`, `4,393` device functions). Not run: HIP, SYCL, Metal builds.
+
 
 
 
