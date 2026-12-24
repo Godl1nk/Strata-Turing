@@ -316,6 +316,97 @@ public:
         return img_lru_.size();
     }
 
+    static int compute_image_tokens_for_cfg(int src_w, int src_h, int patch_size,
+                                            int spatial_merge_size, int image_size,
+                                            bool has_img_break) {
+        if (src_w <= 0 || src_h <= 0 || patch_size <= 0 || spatial_merge_size <= 0 || image_size <= 0) return 0;
+        const int unit = patch_size * spatial_merge_size;
+        const double ratio = std::max(1.0, (double)std::max(src_w, src_h) / (double)image_size);
+        auto align_up = [&](int n) {
+            int v = std::max(1, (int)std::nearbyint((double)n / ratio));
+            return (v + unit - 1) / unit * unit;
+        };
+        const int dst_w = align_up(src_w), dst_h = align_up(src_h);
+        const int mh = (dst_h / patch_size) / spatial_merge_size;
+        const int mw = (dst_w / patch_size) / spatial_merge_size;
+        const int M = mh * mw;
+        return has_img_break ? (M + std::max(0, mh - 1)) : M;
+    }
+
+    int compute_image_tokens(int src_w, int src_h) const {
+        const bool has_brk = !img_break_.empty() && (int)img_break_.size() == cfg_.projection_dim;
+        return compute_image_tokens_for_cfg(src_w, src_h, cfg_.patch_size, cfg_.spatial_merge_size,
+                                            cfg_.image_size, has_brk);
+    }
+
+    // Cheaply compute SHA-256 + exact post-merge token count from file header without decoding pixels or loading weights.
+    bool probe_image_file(const std::string& path, int& out_tokens,
+                          std::array<uint8_t, 32>& out_sha256, std::string& err) const {
+        if (!loaded_) { err = "mmproj encoder not loaded"; return false; }
+        std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+        if (!ifs) {
+            err = "failed to open image file: " + path;
+            return false;
+        }
+        const std::streamsize sz = ifs.tellg();
+        if (sz <= 0 || sz > (128LL << 20)) {
+            err = "invalid image file size: " + path;
+            return false;
+        }
+        std::vector<uint8_t> raw((size_t)sz);
+        ifs.seekg(0, std::ios::beg);
+        if (!ifs.read(reinterpret_cast<char*>(raw.data()), sz)) {
+            err = "failed to read image file: " + path;
+            return false;
+        }
+        out_sha256 = nc_sha256(raw.data(), raw.size());
+        if (lookup_image_tokens(out_sha256, out_tokens)) return true;
+        int w = 0, h = 0, ch = 0;
+        constexpr uint64_t kMaxImagePixels = 64000000ULL;
+        if (!stbi_info_from_memory(raw.data(), (int)raw.size(), &w, &h, &ch) ||
+            w <= 0 || h <= 0 || (uint64_t)w * (uint64_t)h > kMaxImagePixels) {
+            err = "image dimensions invalid or exceed 64 MP limit: " + path;
+            return false;
+        }
+        out_tokens = compute_image_tokens(w, h);
+        return out_tokens > 0;
+    }
+
+    // Cheaply compute SHA-256 + exact post-merge token count from data URI without pixel decoding or running ViT.
+    bool probe_image_url(const std::string& url, int& out_tokens,
+                         std::array<uint8_t, 32>& out_sha256, std::string& err) const {
+        if (!loaded_) { err = "mmproj encoder not loaded"; return false; }
+        if (url.rfind("data:image/", 0) != 0) {
+            err = "image_url over HTTP must use a data:image/...;base64,... URI";
+            return false;
+        }
+        const size_t comma = url.find(',');
+        if (comma == std::string::npos) { err = "invalid data URI image"; return false; }
+        const char* b64 = url.data() + comma + 1;
+        const size_t b64_len = url.size() - comma - 1;
+        out_sha256 = nc_sha256(reinterpret_cast<const uint8_t*>(b64), b64_len);
+        if (lookup_image_tokens(out_sha256, out_tokens)) return true;
+        std::vector<uint8_t> raw = decode_base64(b64, b64_len);
+        int w = 0, h = 0, ch = 0;
+        constexpr uint64_t kMaxImagePixels = 64000000ULL;
+        if (!stbi_info_from_memory(raw.data(), (int)raw.size(), &w, &h, &ch) ||
+            w <= 0 || h <= 0 || (uint64_t)w * (uint64_t)h > kMaxImagePixels) {
+            err = "image dimensions invalid or exceed 64 MP limit";
+            return false;
+        }
+        out_tokens = compute_image_tokens(w, h);
+        return out_tokens > 0;
+    }
+
+    // Preload the 16-bit pinned vision weight slab (safe to call from a background thread after READY).
+    bool preload_weights(std::string& err) const {
+        if (!loaded_) { err = "mmproj encoder not loaded"; return false; }
+        const char* ref_env = std::getenv("STRATA_NC_MMPROJ_REF");
+        if ((ref_env && ref_env[0] == '1') || nc_use_fp32_prefill(cuda_dev_)) return true;
+        const bool use_fp16 = !nc_device_has_bf16_tc(cuda_dev_);
+        return ensure_weight_cache(use_fp16, err);
+    }
+
     bool encode_image_file(const std::string& path, std::vector<uint16_t>& out_bf16,
                            int& out_tokens, std::string& err,
                            std::array<uint8_t, 32>* out_sha256 = nullptr) const {
@@ -746,6 +837,17 @@ private:
         wcache_.blocks.clear();
         wcache_.total_elems = 0;
         wcache_.ready = false;
+    }
+
+    bool lookup_image_tokens(const std::array<uint8_t, 32>& sha, int& out_tokens) const {
+        std::lock_guard<std::mutex> lk(cache_mu_);
+        for (const auto& entry : img_lru_) {
+            if (entry.sha256 == sha) {
+                out_tokens = entry.tokens;
+                return true;
+            }
+        }
+        return false;
     }
 
     bool lookup_image_cache(const std::array<uint8_t, 32>& sha,

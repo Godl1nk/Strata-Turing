@@ -1127,6 +1127,16 @@ struct NcEngine::Impl {
     uint64_t park_clock = 0;
     uint64_t park_evictions = 0;
     uint64_t model_fingerprint = 0;
+    mutable std::mutex parked_mu;
+    std::thread spill_bg_thr;
+    std::thread mmproj_bg_thr;
+
+    void wait_spill_restore() {
+        if (spill_bg_thr.joinable()) spill_bg_thr.join();
+    }
+    void wait_mmproj_preload() {
+        if (mmproj_bg_thr.joinable()) mmproj_bg_thr.join();
+    }
 
     size_t dsa_layer_bytes(const NcConfig& cfg, NcKvType kv_type, int len) const {
         if (len <= 0) return 0;
@@ -1332,6 +1342,7 @@ struct NcEngine::Impl {
     void park_live_conversation(const NcConfig& cfg, const NcEngineOpts& opts,
                                 int cur_pos, const std::vector<int>& active_tokens,
                                 const ParkedConversation* protect = nullptr) {
+        wait_spill_restore();
         if (conv_cache_bytes == 0 || cur_pos < conv_cache_min_tokens || (int)active_tokens.size() != cur_pos) return;
         if ((int)prefix_kv.kv_tokens.size() < cur_pos) return;
         for (int i = 0; i < cur_pos; ++i) {
@@ -2603,53 +2614,134 @@ struct NcEngine::Impl {
                     NC_CUDA_CHECK(cudaMemcpy(m.gpu_slot_base(s, m.eb), m.host_w1_p(e), m.eb.total(), cudaMemcpyHostToDevice));
                 }
             } else {
+                // Double-buffered async H2D startup upload (overlaps next 16-expert read with previous PCIe DMA).
                 constexpr int BATCH = 16;
-                std::vector<uint8_t> stage((size_t)BATCH * m.eb.total());
-                for (int s0 = 0; s0 < m.vram_slots; s0 += BATCH) {
+                const size_t chunk_bytes = (size_t)BATCH * m.eb.total();
+                cudaStream_t up_st = g.copy_stream ? g.copy_stream : g.stream;
+                uint8_t* h_stage[2] = {nullptr, nullptr};
+                std::vector<uint8_t> h_fallback[2];
+                bool pinned_ok = (cudaHostAlloc((void**)&h_stage[0], chunk_bytes, cudaHostAllocDefault) == cudaSuccess &&
+                                  cudaHostAlloc((void**)&h_stage[1], chunk_bytes, cudaHostAllocDefault) == cudaSuccess);
+                if (!pinned_ok) {
+                    if (h_stage[0]) { cudaFreeHost(h_stage[0]); h_stage[0] = nullptr; }
+                    if (h_stage[1]) { cudaFreeHost(h_stage[1]); h_stage[1] = nullptr; }
+                    cudaGetLastError();
+                    h_fallback[0].resize(chunk_bytes);
+                    h_fallback[1].resize(chunk_bytes);
+                    h_stage[0] = h_fallback[0].data();
+                    h_stage[1] = h_fallback[1].data();
+                }
+                cudaEvent_t ev[2] = {nullptr, nullptr};
+                cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming);
+                cudaEventCreateWithFlags(&ev[1], cudaEventDisableTiming);
+                bool ev_armed[2] = {false, false};
+                auto cleanup_stage = [&]() {
+                    cudaStreamSynchronize(up_st);
+                    if (ev[0]) cudaEventDestroy(ev[0]);
+                    if (ev[1]) cudaEventDestroy(ev[1]);
+                    if (pinned_ok) {
+                        cudaFreeHost(h_stage[0]);
+                        cudaFreeHost(h_stage[1]);
+                    }
+                };
+                int bi = 0;
+                for (int s0 = 0; s0 < m.vram_slots; s0 += BATCH, ++bi) {
+                    const int slot = bi & 1;
+                    if (ev_armed[slot]) cudaEventSynchronize(ev[slot]);
                     int cnt = std::min(BATCH, m.vram_slots - s0);
                     std::vector<std::string> berrs((size_t)cnt);
                     std::vector<std::thread> bths;
                     bths.reserve((size_t)cnt);
                     for (int j = 0; j < cnt; ++j) {
-                        bths.emplace_back([&, j]() {
+                        bths.emplace_back([&, j, slot]() {
                             int e = m.slot_to_expert[(size_t)(s0 + j)];
                             std::string lerr;
-                            if (!gguf_read_one_expert(m, e, cfg, stage.data() + (size_t)j * m.eb.total(), lerr)) {
+                            if (!gguf_read_one_expert(m, e, cfg, h_stage[slot] + (size_t)j * m.eb.total(), lerr)) {
                                 berrs[(size_t)j] = lerr;
                             }
                         });
                     }
                     for (auto& th : bths) th.join();
-                    for (const auto& be : berrs) if (!be.empty()) { err = be; return false; }
-                    NC_CUDA_CHECK(cudaMemcpy(m.gpu_slot_base(s0, m.eb), stage.data(),
-                                             (size_t)cnt * m.eb.total(), cudaMemcpyHostToDevice));
+                    for (const auto& be : berrs) if (!be.empty()) { cleanup_stage(); err = be; return false; }
+                    if (pinned_ok) {
+                        cudaError_t ce = cudaMemcpyAsync(m.gpu_slot_base(s0, m.eb), h_stage[slot],
+                                                         (size_t)cnt * m.eb.total(), cudaMemcpyHostToDevice, up_st);
+                        if (ce != cudaSuccess) { cleanup_stage(); err = cudaGetErrorString(ce); return false; }
+                        cudaEventRecord(ev[slot], up_st);
+                        ev_armed[slot] = true;
+                    } else {
+                        cudaError_t ce = cudaMemcpy(m.gpu_slot_base(s0, m.eb), h_stage[slot],
+                                                    (size_t)cnt * m.eb.total(), cudaMemcpyHostToDevice);
+                        if (ce != cudaSuccess) { cleanup_stage(); err = cudaGetErrorString(ce); return false; }
+                    }
                 }
+                cleanup_stage();
             }
         }
         if (m.peer_vram_slots > 0 && peer_p && peer_p->active()) {
             cudaSetDevice(peer_p->dev_id);
             constexpr int BATCH = 16;
-            std::vector<uint8_t> stage((size_t)BATCH * m.eb.total());
-            for (int s0 = 0; s0 < m.peer_vram_slots; s0 += BATCH) {
+            const size_t chunk_bytes = (size_t)BATCH * m.eb.total();
+            cudaStream_t up_st = peer_p->copy_stream ? peer_p->copy_stream : peer_p->stream;
+            uint8_t* h_stage[2] = {nullptr, nullptr};
+            std::vector<uint8_t> h_fallback[2];
+            bool pinned_ok = (cudaHostAlloc((void**)&h_stage[0], chunk_bytes, cudaHostAllocDefault) == cudaSuccess &&
+                              cudaHostAlloc((void**)&h_stage[1], chunk_bytes, cudaHostAllocDefault) == cudaSuccess);
+            if (!pinned_ok) {
+                if (h_stage[0]) { cudaFreeHost(h_stage[0]); h_stage[0] = nullptr; }
+                if (h_stage[1]) { cudaFreeHost(h_stage[1]); h_stage[1] = nullptr; }
+                cudaGetLastError();
+                h_fallback[0].resize(chunk_bytes);
+                h_fallback[1].resize(chunk_bytes);
+                h_stage[0] = h_fallback[0].data();
+                h_stage[1] = h_fallback[1].data();
+            }
+            cudaEvent_t ev[2] = {nullptr, nullptr};
+            cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming);
+            cudaEventCreateWithFlags(&ev[1], cudaEventDisableTiming);
+            bool ev_armed[2] = {false, false};
+            auto cleanup_peer_stage = [&]() {
+                cudaStreamSynchronize(up_st);
+                if (ev[0]) cudaEventDestroy(ev[0]);
+                if (ev[1]) cudaEventDestroy(ev[1]);
+                if (pinned_ok) {
+                    cudaFreeHost(h_stage[0]);
+                    cudaFreeHost(h_stage[1]);
+                }
+                cudaSetDevice(g.dev_id);
+            };
+            int bi = 0;
+            for (int s0 = 0; s0 < m.peer_vram_slots; s0 += BATCH, ++bi) {
+                const int slot = bi & 1;
+                if (ev_armed[slot]) cudaEventSynchronize(ev[slot]);
                 int cnt = std::min(BATCH, m.peer_vram_slots - s0);
                 std::vector<std::string> berrs((size_t)cnt);
                 std::vector<std::thread> bths;
                 bths.reserve((size_t)cnt);
                 for (int j = 0; j < cnt; ++j) {
-                    bths.emplace_back([&, j]() {
+                    bths.emplace_back([&, j, slot]() {
                         int e = m.peer_slot_to_expert[(size_t)(s0 + j)];
                         std::string lerr;
-                        if (!gguf_read_one_expert(m, e, cfg, stage.data() + (size_t)j * m.eb.total(), lerr)) {
+                        if (!gguf_read_one_expert(m, e, cfg, h_stage[slot] + (size_t)j * m.eb.total(), lerr)) {
                             berrs[(size_t)j] = lerr;
                         }
                     });
                 }
                 for (auto& th : bths) th.join();
-                for (const auto& be : berrs) if (!be.empty()) { err = be; return false; }
-                NC_CUDA_CHECK(cudaMemcpy(m.peer_slot_base(s0, m.eb), stage.data(),
-                                         (size_t)cnt * m.eb.total(), cudaMemcpyHostToDevice));
+                for (const auto& be : berrs) if (!be.empty()) { cleanup_peer_stage(); err = be; return false; }
+                if (pinned_ok) {
+                    cudaError_t ce = cudaMemcpyAsync(m.peer_slot_base(s0, m.eb), h_stage[slot],
+                                                     (size_t)cnt * m.eb.total(), cudaMemcpyHostToDevice, up_st);
+                    if (ce != cudaSuccess) { cleanup_peer_stage(); err = cudaGetErrorString(ce); return false; }
+                    cudaEventRecord(ev[slot], up_st);
+                    ev_armed[slot] = true;
+                } else {
+                    cudaError_t ce = cudaMemcpy(m.peer_slot_base(s0, m.eb), h_stage[slot],
+                                                (size_t)cnt * m.eb.total(), cudaMemcpyHostToDevice);
+                    if (ce != cudaSuccess) { cleanup_peer_stage(); err = cudaGetErrorString(ce); return false; }
+                }
             }
-            cudaSetDevice(g.dev_id);
+            cleanup_peer_stage();
         }
         return true;
     }
@@ -3815,7 +3907,7 @@ struct NcEngine::Impl {
                 int cand = plan.promote_candidates[(size_t)ci];
                 if (m.expert_to_slot[(size_t)cand] >= 0) continue;
                 int ri = g.promo_ring_cur;
-                if (g.h_promo_ring[ri] == nullptr || cudaEventQuery(g.promo_ring_ev[ri]) != cudaSuccess) break;
+                if (!m.host_pinned && (g.h_promo_ring[ri] == nullptr || cudaEventQuery(g.promo_ring_ev[ri]) != cudaSuccess)) break;
                 int victim_slot = -1;
                 uint64_t best_ts = UINT64_MAX;
                 for (int sl = 0; sl < m.vram_slots; ++sl) {
@@ -3837,12 +3929,19 @@ struct NcEngine::Impl {
                 int old_e = m.slot_to_expert[(size_t)victim_slot];
                 if (old_e >= 0) m.expert_to_slot[(size_t)old_e] = -1;
                 m.slot_to_expert[(size_t)victim_slot] = -1;
-                std::memcpy(g.h_promo_ring[ri], m.host_w1_p(cand), m.eb.total());
-                cudaMemcpyAsync(m.gpu_slot_base(victim_slot, m.eb),
-                                g.h_promo_ring[ri], m.eb.total(),
-                                cudaMemcpyHostToDevice, g.copy_stream);
-                cudaEventRecord(g.promo_ring_ev[ri], g.copy_stream);
-                g.promo_ring_cur = (ri + 1) % GpuCtx::PROMO_RING;
+                if (m.host_pinned) {
+                    // Host arena is already pinned — DMA straight from host_w1_p without CPU memcpy staging.
+                    cudaMemcpyAsync(m.gpu_slot_base(victim_slot, m.eb),
+                                    m.host_w1_p(cand), m.eb.total(),
+                                    cudaMemcpyHostToDevice, g.copy_stream);
+                } else {
+                    std::memcpy(g.h_promo_ring[ri], m.host_w1_p(cand), m.eb.total());
+                    cudaMemcpyAsync(m.gpu_slot_base(victim_slot, m.eb),
+                                    g.h_promo_ring[ri], m.eb.total(),
+                                    cudaMemcpyHostToDevice, g.copy_stream);
+                    cudaEventRecord(g.promo_ring_ev[ri], g.copy_stream);
+                    g.promo_ring_cur = (ri + 1) % GpuCtx::PROMO_RING;
+                }
                 m.promo_cands[launched] = cand;
                 m.promo_slots[launched] = victim_slot;
                 m.expert_hits[(size_t)cand] = 0;
@@ -4029,6 +4128,8 @@ void NcEngine::unload() {
     }
     impl_->eprof_path.clear();
     impl_->eprof_counts.clear();
+    impl_->wait_spill_restore();
+    impl_->wait_mmproj_preload();
     for (auto& g : impl_->gpus) {
         if (g.copy_stream) { cudaSetDevice(g.dev_id); cudaStreamSynchronize(g.copy_stream); }
     }
@@ -5442,7 +5543,13 @@ size_t NcEngine::checkpoint_count() const {
 }
 
 size_t NcEngine::parked_conversation_count() const {
-    return impl_ ? impl_->parked.size() : 0;
+    if (!impl_) return 0;
+    std::lock_guard<std::mutex> lk(impl_->parked_mu);
+    return impl_->parked.size();
+}
+
+void NcEngine::wait_spill_restore() {
+    if (impl_) impl_->wait_spill_restore();
 }
 
 int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& err) {
@@ -5455,7 +5562,7 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
     }
     const int max_match = prompt_len - 1; // leave >= 1 token to forward for output logits
 
-    // Fast path: exact append onto active KV + GDP state (zero copy, zero rollback)
+    // Fast path: exact append onto active KV + GDP state (zero copy, zero rollback, no wait for bg spill restore)
     if (cur_pos_ > 0 && cur_pos_ <= max_match &&
         (int)active_tokens_.size() == cur_pos_ &&
         (int)impl_->prefix_kv.kv_tokens.size() >= cur_pos_ &&
@@ -5471,6 +5578,9 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
         }
         if (match) return cur_pos_;
     }
+
+    // Ensure any background parked-chat spill restore has finished before searching parked chats.
+    impl_->wait_spill_restore();
 
     // Search saved live checkpoints for longest matching prefix <= max_match whose physical DSA & MTP KV is intact
     const int best_idx = impl_->prefix_kv.find_best_checkpoint_idx(
@@ -5497,6 +5607,40 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
                     best_parked_pos = cp.pos;
                 }
             }
+        }
+    }
+
+    // Log first differing token position when a non-trivial prompt reuses little or nothing
+    // (positions only, never text). Pinpoints client-side prefix mutations immediately.
+    const int best_reused = std::max(best_live_pos, best_parked_pos);
+    if (!opts_.quiet && prompt_len >= 64 && (cur_pos_ > 0 || !impl_->parked.empty()) &&
+        (best_reused == 0 || (best_reused * 4 < prompt_len && prompt_len >= 1024))) {
+        auto lcp_of = [&](const std::vector<int>& ref) -> int {
+            const int lim = std::min<int>((int)ref.size(), max_match);
+            int i = 0;
+            while (i < lim && ref[(size_t)i] == token_ids[i]) ++i;
+            return i;
+        };
+        const char* closest_src = "none";
+        int closest_len = 0;
+        int closest_lcp = -1;
+        if (cur_pos_ > 0 && (int)active_tokens_.size() == cur_pos_) {
+            const int l = lcp_of(active_tokens_);
+            closest_src = "live";
+            closest_len = cur_pos_;
+            closest_lcp = l;
+        }
+        for (const auto& pp : impl_->parked) {
+            const int l = lcp_of(pp->tokens);
+            if (l > closest_lcp || (l == closest_lcp && pp->saved_len > closest_len)) {
+                closest_src = "parked";
+                closest_len = pp->saved_len;
+                closest_lcp = l;
+            }
+        }
+        if (closest_lcp >= 0 && (best_reused == 0 || (closest_len >= 1024 && best_reused + 512 < closest_len))) {
+            std::fprintf(stderr, "[nc] prefix-miss: prompt=%d reused=%d | closest=%s len=%d first_diff=%d\n",
+                         prompt_len, best_reused, closest_src, closest_len, closest_lcp);
         }
     }
 
@@ -5623,6 +5767,27 @@ struct NcSpillHeader {
     uint64_t payload_hash;
 };
 
+struct NcSpillHeaderV4 {
+    char magic[8];           // "NCSPIL04"
+    uint32_t version;        // 4
+    uint32_t kv_type;
+    uint64_t fingerprint;
+    uint32_t num_dsa;
+    uint32_t num_gdp;
+    uint32_t head_dim;
+    uint32_t dsa_head_dim;
+    uint32_t dim;
+    uint32_t mtp_loaded;
+    int32_t live_pos;
+    int32_t live_mtp_pos;
+    uint32_t n_live_ckpts;
+    uint32_t n_parked;
+    uint64_t live_bytes;
+    uint64_t live_hash;
+    uint64_t parked_bytes;
+    uint64_t parked_hash;
+};
+
 static inline uint64_t nc_spill_hash_mix(uint64_t h, const void* data, size_t n) {
     const uint8_t* p = reinterpret_cast<const uint8_t*>(data);
     while (n >= 8) {
@@ -5716,6 +5881,7 @@ size_t nc_effective_spill_max_bytes(const NcEngineOpts& opts) {
 
 bool NcEngine::save_spill_state(const std::string& path, std::string& err) {
     if (path.empty()) return false;
+    impl_->wait_spill_restore();
     auto t0 = std::chrono::steady_clock::now();
 
     const bool has_live = (cur_pos_ >= 16 && (int)active_tokens_.size() == cur_pos_ &&
@@ -5750,7 +5916,7 @@ bool NcEngine::save_spill_state(const std::string& path, std::string& err) {
     std::vector<uint8_t> live_dsa_kv, live_mtp_kv;
     std::vector<const Impl::PrefixCheckpoint*> valid_live_ckpts;
     int live_pos = 0, live_mtp_pos = 0;
-    size_t est_bytes = sizeof(NcSpillHeader);
+    size_t est_bytes = sizeof(NcSpillHeaderV4);
 
     if (has_live) {
         if (impl_->capture_gdp_checkpoint(cfg_, cur_pos_, active_tokens_, NcCheckpointKind::GenEnd, live_cur_cp, err)) {
@@ -5824,10 +5990,9 @@ bool NcEngine::save_spill_state(const std::string& path, std::string& err) {
     if (!fp) { err = "cannot open spill temp file: " + tmp; return false; }
 #endif
 
-    NcSpillHashWriter w{fp};
-    NcSpillHeader hdr{};
-    std::memcpy(hdr.magic, "NCSPIL03", 8);
-    hdr.version = 3;
+    NcSpillHeaderV4 hdr{};
+    std::memcpy(hdr.magic, "NCSPIL04", 8);
+    hdr.version = 4;
     hdr.kv_type = (uint32_t)opts_.kv_type;
     hdr.fingerprint = impl_->model_fingerprint;
     hdr.num_dsa = (uint32_t)cfg_.num_dsa_layers;
@@ -5840,24 +6005,29 @@ bool NcEngine::save_spill_state(const std::string& path, std::string& err) {
     hdr.live_mtp_pos = live_mtp_pos;
     hdr.n_live_ckpts = (uint32_t)valid_live_ckpts.size();
     hdr.n_parked = (uint32_t)spill_parked.size();
-    bool ok = w.write_pod(hdr, false);
+
+    NcSpillHashWriter w_live{fp};
+    bool ok = w_live.write_pod(hdr, false);
     if (ok && live_pos > 0) {
-        ok = write_cp(w, live_cur_cp) && w.write_vec(live_dsa_kv) && w.write_vec(live_mtp_kv);
-        for (size_t i = 0; ok && i < valid_live_ckpts.size(); ++i) ok = write_cp(w, *valid_live_ckpts[i]);
+        ok = write_cp(w_live, live_cur_cp) && w_live.write_vec(live_dsa_kv) && w_live.write_vec(live_mtp_kv);
+        for (size_t i = 0; ok && i < valid_live_ckpts.size(); ++i) ok = write_cp(w_live, *valid_live_ckpts[i]);
     }
+    NcSpillHashWriter w_park{fp};
     for (size_t i = 0; ok && i < spill_parked.size(); ++i) {
         const auto* p = spill_parked[i];
         const uint32_t nck = (uint32_t)p->checkpoints.size();
-        ok = w.write_pod(p->saved_len) && w.write_pod(p->mtp_saved_len) &&
-             w.write_pod(p->last_used) && w.write_vec(p->tokens) &&
-             w.write_vec(p->mtp_tokens) && w.write_vec(p->dsa_kv) &&
-             w.write_vec(p->mtp_kv) && w.write_pod(nck);
-        for (size_t ci = 0; ok && ci < p->checkpoints.size(); ++ci) ok = write_cp(w, p->checkpoints[ci]);
+        ok = w_park.write_pod(p->saved_len) && w_park.write_pod(p->mtp_saved_len) &&
+             w_park.write_pod(p->last_used) && w_park.write_vec(p->tokens) &&
+             w_park.write_vec(p->mtp_tokens) && w_park.write_vec(p->dsa_kv) &&
+             w_park.write_vec(p->mtp_kv) && w_park.write_pod(nck);
+        for (size_t ci = 0; ok && ci < p->checkpoints.size(); ++ci) ok = write_cp(w_park, p->checkpoints[ci]);
     }
     if (ok) {
-        hdr.payload_bytes = w.bytes;
-        hdr.payload_hash = w.hash;
-        ok = (std::fseek(fp, 0, SEEK_SET) == 0) && w.write_pod(hdr, false) && (std::fflush(fp) == 0);
+        hdr.live_bytes = w_live.bytes;
+        hdr.live_hash = w_live.hash;
+        hdr.parked_bytes = w_park.bytes;
+        hdr.parked_hash = w_park.hash;
+        ok = (std::fseek(fp, 0, SEEK_SET) == 0) && w_live.write_pod(hdr, false) && (std::fflush(fp) == 0);
     }
     if (std::fclose(fp) != 0) ok = false;
     if (!ok) {
@@ -5883,6 +6053,7 @@ bool NcEngine::save_spill_state(const std::string& path, std::string& err) {
 
 bool NcEngine::load_spill_state(const std::string& path, std::string& err) {
     if (path.empty()) return false;
+    impl_->wait_spill_restore();
     std::error_code ec;
 
     auto t0 = std::chrono::steady_clock::now();
@@ -5906,21 +6077,66 @@ bool NcEngine::load_spill_state(const std::string& path, std::string& err) {
     if (!fp) return false;
 #endif
 
-    NcSpillHashReader r{fp};
-    NcSpillHeader hdr{};
-    if (!r.read_pod(hdr, false) ||
-        std::memcmp(hdr.magic, "NCSPIL03", 8) != 0 ||
-        hdr.version != 3) {
+    char magic[8] = {};
+    if (std::fread(magic, 1, 8, fp) != 8 || std::fseek(fp, 0, SEEK_SET) != 0) {
+        std::fclose(fp);
+        err = "spill state ignored: truncated header";
+        std::filesystem::remove(path, ec);
+        return false;
+    }
+    const bool is_v4 = (std::memcmp(magic, "NCSPIL04", 8) == 0);
+    const bool is_v3 = (std::memcmp(magic, "NCSPIL03", 8) == 0);
+    if (!is_v4 && !is_v3) {
         std::fclose(fp);
         err = "spill state ignored: unrecognized format or old spill version";
         std::filesystem::remove(path, ec);
         return false;
     }
+
+    NcSpillHeaderV4 hdr{};
+    uint64_t v3_payload_bytes = 0, v3_payload_hash = 0;
+    if (is_v4) {
+        NcSpillHashReader rh{fp};
+        if (!rh.read_pod(hdr, false) || hdr.version != 4) {
+            std::fclose(fp);
+            err = "spill state ignored: corrupt NCSPIL04 header";
+            std::filesystem::remove(path, ec);
+            return false;
+        }
+    } else {
+        NcSpillHeader h3{};
+        NcSpillHashReader rh{fp};
+        if (!rh.read_pod(h3, false) || h3.version != 3) {
+            std::fclose(fp);
+            err = "spill state ignored: corrupt NCSPIL03 header";
+            std::filesystem::remove(path, ec);
+            return false;
+        }
+        hdr.version = 3;
+        hdr.kv_type = h3.kv_type;
+        hdr.fingerprint = h3.fingerprint;
+        hdr.num_dsa = h3.num_dsa;
+        hdr.num_gdp = h3.num_gdp;
+        hdr.head_dim = h3.head_dim;
+        hdr.dsa_head_dim = h3.dsa_head_dim;
+        hdr.dim = h3.dim;
+        hdr.mtp_loaded = h3.mtp_loaded;
+        hdr.live_pos = h3.live_pos;
+        hdr.live_mtp_pos = h3.live_mtp_pos;
+        hdr.n_live_ckpts = h3.n_live_ckpts;
+        hdr.n_parked = h3.n_parked;
+        v3_payload_bytes = h3.payload_bytes;
+        v3_payload_hash = h3.payload_hash;
+    }
+
     if (hdr.fingerprint != impl_->model_fingerprint) {
         std::fclose(fp);
         err = "spill state skipped: belongs to a different model (left untouched)";
         return false;
     }
+    const bool size_ok = is_v4
+        ? (sizeof(NcSpillHeaderV4) + hdr.live_bytes + hdr.parked_bytes == fsz)
+        : (sizeof(NcSpillHeader) + v3_payload_bytes == fsz);
     if (hdr.kv_type != (uint32_t)opts_.kv_type ||
         hdr.num_dsa != (uint32_t)cfg_.num_dsa_layers ||
         hdr.num_gdp != (uint32_t)cfg_.num_gdp_layers ||
@@ -5930,7 +6146,8 @@ bool NcEngine::load_spill_state(const std::string& path, std::string& err) {
         hdr.mtp_loaded != (impl_->mtp.loaded ? 1u : 0u) ||
         hdr.live_pos < 0 || hdr.live_pos > opts_.max_ctx ||
         hdr.live_mtp_pos < 0 || hdr.live_mtp_pos > opts_.max_ctx ||
-        sizeof(NcSpillHeader) + hdr.payload_bytes != fsz) {
+        hdr.n_live_ckpts > 512 || hdr.n_parked > 64 ||
+        !size_ok) {
         std::fclose(fp);
         err = "spill state discarded: incompatible runtime config or truncated file";
         std::filesystem::remove(path, ec);
@@ -5944,37 +6161,39 @@ bool NcEngine::load_spill_state(const std::string& path, std::string& err) {
     const size_t s_bytes = (size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim * sizeof(float);
     const NcKvType kvt = impl_->dsa_caches.empty() ? opts_.kv_type : impl_->dsa_caches[0].kv_type;
 
-    auto read_cp = [&](Impl::PrefixCheckpoint& cp) -> bool {
+    auto read_cp_with = [&](NcSpillHashReader& rd, Impl::PrefixCheckpoint& cp, const NcConfig& c, int max_ctx) -> bool {
         uint8_t kd = 0;
-        if (!r.read_pod(cp.pos) || !r.read_pod(cp.mtp_pos) ||
-            !r.read_pod(kd) || !r.read_pod(cp.last_used)) return false;
+        if (!rd.read_pod(cp.pos) || !rd.read_pod(cp.mtp_pos) ||
+            !rd.read_pod(kd) || !rd.read_pod(cp.last_used)) return false;
         cp.kind = (kd <= (uint8_t)NcCheckpointKind::SystemPrefix) ? (NcCheckpointKind)kd : NcCheckpointKind::TurnEnd;
-        if (cp.pos < 0 || cp.pos > opts_.max_ctx || cp.mtp_pos < 0 || cp.mtp_pos > opts_.max_ctx) return false;
-        if (!r.read_vec(cp.tokens, (uint64_t)opts_.max_ctx) ||
-            !r.read_vec(cp.mtp_tokens, (uint64_t)opts_.max_ctx) ||
-            !r.read_vec(cp.saved_last_h, (uint64_t)cfg_.dim)) return false;
+        if (cp.pos < 0 || cp.pos > max_ctx || cp.mtp_pos < 0 || cp.mtp_pos > max_ctx) return false;
+        if (!rd.read_vec(cp.tokens, (uint64_t)max_ctx) ||
+            !rd.read_vec(cp.mtp_tokens, (uint64_t)max_ctx) ||
+            !rd.read_vec(cp.saved_last_h, (uint64_t)c.dim)) return false;
         if ((int)cp.tokens.size() != cp.pos || (int)cp.mtp_tokens.size() != cp.mtp_pos ||
-            (int)cp.saved_last_h.size() != cfg_.dim) return false;
+            (int)cp.saved_last_h.size() != c.dim) return false;
         uint32_t ng = 0;
-        if (!r.read_pod(ng) || (int)ng != cfg_.num_gdp_layers) return false;
+        if (!rd.read_pod(ng) || (int)ng != c.num_gdp_layers) return false;
         cp.gdp.resize(ng);
         for (uint32_t i = 0; i < ng; ++i) {
-            if (!r.read_vec(cp.gdp[i].q_conv, q_bytes) ||
-                !r.read_vec(cp.gdp[i].k_conv, k_bytes) ||
-                !r.read_vec(cp.gdp[i].v_conv, v_bytes) ||
-                !r.read_vec(cp.gdp[i].ssm, s_bytes)) return false;
+            if (!rd.read_vec(cp.gdp[i].q_conv, q_bytes) ||
+                !rd.read_vec(cp.gdp[i].k_conv, k_bytes) ||
+                !rd.read_vec(cp.gdp[i].v_conv, v_bytes) ||
+                !rd.read_vec(cp.gdp[i].ssm, s_bytes)) return false;
             if (cp.gdp[i].q_conv.size() != q_bytes || cp.gdp[i].k_conv.size() != k_bytes ||
                 cp.gdp[i].v_conv.size() != v_bytes || cp.gdp[i].ssm.size() != s_bytes) return false;
         }
         return true;
     };
 
+    NcSpillHashReader r_live{fp};
     Impl::PrefixCheckpoint live_cur_cp;
     std::vector<uint8_t> live_dsa_kv, live_mtp_kv;
     std::vector<Impl::PrefixCheckpoint> live_ckpts;
     bool ok = true;
     if (hdr.live_pos > 0) {
-        ok = read_cp(live_cur_cp) && r.read_vec(live_dsa_kv, max_blob) && r.read_vec(live_mtp_kv, max_blob);
+        ok = read_cp_with(r_live, live_cur_cp, cfg_, opts_.max_ctx) &&
+             r_live.read_vec(live_dsa_kv, max_blob) && r_live.read_vec(live_mtp_kv, max_blob);
         const size_t expect_dsa = (size_t)cfg_.num_dsa_layers * impl_->dsa_layer_bytes(cfg_, kvt, hdr.live_pos);
         const size_t expect_mtp = (impl_->mtp.loaded && hdr.live_mtp_pos > 0)
                                 ? impl_->dsa_layer_bytes(cfg_, impl_->mtp.cache.kv_type, hdr.live_mtp_pos) : 0;
@@ -5982,55 +6201,72 @@ bool NcEngine::load_spill_state(const std::string& path, std::string& err) {
                    live_dsa_kv.size() != expect_dsa || live_mtp_kv.size() != expect_mtp)) {
             ok = false;
         }
-        if (ok && hdr.n_live_ckpts <= 512) {
+        if (ok) {
             live_ckpts.resize(hdr.n_live_ckpts);
-            for (uint32_t i = 0; ok && i < hdr.n_live_ckpts; ++i) ok = read_cp(live_ckpts[i]);
-        } else if (hdr.n_live_ckpts > 512) {
-            ok = false;
+            for (uint32_t i = 0; ok && i < hdr.n_live_ckpts; ++i) ok = read_cp_with(r_live, live_ckpts[i], cfg_, opts_.max_ctx);
         }
     }
 
-    std::vector<std::unique_ptr<Impl::ParkedConversation>> loaded_parked;
-    if (ok && hdr.n_parked <= 64) {
-        for (uint32_t i = 0; ok && i < hdr.n_parked; ++i) {
+    if (is_v4) {
+        if (!ok || r_live.bytes != hdr.live_bytes || r_live.hash != hdr.live_hash) {
+            std::fclose(fp);
+            std::filesystem::remove(path, ec);
+            err = "corrupt spill live state discarded";
+            return false;
+        }
+    }
+
+    auto read_parked_list = [&](NcSpillHashReader& rd,
+                                uint32_t n_parked,
+                                const NcConfig& c,
+                                int max_ctx,
+                                bool mtp_loaded,
+                                NcKvType mtp_kvt,
+                                std::vector<std::unique_ptr<Impl::ParkedConversation>>& out) -> bool {
+        for (uint32_t i = 0; i < n_parked; ++i) {
             std::unique_ptr<Impl::ParkedConversation> p(new Impl::ParkedConversation());
             uint32_t nck = 0;
-            ok = r.read_pod(p->saved_len) && r.read_pod(p->mtp_saved_len) &&
-                 r.read_pod(p->last_used) && r.read_vec(p->tokens, (uint64_t)opts_.max_ctx) &&
-                 r.read_vec(p->mtp_tokens, (uint64_t)opts_.max_ctx) &&
-                 r.read_vec(p->dsa_kv, max_blob) && r.read_vec(p->mtp_kv, max_blob) &&
-                 r.read_pod(nck);
-            if (!ok || p->saved_len < 0 || p->saved_len > opts_.max_ctx ||
-                p->mtp_saved_len < 0 || p->mtp_saved_len > opts_.max_ctx ||
+            bool pok = rd.read_pod(p->saved_len) && rd.read_pod(p->mtp_saved_len) &&
+                       rd.read_pod(p->last_used) && rd.read_vec(p->tokens, (uint64_t)max_ctx) &&
+                       rd.read_vec(p->mtp_tokens, (uint64_t)max_ctx) &&
+                       rd.read_vec(p->dsa_kv, max_blob) && rd.read_vec(p->mtp_kv, max_blob) &&
+                       rd.read_pod(nck);
+            if (!pok || p->saved_len < 0 || p->saved_len > max_ctx ||
+                p->mtp_saved_len < 0 || p->mtp_saved_len > max_ctx ||
                 (int)p->tokens.size() != p->saved_len ||
                 (int)p->mtp_tokens.size() != p->mtp_saved_len || nck > 512) {
-                ok = false;
-                break;
+                return false;
             }
-            const size_t expect_pdsa = (size_t)cfg_.num_dsa_layers * impl_->dsa_layer_bytes(cfg_, kvt, p->saved_len);
-            const size_t expect_pmtp = (impl_->mtp.loaded && p->mtp_saved_len > 0)
-                                     ? impl_->dsa_layer_bytes(cfg_, impl_->mtp.cache.kv_type, p->mtp_saved_len) : 0;
-            if (p->dsa_kv.size() != expect_pdsa || p->mtp_kv.size() != expect_pmtp) {
-                ok = false;
-                break;
-            }
+            const size_t expect_pdsa = (size_t)c.num_dsa_layers * impl_->dsa_layer_bytes(c, kvt, p->saved_len);
+            const size_t expect_pmtp = (mtp_loaded && p->mtp_saved_len > 0)
+                                     ? impl_->dsa_layer_bytes(c, mtp_kvt, p->mtp_saved_len) : 0;
+            if (p->dsa_kv.size() != expect_pdsa || p->mtp_kv.size() != expect_pmtp) return false;
             p->checkpoints.resize(nck);
-            for (uint32_t ci = 0; ok && ci < nck; ++ci) ok = read_cp(p->checkpoints[ci]);
-            if (ok) loaded_parked.push_back(std::move(p));
+            for (uint32_t ci = 0; ci < nck; ++ci) {
+                if (!read_cp_with(rd, p->checkpoints[ci], c, max_ctx)) return false;
+            }
+            out.push_back(std::move(p));
         }
-    } else if (hdr.n_parked > 64) {
-        ok = false;
-    }
-    std::fclose(fp);
-    std::filesystem::remove(path, ec); // consume once so /dev/shm is freed while running
+        return true;
+    };
 
-    if (!ok || r.bytes != hdr.payload_bytes || r.hash != hdr.payload_hash) {
-        err = "corrupt spill state discarded";
-        return false;
+    std::vector<std::unique_ptr<Impl::ParkedConversation>> loaded_parked;
+    if (!is_v4) {
+        if (ok) {
+            ok = read_parked_list(r_live, hdr.n_parked, cfg_, opts_.max_ctx,
+                                  impl_->mtp.loaded, impl_->mtp.cache.kv_type, loaded_parked);
+        }
+        std::fclose(fp);
+        std::filesystem::remove(path, ec);
+        if (!ok || r_live.bytes != v3_payload_bytes || r_live.hash != v3_payload_hash) {
+            err = "corrupt spill state discarded";
+            return false;
+        }
     }
 
     if (hdr.live_pos > 0) {
         if (!impl_->ensure_kv_mapped(std::max(hdr.live_pos, hdr.live_mtp_pos), cfg_, opts_, stats_, err)) {
+            if (is_v4) { std::fclose(fp); std::filesystem::remove(path, ec); }
             reset_state();
             return false;
         }
@@ -6038,6 +6274,7 @@ bool NcEngine::load_spill_state(const std::string& path, std::string& err) {
         if (!impl_->copy_host_kv_to_device(cfg_, live_dsa_kv, hdr.live_pos, hdr.live_pos,
                                            live_mtp_kv, hdr.live_mtp_pos, hdr.live_mtp_pos, &h2d, err) ||
             !impl_->restore_gdp_checkpoint(cfg_, live_cur_cp, err)) {
+            if (is_v4) { std::fclose(fp); std::filesystem::remove(path, ec); }
             reset_state();
             return false;
         }
@@ -6063,8 +6300,116 @@ bool NcEngine::load_spill_state(const std::string& path, std::string& err) {
         }
     }
 
+    bool bg_launched = false;
+    if (is_v4) {
+        if (hdr.n_parked > 0 && hdr.parked_bytes > 0 && impl_->conv_cache_bytes > 0) {
+            // §3.2: Restore parked conversations asynchronously in the background so READY is not blocked.
+            bg_launched = true;
+            Impl* impl_ptr = impl_.get();
+            const NcConfig bg_cfg = cfg_;
+            const int bg_max_ctx = opts_.max_ctx;
+            const bool bg_quiet = opts_.quiet;
+            const bool bg_mtp_loaded = impl_->mtp.loaded;
+            const NcKvType bg_mtp_kvt = impl_->mtp.cache.kv_type;
+            const uint32_t bg_n_parked = hdr.n_parked;
+            const uint64_t bg_pbytes = hdr.parked_bytes;
+            const uint64_t bg_phash = hdr.parked_hash;
+            impl_->spill_bg_thr = std::thread([impl_ptr, fp, path, bg_cfg, bg_max_ctx, bg_quiet,
+                                               bg_mtp_loaded, bg_mtp_kvt, bg_n_parked, bg_pbytes, bg_phash,
+                                               kvt, max_blob, q_bytes, k_bytes, v_bytes, s_bytes]() {
+                const auto bt0 = std::chrono::steady_clock::now();
+                NcSpillHashReader rp{fp};
+                auto read_cp_bg = [&](Impl::PrefixCheckpoint& cp) -> bool {
+                    uint8_t kd = 0;
+                    if (!rp.read_pod(cp.pos) || !rp.read_pod(cp.mtp_pos) ||
+                        !rp.read_pod(kd) || !rp.read_pod(cp.last_used)) return false;
+                    cp.kind = (kd <= (uint8_t)NcCheckpointKind::SystemPrefix) ? (NcCheckpointKind)kd : NcCheckpointKind::TurnEnd;
+                    if (cp.pos < 0 || cp.pos > bg_max_ctx || cp.mtp_pos < 0 || cp.mtp_pos > bg_max_ctx) return false;
+                    if (!rp.read_vec(cp.tokens, (uint64_t)bg_max_ctx) ||
+                        !rp.read_vec(cp.mtp_tokens, (uint64_t)bg_max_ctx) ||
+                        !rp.read_vec(cp.saved_last_h, (uint64_t)bg_cfg.dim)) return false;
+                    if ((int)cp.tokens.size() != cp.pos || (int)cp.mtp_tokens.size() != cp.mtp_pos ||
+                        (int)cp.saved_last_h.size() != bg_cfg.dim) return false;
+                    uint32_t ng = 0;
+                    if (!rp.read_pod(ng) || (int)ng != bg_cfg.num_gdp_layers) return false;
+                    cp.gdp.resize(ng);
+                    for (uint32_t i = 0; i < ng; ++i) {
+                        if (!rp.read_vec(cp.gdp[i].q_conv, q_bytes) ||
+                            !rp.read_vec(cp.gdp[i].k_conv, k_bytes) ||
+                            !rp.read_vec(cp.gdp[i].v_conv, v_bytes) ||
+                            !rp.read_vec(cp.gdp[i].ssm, s_bytes)) return false;
+                        if (cp.gdp[i].q_conv.size() != q_bytes || cp.gdp[i].k_conv.size() != k_bytes ||
+                            cp.gdp[i].v_conv.size() != v_bytes || cp.gdp[i].ssm.size() != s_bytes) return false;
+                    }
+                    return true;
+                };
+                std::vector<std::unique_ptr<Impl::ParkedConversation>> bg_parked;
+                bool pok = true;
+                for (uint32_t i = 0; pok && i < bg_n_parked; ++i) {
+                    std::unique_ptr<Impl::ParkedConversation> p(new Impl::ParkedConversation());
+                    uint32_t nck = 0;
+                    pok = rp.read_pod(p->saved_len) && rp.read_pod(p->mtp_saved_len) &&
+                          rp.read_pod(p->last_used) && rp.read_vec(p->tokens, (uint64_t)bg_max_ctx) &&
+                          rp.read_vec(p->mtp_tokens, (uint64_t)bg_max_ctx) &&
+                          rp.read_vec(p->dsa_kv, max_blob) && rp.read_vec(p->mtp_kv, max_blob) &&
+                          rp.read_pod(nck);
+                    if (!pok || p->saved_len < 0 || p->saved_len > bg_max_ctx ||
+                        p->mtp_saved_len < 0 || p->mtp_saved_len > bg_max_ctx ||
+                        (int)p->tokens.size() != p->saved_len ||
+                        (int)p->mtp_tokens.size() != p->mtp_saved_len || nck > 512) {
+                        pok = false;
+                        break;
+                    }
+                    const size_t expect_pdsa = (size_t)bg_cfg.num_dsa_layers * impl_ptr->dsa_layer_bytes(bg_cfg, kvt, p->saved_len);
+                    const size_t expect_pmtp = (bg_mtp_loaded && p->mtp_saved_len > 0)
+                                             ? impl_ptr->dsa_layer_bytes(bg_cfg, bg_mtp_kvt, p->mtp_saved_len) : 0;
+                    if (p->dsa_kv.size() != expect_pdsa || p->mtp_kv.size() != expect_pmtp) {
+                        pok = false;
+                        break;
+                    }
+                    p->checkpoints.resize(nck);
+                    for (uint32_t ci = 0; pok && ci < nck; ++ci) pok = read_cp_bg(p->checkpoints[ci]);
+                    if (pok) bg_parked.push_back(std::move(p));
+                }
+                std::fclose(fp);
+                std::error_code bec;
+                std::filesystem::remove(path, bec);
+
+                if (!pok || rp.bytes != bg_pbytes || rp.hash != bg_phash) {
+                    if (!bg_quiet) {
+                        std::fprintf(stderr, "[nc] spill-restore(bg): corrupt parked section discarded (live state intact)\n");
+                    }
+                    return;
+                }
+                size_t restored = 0;
+                {
+                    std::lock_guard<std::mutex> lk(impl_ptr->parked_mu);
+                    for (auto& p : bg_parked) {
+                        const size_t pb = p->total_bytes();
+                        if ((int)impl_ptr->parked.size() < impl_ptr->conv_cache_slots &&
+                            impl_ptr->parked_bytes + pb <= impl_ptr->conv_cache_bytes) {
+                            p->last_used = ++impl_ptr->park_clock;
+                            impl_ptr->parked_bytes += pb;
+                            impl_ptr->parked.push_back(std::move(p));
+                            restored++;
+                        }
+                    }
+                }
+                const double bms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - bt0).count();
+                if (!bg_quiet) {
+                    std::fprintf(stderr, "[nc] spill-restore(bg): restored %zu parked (%.1f MiB) in %.1f ms\n",
+                                 restored, (double)bg_pbytes / 1048576.0, bms);
+                }
+            });
+        } else {
+            std::fclose(fp);
+            std::filesystem::remove(path, ec);
+        }
+    }
+
     size_t restored_parked = 0;
-    if (impl_->conv_cache_bytes > 0) {
+    if (!is_v4 && impl_->conv_cache_bytes > 0) {
+        std::lock_guard<std::mutex> lk(impl_->parked_mu);
         for (auto& p : loaded_parked) {
             const size_t pb = p->total_bytes();
             if ((int)impl_->parked.size() < impl_->conv_cache_slots &&
@@ -6079,9 +6424,15 @@ bool NcEngine::load_spill_state(const std::string& path, std::string& err) {
 
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (!opts_.quiet) {
-        std::fprintf(stderr, "[nc] spill-restore: restored %d live tok (%zu ckpts) + %zu parked (%.1f MiB) in %.1f ms\n",
-                     cur_pos_, impl_->checkpoints.size(), restored_parked,
-                     (ec ? 0.0 : (double)fsz) / 1048576.0, ms);
+        if (bg_launched) {
+            std::fprintf(stderr, "[nc] spill-restore: restored %d live tok (%zu ckpts, %.1f MiB) in %.1f ms (+ %u parked loading in bg, %.1f MiB)\n",
+                         cur_pos_, impl_->checkpoints.size(), (double)hdr.live_bytes / 1048576.0, ms,
+                         hdr.n_parked, (double)hdr.parked_bytes / 1048576.0);
+        } else {
+            std::fprintf(stderr, "[nc] spill-restore: restored %d live tok (%zu ckpts) + %zu parked (%.1f MiB) in %.1f ms\n",
+                         cur_pos_, impl_->checkpoints.size(), restored_parked,
+                         (double)fsz / 1048576.0, ms);
+        }
     }
     return true;
 }
@@ -6848,6 +7199,31 @@ bool NcEngine::has_mmproj() const {
     return impl_ && impl_->mmproj.is_loaded();
 }
 
+bool NcEngine::probe_image_file(const std::string& path, int& out_tokens,
+                                std::array<uint8_t, 32>& out_sha256, std::string& err) const {
+    if (!has_mmproj()) { err = "mmproj not loaded (pass --mmproj PATH)"; return false; }
+    return impl_->mmproj.probe_image_file(path, out_tokens, out_sha256, err);
+}
+
+bool NcEngine::probe_image_url(const std::string& url, int& out_tokens,
+                               std::array<uint8_t, 32>& out_sha256, std::string& err) const {
+    if (!has_mmproj()) { err = "mmproj not loaded (pass --mmproj PATH)"; return false; }
+    return impl_->mmproj.probe_image_url(url, out_tokens, out_sha256, err);
+}
+
+void NcEngine::start_mmproj_preload() {
+    if (!has_mmproj() || !nc_env_flag("STRATA_NC_MMPROJ_PRELOAD")) return;
+    if (impl_->mmproj_bg_thr.joinable()) return;
+    Impl* impl_ptr = impl_.get();
+    const bool quiet = opts_.quiet;
+    impl_->mmproj_bg_thr = std::thread([impl_ptr, quiet]() {
+        std::string perr;
+        if (!impl_ptr->mmproj.preload_weights(perr) && !quiet) {
+            std::fprintf(stderr, "[mmproj] background weight preload failed: %s\n", perr.c_str());
+        }
+    });
+}
+
 bool NcEngine::encode_image_file(const std::string& path, std::vector<uint16_t>& out_bf16,
                                  int& out_tokens, std::string& err,
                                  std::array<uint8_t, 32>* out_sha256) const {
@@ -6860,6 +7236,108 @@ bool NcEngine::encode_image_url(const std::string& url, std::vector<uint16_t>& o
                                 std::array<uint8_t, 32>* out_sha256) const {
     if (!has_mmproj()) { err = "mmproj not loaded (pass --mmproj PATH)"; return false; }
     return impl_->mmproj.encode_image_url(url, out_bf16, out_tokens, err, out_sha256);
+}
+
+bool nc_test_spill_v4_codec(std::string& err) {
+    const std::string tmp = "/tmp/nc_unit_test_spill_v4.bin";
+    std::error_code ec;
+    std::filesystem::remove(tmp, ec);
+
+    const std::vector<uint8_t> live_blob = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    const std::vector<uint8_t> park_blob = {100, 101, 102, 103, 104, 105, 106, 107, 108, 109};
+
+    auto write_v4 = [&]() -> bool {
+        FILE* fp = std::fopen(tmp.c_str(), "wb");
+        if (!fp) return false;
+        NcSpillHeaderV4 hdr{};
+        std::memcpy(hdr.magic, "NCSPIL04", 8);
+        hdr.version = 4;
+        hdr.live_pos = 16;
+        hdr.n_parked = 1;
+        NcSpillHashWriter wl{fp};
+        bool ok = wl.write_pod(hdr, false) && wl.write_vec(live_blob);
+        NcSpillHashWriter wp{fp};
+        ok = ok && wp.write_vec(park_blob);
+        if (ok) {
+            hdr.live_bytes = wl.bytes;
+            hdr.live_hash = wl.hash;
+            hdr.parked_bytes = wp.bytes;
+            hdr.parked_hash = wp.hash;
+            ok = (std::fseek(fp, 0, SEEK_SET) == 0) && wl.write_pod(hdr, false) && (std::fflush(fp) == 0);
+        }
+        return (std::fclose(fp) == 0) && ok;
+    };
+
+    auto verify_v4 = [&](bool& live_ok, bool& park_ok) -> bool {
+        live_ok = false;
+        park_ok = false;
+        FILE* fp = std::fopen(tmp.c_str(), "rb");
+        if (!fp) return false;
+        NcSpillHashReader rh{fp};
+        NcSpillHeaderV4 hdr{};
+        if (!rh.read_pod(hdr, false) || std::memcmp(hdr.magic, "NCSPIL04", 8) != 0 || hdr.version != 4) {
+            std::fclose(fp);
+            return false;
+        }
+        NcSpillHashReader rl{fp};
+        std::vector<uint8_t> lb;
+        live_ok = rl.read_vec(lb, 1024) && rl.bytes == hdr.live_bytes && rl.hash == hdr.live_hash && lb == live_blob;
+        if (!live_ok) { std::fclose(fp); return true; }
+        // Async parked read from same FILE* cursor
+        std::thread bg([fp, &hdr, &park_blob, &park_ok]() {
+            NcSpillHashReader rp{fp};
+            std::vector<uint8_t> pb;
+            park_ok = rp.read_vec(pb, 1024) && rp.bytes == hdr.parked_bytes && rp.hash == hdr.parked_hash && pb == park_blob;
+            std::fclose(fp);
+        });
+        bg.join();
+        return true;
+    };
+
+    if (!write_v4()) { err = "write_v4 failed"; return false; }
+    bool lo = false, po = false;
+    if (!verify_v4(lo, po) || !lo || !po) {
+        std::filesystem::remove(tmp, ec);
+        err = "clean NCSPIL04 roundtrip failed";
+        return false;
+    }
+
+    // Corrupt 1 byte inside parked payload -> live section MUST still verify, parked MUST reject.
+    {
+        std::fstream fs(tmp, std::ios::in | std::ios::out | std::ios::binary);
+        fs.seekg(0, std::ios::end);
+        const std::streamoff endp = fs.tellg();
+        fs.seekg(endp - 2);
+        char b = 0;
+        fs.read(&b, 1);
+        b ^= 0x5A;
+        fs.seekp(endp - 2);
+        fs.write(&b, 1);
+    }
+    if (!verify_v4(lo, po) || !lo || po) {
+        std::filesystem::remove(tmp, ec);
+        err = "parked corruption isolation failed (expected live=true, parked=false)";
+        return false;
+    }
+
+    // Corrupt 1 byte inside live payload -> live section MUST reject.
+    {
+        std::fstream fs(tmp, std::ios::in | std::ios::out | std::ios::binary);
+        fs.seekg((std::streamoff)sizeof(NcSpillHeaderV4) + 10);
+        char b = 0;
+        fs.read(&b, 1);
+        b ^= 0x33;
+        fs.seekp((std::streamoff)sizeof(NcSpillHeaderV4) + 10);
+        fs.write(&b, 1);
+    }
+    if (!verify_v4(lo, po) || lo) {
+        std::filesystem::remove(tmp, ec);
+        err = "live corruption detection failed";
+        return false;
+    }
+
+    std::filesystem::remove(tmp, ec);
+    return true;
 }
 
 }  // namespace strata::nemochonk

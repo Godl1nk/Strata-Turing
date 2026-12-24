@@ -724,6 +724,7 @@ inline int run_openai_http_server(NcEngine& eng,
             scfg.host.c_str());
     }
     std::fflush(stderr);
+    eng.start_mmproj_preload();
 
     uint64_t req_counter = 0;
 
@@ -989,12 +990,14 @@ inline int run_openai_http_server(NcEngine& eng,
                 std::vector<uint16_t> bf16;
                 std::vector<int> cache_ids;
                 int tokens = 0;
+                bool encoded = false;
             };
             std::vector<HttpEncImg> enc_imgs(image_urls.size());
             bool img_ok = true;
+            // Probe image dimensions + SHA-256 first so reuse_prefix() runs before ViT encoding.
             for (size_t k = 0; k < image_urls.size(); ++k) {
                 std::array<uint8_t, 32> sha{};
-                if (!eng.encode_image_url(image_urls[k], enc_imgs[k].bf16, enc_imgs[k].tokens, err, &sha)) {
+                if (!eng.probe_image_url(image_urls[k], enc_imgs[k].tokens, sha, err)) {
                     img_ok = false;
                     break;
                 }
@@ -1013,34 +1016,34 @@ inline int run_openai_http_server(NcEngine& eng,
                 if (prompt_ids[(size_t)i] == TekkenTokenizer::ID_INST) inst_positions.push_back(i);
             }
             static const int kImgEndId = TekkenTokenizer::ID_IMG_END;
-            struct HttpOp { bool is_img; const int* ids; const uint16_t* emb; int len; };
+            struct HttpOp { bool is_img; int img_idx; const int* ids; int len; };
             std::vector<HttpOp> ops;
             std::vector<int> expanded_ids;
-            auto push_op = [&](bool is_img, const int* idp, const uint16_t* embp, int len) {
+            auto push_op = [&](bool is_img, int img_idx, const int* idp, int len) {
                 if (len <= 0) return;
-                ops.push_back({is_img, idp, embp, len});
+                ops.push_back({is_img, img_idx, idp, len});
                 expanded_ids.insert(expanded_ids.end(), idp, idp + len);
             };
             if (inst_positions.size() == user_turn_imgs.size() && !inst_positions.empty()) {
                 int cursor = 0;
                 for (size_t u = 0; u < inst_positions.size(); ++u) {
                     const int split = inst_positions[u] + 1;
-                    push_op(false, prompt_ids.data() + cursor, nullptr, split - cursor);
+                    push_op(false, -1, prompt_ids.data() + cursor, split - cursor);
                     for (size_t k : user_turn_imgs[u]) {
-                        push_op(true, enc_imgs[k].cache_ids.data(), enc_imgs[k].bf16.data(), enc_imgs[k].tokens);
-                        push_op(false, &kImgEndId, nullptr, 1);
+                        push_op(true, (int)k, enc_imgs[k].cache_ids.data(), enc_imgs[k].tokens);
+                        push_op(false, -1, &kImgEndId, 1);
                     }
                     cursor = split;
                 }
-                push_op(false, prompt_ids.data() + cursor, nullptr, (int)prompt_ids.size() - cursor);
+                push_op(false, -1, prompt_ids.data() + cursor, (int)prompt_ids.size() - cursor);
             } else {
                 const int inst_split = inst_positions.empty() ? 1 : (inst_positions.back() + 1);
-                push_op(false, prompt_ids.data(), nullptr, inst_split);
+                push_op(false, -1, prompt_ids.data(), inst_split);
                 for (size_t k = 0; k < enc_imgs.size(); ++k) {
-                    push_op(true, enc_imgs[k].cache_ids.data(), enc_imgs[k].bf16.data(), enc_imgs[k].tokens);
-                    push_op(false, &kImgEndId, nullptr, 1);
+                    push_op(true, (int)k, enc_imgs[k].cache_ids.data(), enc_imgs[k].tokens);
+                    push_op(false, -1, &kImgEndId, 1);
                 }
-                push_op(false, prompt_ids.data() + inst_split, nullptr, (int)prompt_ids.size() - inst_split);
+                push_op(false, -1, prompt_ids.data() + inst_split, (int)prompt_ids.size() - inst_split);
             }
             if ((int)expanded_ids.size() >= opts.max_ctx) {
                 send_json_response(cli, 400, "Bad Request",
@@ -1055,6 +1058,35 @@ inline int run_openai_http_server(NcEngine& eng,
             cache_n = eng.reuse_prefix(expanded_ids.data(), (int)expanded_ids.size(), err);
             if (cache_n < 0) {
                 send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
+                nc_close_sock(cli);
+                continue;
+            }
+            // Encode ONLY images whose span extends past `cache_n`.
+            {
+                int scan_base = 0;
+                for (const auto& op : ops) {
+                    if (op.is_img && scan_base + op.len > cache_n) {
+                        auto& ei = enc_imgs[(size_t)op.img_idx];
+                        if (!ei.encoded) {
+                            int enc_toks = 0;
+                            if (!eng.encode_image_url(image_urls[(size_t)op.img_idx], ei.bf16, enc_toks, err)) {
+                                img_ok = false;
+                                break;
+                            }
+                            if (enc_toks != ei.tokens) {
+                                err = "image token count mismatch (probed " + std::to_string(ei.tokens) +
+                                      ", encoded " + std::to_string(enc_toks) + ")";
+                                img_ok = false;
+                                break;
+                            }
+                            ei.encoded = true;
+                        }
+                    }
+                    scan_base += op.len;
+                }
+            }
+            if (!img_ok) {
+                send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
                 nc_close_sock(cli);
                 continue;
             }
@@ -1074,7 +1106,7 @@ inline int run_openai_http_server(NcEngine& eng,
                     const bool is_last = (abs_pos + seg == (int)expanded_ids.size());
                     if (op.is_img) {
                         img_ok = eng.forward_embeddings_bf16(
-                            op.emb + (size_t)op_off * (size_t)eng.config().dim, seg,
+                            enc_imgs[(size_t)op.img_idx].bf16.data() + (size_t)op_off * (size_t)eng.config().dim, seg,
                             false, nullptr, is_last ? &next_id : nullptr, err, op.ids + op_off);
                     } else if (is_last) {
                         img_ok = eng.forward_and_sample(op.ids + op_off, seg,

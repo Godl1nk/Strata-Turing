@@ -3922,6 +3922,28 @@ static bool test_bf16_to_f16_nan_and_http_cors() {
     return ok;
 }
 
+static bool test_mmproj_token_probe_and_spill_v4() {
+    bool ok = true;
+    // Verify Pixtral/NemoChonk deterministic image token count formula (patch=14, merge=2, image_size=1540):
+    // 100x100 -> unit=28 -> dst=112x112 -> mh=4, mw=4 -> M=16, with img_break=16+3=19
+    ok &= (NcMmprojEncoder::compute_image_tokens_for_cfg(100, 100, 14, 2, 1540, false) == 16);
+    ok &= (NcMmprojEncoder::compute_image_tokens_for_cfg(100, 100, 14, 2, 1540, true) == 19);
+    // 1920x1080 -> ratio=1920/1540=1.24675 -> dst_w=1540 (mw=55), dst_h=868 (mh=31) -> M=1705, with img_break=1735
+    ok &= (NcMmprojEncoder::compute_image_tokens_for_cfg(1920, 1080, 14, 2, 1540, false) == 55 * 31);
+    ok &= (NcMmprojEncoder::compute_image_tokens_for_cfg(1920, 1080, 14, 2, 1540, true) == 55 * 31 + 30);
+    // Edge: zero/negative dims must return 0
+    ok &= (NcMmprojEncoder::compute_image_tokens_for_cfg(0, 100, 14, 2, 1540, true) == 0);
+    ok &= (NcMmprojEncoder::compute_image_tokens_for_cfg(100, -5, 14, 2, 1540, true) == 0);
+
+    std::string serr;
+    const bool v4_ok = nc_test_spill_v4_codec(serr);
+    ok &= v4_ok;
+    std::printf("[%s] mmproj token probe formula + NCSPIL04 async/split-checksum codec: %s%s\n",
+                ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "FAIL",
+                v4_ok ? "" : (" (" + serr + ")").c_str());
+    return ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -3974,6 +3996,7 @@ int main() {
     ok &= test_dsa_topk_fast_and_tc64_parity();
     ok &= test_smart_checkpoint_eviction_and_collection();
     ok &= test_bf16_to_f16_nan_and_http_cors();
+    ok &= test_mmproj_token_probe_and_spill_v4();
     ok &= test_peer_direct_signal_mxfp4();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;

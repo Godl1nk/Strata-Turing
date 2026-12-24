@@ -380,12 +380,20 @@ public:
                                  const int* cache_ids = nullptr);
 
     bool has_mmproj() const;
+    bool probe_image_file(const std::string& path, int& out_tokens,
+                          std::array<uint8_t, 32>& out_sha256, std::string& err) const;
+    bool probe_image_url(const std::string& url, int& out_tokens,
+                         std::array<uint8_t, 32>& out_sha256, std::string& err) const;
     bool encode_image_file(const std::string& path, std::vector<uint16_t>& out_bf16,
                            int& out_tokens, std::string& err,
                            std::array<uint8_t, 32>* out_sha256 = nullptr) const;
     bool encode_image_url(const std::string& url, std::vector<uint16_t>& out_bf16,
                           int& out_tokens, std::string& err,
                           std::array<uint8_t, 32>* out_sha256 = nullptr) const;
+    // Opt-in STRATA_NC_MMPROJ_PRELOAD=1: preload mmproj weights on a background thread after READY.
+    void start_mmproj_preload();
+    // Wait for any background parked-chat spill restore thread to finish (idempotent).
+    void wait_spill_restore();
 
     // Optional MTP draft + target verification step (when load_mtp=true).
     // Given the last accepted token id and the trunk's final normalized hidden state (saved internally),
@@ -687,6 +695,9 @@ inline void nc_assign_vram_peer_slots(const std::vector<int>& ordered,
         }
     }
 }
+
+// Self-test NCSPIL04 live/parked split-checksum codec & corruption isolation (used by nc_unit_test).
+bool nc_test_spill_v4_codec(std::string& err);
 
 // Decode a `--serve` `image=` path value (`%20` -> space, `%25` -> `%`, single-pass inverse of encode_path).
 inline std::string nc_decode_serve_path(const std::string& in) {
