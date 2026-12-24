@@ -38,6 +38,7 @@
     "--pcie-frac", "0"
   ],
   "env": {
+    "STRATA_GPU_FLIP": "1",
     "STRATA_UNBUFFERED_LOAD": "1",
     "STRATA_IO_URING": "1",
     "STRATA_PLE_CACHE_OPT": "1",

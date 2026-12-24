@@ -1795,3 +1795,18 @@ Tested 4 code patches + 1 existing upstream flag (`STRATA_PEER_HEAD_SPLIT=1`) on
   - **Note on §3.6:** `ev_router` grows `+354 ms` from 4K→104K (`+3.5 ms/1K ctx`) inside the 12 DSA layers (`scores` + `topk`); deferring until sub-stage split confirms `topk` share.
 - **Validation:** `nc_unit_test` ALL PASS (incl. new `mmproj token probe formula + NCSPIL04 async/split-checksum codec: OK`), `check_no_ggml.py --sources` CLEAN (`0` problems), `check_no_mmq.py` CLEAN (`367` device functions). Not run: HIP, SYCL, Metal builds.
 
+## 2026-12-24 — `STRATA_GPU_FLIP=1`: Random First Card per Server Start (opt-in, DEPLOYED to the 3 rig Runner configs)
+
+- **What it is:** the server (`terminal/serve/server.py`, `gpu_flip`) draws once per start whether the two like cards are shown to the engine as `0,1` or `1,0`. No engine code changed; `--peer-device 1`, `--layer-split 21` and the reserves follow the roles. Off when unset.
+- **Setup:** 2× RTX 2080 Ti 22 GB (`sm_75`, NVLink), Xeon E5-2696 v3, the live `v0.2.41` binaries and Runner flags from a separate copy of the server, adaptation frozen, no pictures, suffix cache or spill. One start per order with the draw forced, 2 greedy requests of 400 tokens each.
+
+| Model | GPU 0 / GPU 1 mean use, order `0,1` | order `1,0` | Seconds per 400 tokens, `0,1` | `1,0` |
+| --- | --- | --- | --- | --- |
+| Qwen3.8-Flash Q8_0 (`--peer-device 1`) | 97% / 8% | 9% / 97% | 13.5, 13.0 | 13.6, 12.3 |
+| Qwen4-35B Q8_0 (`--layer-split 21`) | 34% / 46% | 45% / 36% | 3.0, 2.6 | 3.0, 2.6 |
+| NemoChonk-Nano-95B (`--peer-device 1 --peer-direct 1`) | 73% / 22% | 22% / 76% | 4.4, 4.3 | 4.4, 4.4 |
+
+- **Memory use mirrors exactly** (Qwen3.8 `21,634 / 21,892` → `21,892 / 21,634` MiB; Qwen4 `21,046 / 21,240` → `21,240 / 21,046`; NemoChonk `21,622 / 21,660` → `21,660 / 21,622`).
+- **Text, order `0,1` vs `1,0`:** Qwen4 identical on both requests. Qwen3.8 identical on the first; on the second the `0,1` start left its own first reply while `1,0` did not. NemoChonk differs, also between two requests of one start.
+- **Side effect of the test:** NemoChonk updates its `--expert-profile` file at every unload, so the live profile took in three short test sessions. Pass `--expert-profile` a copy in later tests.
+- **Not run:** a load through `llama-swap`, long prompts, pictures, HIP, SYCL and Metal (the flag is CUDA only).
