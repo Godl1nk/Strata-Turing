@@ -45,6 +45,7 @@ import os
 import platform
 import stat
 import queue
+import random
 import re
 import select
 import signal
@@ -5300,6 +5301,54 @@ def ordered_gpus(cfg: dict, scores=None, vrams=None, archs=None) -> list[int]:
         print(f"[strata] layer split: card order {','.join(map(str, out))} (the faster card last; "
               f'"gpu_order": "as_given" keeps {",".join(map(str, gl))}, #1352)', flush=True)
     return out
+
+
+GPU_FLIP_ENV = "STRATA_GPU_FLIP"
+
+
+def gpu_flip(cfg: dict, scores=None, vrams=None, pick=random.choice) -> tuple[dict, str | None]:
+    """STRATA_GPU_FLIP=1 (the config's "env", then the environment; off by default): which of two like NVIDIA cards the engine counts as its first one is
+    drawn at random, once per server start, so the heavier role does not always land on the same card.  Only the order the cards are shown in changes:
+    the engine's options (--peer-device 1, the layer split, the reserves) name its own numbers and follow the roles.  Every reload inside this server
+    keeps the order.  Returns the settings to start with (never written to the file) and the line to print; the cfg itself when nothing is drawn.
+    A choice of cards the person made by role, and two cards that differ, stay as they are.  scores/vrams/pick: tests."""
+    env = cfg.get("env") or {}
+    if str(env.get(GPU_FLIP_ENV, os.environ.get(GPU_FLIP_ENV)) or "0").strip() in ("", "0"):
+        return cfg, None
+    cards = gpu_list(cfg)
+    why = None
+    if cfg.get("backend") not in (None, "cuda"):
+        why = "it is for NVIDIA cards"
+    elif cfg.get("replicas") or cfg.get("split_serve"):
+        why = "replicas and split serving name the card of each engine"
+    elif gpu_roles_active(cfg):
+        why = "the card roles name the Main card"
+    elif "--gpu" in (cfg.get("args") or []):
+        why = "--gpu in the engine options names the order"
+    elif "CUDA_VISIBLE_DEVICES" in env or (not cards and "CUDA_VISIBLE_DEVICES" in os.environ):
+        why = "CUDA_VISIBLE_DEVICES names the order"
+    elif (cfg.get("vision") or {}).get("cuda_device") is not None:
+        why = "the picture reader has a card of its own"
+    elif len(cards) != 1:                                    # one named card: nothing to ask the driver
+        sc = scores if scores is not None else gpu_speed_scores(cards)
+        cards = cards or sorted(sc or {})                    # no "gpu" in the config: every card, as the engine sees them
+        if len(cards) == 2:
+            vr = vrams if vrams is not None else gpu_vram_mib(cards)
+            if not sc or not vr or any(i not in sc or i not in vr for i in cards):
+                why = "the driver does not say whether the two cards are alike"
+            elif any(max(v[i] for i in cards) >= 1.05 * min(v[i] for i in cards) for v in (sc, vr)):      # ordered_gpus' 5% rule
+                why = "the two cards differ in speed or memory"
+    if why is None and len(cards) != 2:
+        why = f"it needs two cards, not {len(cards)}"
+    if why is not None:
+        return cfg, f"[strata] {GPU_FLIP_ENV}: the card order stays as it is ({why})"
+    order = pick([cards, cards[::-1]])
+    if gpu_list(cfg):
+        out = {**cfg, "gpu": order, "gpu_order": "as_given"}
+    else:                                                    # keep "gpu" out: naming two cards there means a layer split
+        out = {**cfg, "env": {**env, "CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": ",".join(map(str, order))}}
+    return out, (f"[strata] {GPU_FLIP_ENV}: card order {order[0]},{order[1]} for this start "
+                 f"({'swapped' if order != cards else 'not swapped'}; the engine calls GPU {order[0]} its GPU 0)")
 
 
 def probe_hip_devices(exe: str, env: dict | None = None) -> list[dict] | None:
@@ -12488,6 +12537,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if not cfg:
             ap.error("--engine strata needs --config")
         cfg = vision_policy(apply_vision_defaults(with_component_engine(qwen4_kind.amd_main_cpu_reader(cfg))))          # (#5266: Read pictures off = no --vision and no reader, whatever the args say; AMD main route: the CPU reader, qwen4_kind.amd_main_cpu_reader)
+        cfg, flip_line = gpu_flip(cfg)                  # STRATA_GPU_FLIP=1: drawn once here, before anything reads the card order
+        if flip_line:
+            print(flip_line, flush=True)
         vision = None
         # The engine's own environment. It carries the offline policy too: an engine that fetched a
         # missing shard or a plugin would break the promise the flag makes.
