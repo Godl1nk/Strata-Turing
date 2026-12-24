@@ -1810,3 +1810,28 @@ Tested 4 code patches + 1 existing upstream flag (`STRATA_PEER_HEAD_SPLIT=1`) on
 - **Text, order `0,1` vs `1,0`:** Qwen4 identical on both requests. Qwen3.8 identical on the first; on the second the `0,1` start left its own first reply while `1,0` did not. NemoChonk differs, also between two requests of one start.
 - **Side effect of the test:** NemoChonk updates its `--expert-profile` file at every unload, so the live profile took in three short test sessions. Pass `--expert-profile` a copy in later tests.
 - **Not run:** a load through `llama-swap`, long prompts, pictures, HIP, SYCL and Metal (the flag is CUDA only).
+
+## 2026-12-24 — NemoChonk `STRATA_NC_DSA_TILE64=1`: No Read-Speed Drop Past Half of `--ctx` (opt-in, DEPLOYED to the rig NemoChonk Runner config)
+
+- **Problem:** the DSA indexer scores prompt tokens in groups that share one buffer of `32 × --ctx` scores. Past `--ctx / 2` tokens only 32–63 rows fit, the group is rounded down from 64 to 32, and the Top-K runs 32 blocks on a 68-SM card. In live use at `--ctx 524288`, reads of 2,000+ tokens fell from `1,086 tok/s` (206K–257K) to `762 tok/s` (264K–298K).
+- **Change (`nc_engine.cu`, `nc_unit_test.cpp`):** with the switch the buffer holds 64 rows, so the group stays at 64 or more up to `--ctx`. Off when unset. The GDP WY scratch keeps its old size either way. Cost: `128 B` per context token (`64 MiB` at 512K), `11,281 → 11,252` experts in VRAM.
+- **Setup:** 2× RTX 2080 Ti 22 GB (`sm_75`, NVLink), Xeon E5-2696 v3, CUDA 13.5, base = fork `fd3e8260b`, live Runner flags (`UD-Q8_K_XL`, `--ctx 524288 --chunk 2048 --kv q8_0 --elastic 1`), `--promote 0`, no pictures or conversation cache, a copy of the expert profile. Every start restores the same saved 230K-token state and reads the same text on. Greedy.
+- **Unit test (270,336 positions):** one 64-token group picks the same positions in the same order as two 32-token groups; `6.88 → 3.77 ms` (`1.82×`).
+
+| Test | base 1 / cand 1 / cand 2 / base 2, fixed `T=1` | new build, switch off | base 1 / cand 1 / cand 2 / base 2, `MTP-3 + Lookup-3` |
+| --- | --- | --- | --- |
+| Read 230K–246K, tok/s | 1,000 / 1,131 / 1,126 / 1,099 | 1,127 | 1,097 / 1,015 / 1,126 / 1,106 |
+| Read 246K–262K, tok/s | 1,103 / 1,127 / 1,125 / 1,093 | 1,087 | 1,105 / 1,042 / 1,115 / 1,081 |
+| **Read 262K–278K, tok/s** | **817 / 1,040 / 1,038 / 801** | 803 | **807 / 962 / 1,042 / 809** |
+| 700-token turn at 279K–281K, mean of 3, ms | 961 / 761 / 757 / 968 | 963 | 971 / 788 / 760 / 969 |
+| Write at 278K, 128 tokens, tok/s | 63.3 / 63.2 / 63.8 / 63.3 | 63.4 | 62.8 / 37.2 / 65.1 / 64.8 |
+| Short prompt write, 256 tokens, tok/s | 73.6 / 73.0 / 60.4 / 73.0 | 73.2 | 91.9 / 90.9 / 91.0 / 95.9 |
+| 16K read, tok/s | 1,534 / 1,538 / 1,252 / 1,530 | 1,525 | 1,526 / 1,524 / 1,527 / 1,526 |
+| 16K write, 128 tokens, tok/s | 70.6 / 70.6 / 63.9 / 70.8 | 70.5 | 92.1 / 85.0 / 87.5 / 89.9 |
+
+- **Slow spells, cause not found:** three starts ran slow for part of the run: base 1 at its first request (`43.0 tok/s` write), cand 2 at its last two, cand 1 with drafts at its first five. They hit both builds; the two at the start also restored the saved state in `4.6 s` instead of `2.0 s`. Repeating the short and 16K tests (cand 3 / base 3 / cand 4 / base 4, twice per start) gave the same speed for both: short write `73.9–74.2` new vs `73.7–74.2` old, 16K read `1,557–1,562` vs `1,549–1,562`, 16K write `70.4–70.8` vs `70.5–70.9 tok/s`.
+- **Text:** all runs agree on every token of the 230K–278K tests and the first two 700-token turns. Later requests differ between runs, also base 1 vs base 2.
+- **Validation:** `nc_unit_test` ALL PASS, `check_no_ggml.py --sources` 0 problems, `check_no_mmq.py` CLEAN (`367` device functions). The Qwen builds do not contain these files.
+- **Log line added after the A/B:** a prompt of 1,024+ tokens with nothing saved to compare against prints `[nc] prefix-miss: prompt=... reused=0 | no saved chat to compare with`, so a lost saved chat and a changed prompt look different in the log. No effect on the math; unit tests and cleanroom check repeated on the rebuilt engine.
+- **Live server check (deployed engine and flags, temporary profile and spill folder):** text and picture question answered; a 4,232-token chat printed the new line once, kept `4,230 / 4,249` tokens on the next turn and `4,247 / 4,259` after a stop and start; changing the system prompt printed `closest=live len=4263 first_diff=8`.
+- **Not run:** a load through `llama-swap`, a context above 281K, HIP, SYCL and Metal builds.
