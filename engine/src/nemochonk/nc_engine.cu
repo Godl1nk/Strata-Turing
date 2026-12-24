@@ -1502,6 +1502,7 @@ struct NcEngine::Impl {
     bool draft_lm_q4 = false;
     bool mtp_eprof_opt = false;
     bool graph_ext = false;
+    bool dsa_tile64 = false;
     bool sm75_fp16_dense = false;
     int  dense_q8_mode = 0;
     bool will_load_mtp = false;
@@ -4258,6 +4259,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     impl_->draft_lm_q4     = nc_env_flag("STRATA_NC_DRAFT_LM_Q4");
     impl_->mtp_eprof_opt   = nc_env_flag("STRATA_NC_MTP_EPROF");
     impl_->graph_ext       = nc_env_flag("STRATA_NC_GRAPH_EXT");
+    impl_->dsa_tile64      = nc_env_flag("STRATA_NC_DSA_TILE64");
     impl_->sm75_fp16_dense = nc_env_flag("STRATA_NC_SM75_FP16_DENSE");
     {
         const char* dq = std::getenv("STRATA_NC_DENSE_Q8");
@@ -4290,12 +4292,12 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         impl_->conv_cache_min_tokens = std::max(16, opts_.conv_cache_min_tokens);
     }
     if (!opts.quiet && (impl_->sm75_tc || impl_->gpu_spec_sample || impl_->peer_p2p_opt ||
-                        impl_->draft_lm_q4 || impl_->mtp_eprof_opt || impl_->graph_ext ||
+                        impl_->draft_lm_q4 || impl_->mtp_eprof_opt || impl_->graph_ext || impl_->dsa_tile64 ||
                         impl_->sm75_fp16_dense || impl_->dense_q8_mode > 0 ||
                         impl_->peer_cold_max > 0 || impl_->prefill_cpu_threads > 0 || impl_->prefill_prof)) {
-        std::fprintf(stderr, "[nc] Opt-in perf flags: sm75_tc=%d gpu_spec=%d peer_p2p=%d draft_lm_q4=%d mtp_eprof=%d graph_ext=%d sm75_fp16_dense=%d dense_q8=%d peer_cold=%d(min=%d) pf_thr=%d pf_prof=%d\n",
+        std::fprintf(stderr, "[nc] Opt-in perf flags: sm75_tc=%d gpu_spec=%d peer_p2p=%d draft_lm_q4=%d mtp_eprof=%d graph_ext=%d dsa_tile64=%d sm75_fp16_dense=%d dense_q8=%d peer_cold=%d(min=%d) pf_thr=%d pf_prof=%d\n",
                      (int)impl_->sm75_tc, (int)impl_->gpu_spec_sample, (int)impl_->peer_p2p_opt,
-                     (int)impl_->draft_lm_q4, (int)impl_->mtp_eprof_opt, (int)impl_->graph_ext,
+                     (int)impl_->draft_lm_q4, (int)impl_->mtp_eprof_opt, (int)impl_->graph_ext, (int)impl_->dsa_tile64,
                      (int)impl_->sm75_fp16_dense, impl_->dense_q8_mode,
                      impl_->peer_cold_max, impl_->peer_cold_min_tok, impl_->prefill_cpu_threads, (int)impl_->prefill_prof);
     }
@@ -4620,7 +4622,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!(g.d_idx_k         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.dsa_head_dim, err))) return false;
         if (!(g.d_idx_kn        = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.dsa_head_dim, err))) return false;
         if (!(g.d_idx_w         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.dsa_n_heads, err))) return false;
-        const size_t idx_tile_rows = (size_t)std::min(Tmax, GpuCtx::IDX_TILE);
+        // 32 full-context rows halve the indexer group (64 -> 32 tokens, one Top-K block each) past max_ctx / 2.
+        // STRATA_NC_DSA_TILE64=1 keeps it at 64 or more up to max_ctx for 128 B more VRAM per context token.
+        const size_t idx_tile_rows = (size_t)std::min(Tmax, (impl_->dsa_tile64 ? 2 : 1) * GpuCtx::IDX_TILE);
         const size_t max_ctx_aligned4 = (size_t)((opts.max_ctx + 3) & ~3);
         g.idx_scores_elems = idx_tile_rows * max_ctx_aligned4;
         if (!(g.d_idx_scores       = g.dev_alloc<float>(g.idx_scores_elems, err))) return false;
@@ -4949,7 +4953,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (cfg_.num_gdp_layers > 0 && cfg_.gdp_qk_head_dim == 128 && cfg_.gdp_v_head_dim == 64 && cfg_.gdp_num_householder == 3) {
             const size_t wy_min = nc_gdp_wy_workspace_bytes(32, cfg_.gdp_n_v_heads);
             const size_t wy_compact = nc_gdp_wy_workspace_bytes(64, cfg_.gdp_n_v_heads);
-            const size_t idx_bytes = g.idx_scores_elems * sizeof(float);
+            // Capped at 32 rows so STRATA_NC_DSA_TILE64 cannot change the WY sub-batch length (or rounding).
+            const size_t idx_bytes = std::min(g.idx_scores_elems, (size_t)GpuCtx::IDX_TILE * (size_t)((opts.max_ctx + 3) & ~3)) * sizeof(float);
             if (g.d_fp8_deq != nullptr && g.fp8_deq_elems * sizeof(__nv_bfloat16) >= wy_min) {
                 g.d_gdp_wy = g.d_fp8_deq;
                 g.gdp_wy_bytes = g.fp8_deq_elems * sizeof(__nv_bfloat16);
@@ -5613,6 +5618,9 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
     // Log first differing token position when a non-trivial prompt reuses little or nothing
     // (positions only, never text). Pinpoints client-side prefix mutations immediately.
     const int best_reused = std::max(best_live_pos, best_parked_pos);
+    if (!opts_.quiet && prompt_len >= 1024 && cur_pos_ == 0 && impl_->parked.empty()) {
+        std::fprintf(stderr, "[nc] prefix-miss: prompt=%d reused=0 | no saved chat to compare with\n", prompt_len);
+    }
     if (!opts_.quiet && prompt_len >= 64 && (cur_pos_ > 0 || !impl_->parked.empty()) &&
         (best_reused == 0 || (best_reused * 4 < prompt_len && prompt_len >= 1024))) {
         auto lcp_of = [&](const std::vector<int>& ref) -> int {

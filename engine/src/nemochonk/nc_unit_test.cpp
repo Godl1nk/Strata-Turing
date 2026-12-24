@@ -3772,6 +3772,61 @@ static bool test_dsa_topk_fast_and_tc64_parity() {
     return ok;
 }
 
+// STRATA_NC_DSA_TILE64: one 64-token indexer group must pick the same positions in the same order as two 32-token groups.
+static bool test_dsa_tile64_vs_tile32() {
+    const int T = 64, kv_len = 270336, H = 4, D = 128, K = 2048, reps = 5;
+    const int pos_start = kv_len - T;
+    const bool use_tc = nc_device_sm_version(0) >= 70;
+    std::mt19937 rng(6432);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<uint16_t> hq((size_t)T * H * D), hw((size_t)T * H), hk((size_t)kv_len * D);
+    for (auto& v : hq) v = f32_to_bf16(dist(rng));
+    for (auto& v : hw) v = f32_to_bf16(std::abs(dist(rng)) + 0.1f);
+    for (auto& v : hk) v = f32_to_bf16(dist(rng));
+
+    __nv_bfloat16 *dq = nullptr, *dw = nullptr, *dk = nullptr;
+    float* d_sc = nullptr;
+    int32_t* d_top[2] = {nullptr, nullptr};
+    cudaMalloc(&dq, hq.size() * 2); cudaMalloc(&dw, hw.size() * 2); cudaMalloc(&dk, hk.size() * 2);
+    cudaMalloc(&d_sc, (size_t)T * kv_len * sizeof(float));
+    for (auto& p : d_top) cudaMalloc(&p, (size_t)T * K * sizeof(int32_t));
+    cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dw, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dk, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice);
+
+    // Same group loop and row stride as run_dsa_mixer
+    auto run = [&](int tile, int32_t* out) {
+        for (int t0 = 0; t0 < T; t0 += tile) {
+            nc_dsa_indexer_topk(dq + (size_t)t0 * H * D, dw + (size_t)t0 * H, dk, d_sc, out + (size_t)t0 * K,
+                                pos_start + t0, tile, H, D, K, nullptr, nullptr, use_tc, false,
+                                (pos_start + t0 + tile + 3) & ~3);
+        }
+    };
+    float ms[2] = {0.0f, 0.0f};
+    for (int m = 0; m < 2; ++m) {
+        const int tile = m ? 64 : 32;
+        cudaEvent_t e0, e1;
+        cudaEventCreate(&e0); cudaEventCreate(&e1);
+        run(tile, d_top[m]);
+        cudaEventRecord(e0);
+        for (int i = 0; i < reps; ++i) run(tile, d_top[m]);
+        cudaEventRecord(e1);
+        cudaEventSynchronize(e1);
+        cudaEventElapsedTime(&ms[m], e0, e1);
+        cudaEventDestroy(e0); cudaEventDestroy(e1);
+    }
+    std::vector<int32_t> h32((size_t)T * K, -2), h64((size_t)T * K, -3);
+    cudaMemcpy(h32.data(), d_top[0], h32.size() * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(h64.data(), d_top[1], h64.size() * 4, cudaMemcpyDeviceToHost);
+    cudaFree(dq); cudaFree(dw); cudaFree(dk); cudaFree(d_sc); cudaFree(d_top[0]); cudaFree(d_top[1]);
+
+    const bool ok = h32 == h64 && cudaGetLastError() == cudaSuccess;
+    std::printf("[%s] DSA indexer group 64 vs 2x32 (%d positions): %s | 2x32=%.2fms 64=%.2fms (%.2fx)\n",
+                ok ? "PASS/CHECK" : "FAIL", kv_len, ok ? "identical" : "DIFFERENT",
+                ms[0] / reps, ms[1] / reps, ms[0] / (ms[1] + 1e-6f));
+    return ok;
+}
+
 static bool test_smart_checkpoint_eviction_and_collection() {
     bool ok = true;
     struct MockCp {
@@ -3994,6 +4049,7 @@ int main() {
     ok &= test_bf16_to_q8_0_and_f16_dense_parity();
     ok &= test_wave3_cpu_blocked_and_wmma32_parity();
     ok &= test_dsa_topk_fast_and_tc64_parity();
+    ok &= test_dsa_tile64_vs_tile32();
     ok &= test_smart_checkpoint_eviction_and_collection();
     ok &= test_bf16_to_f16_nan_and_http_cors();
     ok &= test_mmproj_token_probe_and_spill_v4();
