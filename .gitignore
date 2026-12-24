@@ -129,6 +129,7 @@ node_modules/
 _tmp_audit/
 
 # Fork privacy, local runner configs, keys, backups and model files
+/HOW_TO_TEST.md
 .env
 .env.*
 *.pem

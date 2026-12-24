@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Version 0.2.37, engine 0.1.89. Shipped public model families include
+Version 0.2.41, engine 0.1.93. Shipped public model families include
 NemoChonk-Nano-95B-A7B, Qwen4-35B-A3B, Qwen3.8-Flash-Next, Tencent Hy4-Flash,
 Qwen3.6-35B-A3B / Ornith-1.5, Inkling 2 Mini, and Ling-3.2-Air across NVIDIA
 (Pascal through Blackwell + DGX Spark), AMD (RDNA2/3/3.5/4 on Windows and Linux),
@@ -18,7 +18,7 @@ Strata has three parts:
 
 - **The app** (`app/desktop`, the Tauri shell; `app/host`, the Node host and the web UI). It is for people who do
   not want a terminal. One installer per system ([latest release](https://github.com/Niko1221/Strata/releases/latest)):
-  `Strata-0.2.37-windows-x64-setup.exe`, `Strata-0.2.37-linux-x86_64.AppImage`, `Strata-0.2.37-macos-arm64.dmg`.
+  `Strata-0.2.41-windows-x64-setup.exe`, `Strata-0.2.41-linux-x86_64.AppImage`, `Strata-0.2.41-macos-arm64.dmg`.
   The Windows and Linux installers carry no engine: the app downloads the engine for the graphics card on first
   start, or installs a file the user already has. The Mac dmg keeps its small Metal engine inside.
 - **The Terminal** (`strata.py`, `strata_cli/`, `strata_control/`): the `strata` command. It sets up a model, serves
@@ -133,3 +133,93 @@ below without exception:
 - **Enforce 100% cleanroom and clean git hygiene.** Zero `ggml`, `llama.cpp`, `MMQ`, copied codebooks, or `MITNC-1.0`
   code (verify with `python tools/check_no_ggml.py --sources` and `python tools/check_no_mmq.py <binary>`). Never edit
   unrelated engines, and never force-push or rewrite PR history after review begins.
+
+---
+
+## Strata-Turing Fork Rules (Dual RTX 2080 Ti `sm_75` / Xeon E5 Rig)
+
+Keep all fork-specific instructions in this section so future upstream merges into `AGENTS.md` stay conflict-free. Every
+coding agent working in this fork must follow these rules in addition to the upstream rules above. If a local gitignored
+`HOW_TO_TEST.md` exists in the repo root, read it first for rig connection details, paths, build commands, and live test
+harnesses.
+
+### 1. Git Remotes, Commits & Repo Hygiene
+
+- **Remotes:** `origin` is upstream (`Niko1221/Strata`, read-only — **never push to `origin`**). `fork` is this fork
+  (`Godl1nk/Strata-Turing`) — push **only** to `fork main`. Never force-push or rewrite pushed history.
+- **Commit format:** use area prefixes (`[Engine]`, `[Docs]`, `[Other]`, etc.) and split engine code from doc/profile
+  updates when practical.
+- **Do not commit scratch/review files or secrets:** check `git status -s` before staging. Never commit untracked local
+  review/idea notes (`*_review.md`, `kernel_ideas*.md`, `review_round*.md`, `NEW-IDEA.md`, `analysed_*.md`,
+  `code_improvements.md`), temporary tarballs, or real IPs, SSH keys, hostnames, credentials, or private local paths.
+- **Clean up after tests:** remove temporary baseline binary backups, `/tmp/strata-*` test directories, and stale
+  `/dev/shm` scratch files when done.
+
+### 2. Updating Upstream (`origin/main`)
+
+1. Fetch and inspect before merging: `git fetch origin`, check `git log HEAD..origin/main --oneline`, and read release
+   notes / touched files. Use `git merge origin/main` (do not rebase pushed fork history).
+2. **Audit conflicts AND duplicates:** check every conflicted file and every fork-added feature (`STRATA_*` switches,
+   Turing `sm_75` FP16-TC / GEMV / attention kernels, `STRATA_L3_PF*`, `STRATA_ADAPT_SHIFT`, `rolling_suffix.hpp`,
+   vision/video GPU streaming, `/dev/shm` shutdown spill, NemoChonk `sm_75` optimizations) against upstream commits.
+   - Remove duplicate, dead, or superseded fork code when upstream lands an equivalent or better path.
+   - Strip dead/compiled-out env flags from [profiles/strata-qwen.json](profiles/strata-qwen.json) and live rig Runner
+     configs (verify `#ifdef` / build-flag guards in source — e.g. `STRATA_GR_FAST_BUILD`).
+   - Keep upstream `README.md` / `AGENTS.md` sections intact; confine fork notes to dedicated fork blocks.
+3. Rebuild all 3 `sm_75` targets, pass cleanroom + unit/parity tests, and run live hardware parity/smoke checks before
+   pushing to `fork main`.
+
+### 3. Live Rig & Hardware Safety
+
+- **Never disturb an active GPU workload:** always inspect `nvidia-smi` (`memory.used`, `utilization.gpu`) before any
+  GPU test or build-and-run. If a model is loaded (`> 500 MiB` VRAM used), stop and wait or ask the user.
+- **Never mutate production profiles or spill state during benchmarks:** strip `--expert-profile-save` and
+  `--expert-profile-save-every` in benchmark harnesses, and point spill/suffix paths to isolated `/tmp/...` paths
+  deleted after the run.
+- **Do not change OS/driver/BIOS settings** (e.g., GPU P2 clocks, kernel params, `perf_event_paranoid`) without explicit
+  user approval; report measurements/diagnostics only.
+- **Back up baseline binaries before overwriting** (e.g., copy `build/strata`, `build-q4lite/strata`,
+  `build-nemochonk/strata-nemochonk` to `/tmp/strata-base-bins/` before rebuilding, then delete on completion) so
+  baseline vs candidate parity and ABBA benchmarks run same-day on identical hardware.
+
+### 4. Code Improvements, Benchmarking & Parity Gates
+
+- **Verify before coding:** read the exact active code path, preprocessor guards, and live rig Runner configs before
+  implementing suggestions from reviews or external forks. Reject already-implemented, dead, or incompatible ideas
+  upfront.
+- **Preserve quality and precision:** never degrade KV/weight quantization, skip routing tails, or weaken sampling
+  exactness unless the user explicitly asks.
+- **Opt-in by default for Qwen changes:** gate new Qwen engine features behind `STRATA_*` env flags so upstream
+  behavior stays unchanged when unset. Whenever adding a declaration in shared kernel headers, update stubs for other
+  backends (e.g., `engine/metal/src/engine/stubs.cpp`).
+- **Build and verify all 3 `sm_75` targets touched by a change:**
+  1. `build-nemochonk`: `strata-nemochonk`, `nc_unit_test`
+  2. `build` (Qwen3.8-Flash): `strata`, `suffix_drafter_test`, `gr_parity`, `native_multi_parity` (plus
+     `nv_defaults_test` / `adapt_shift_test` when touched)
+  3. `build-q4lite` (Qwen4-35B): `strata`
+- **Mandatory cleanroom checks before committing:**
+  - `python tools/check_no_ggml.py --sources` → `0 problem(s)`
+  - `python tools/check_no_mmq.py <binary>` → `CLEAN` on every rebuilt binary.
+- **Rigorous live ABBA & parity testing:**
+  - Run interleaved **ABBA** (`BASE_1 → CAND_1 → CAND_2 → BASE_2`), reporting all arms, both **prefill and decode**,
+    and run-to-run variance. Never cherry-pick a single peak run.
+  - **Qwen kernel / pool / prefetch A/B:** freeze confounding variables (`--adapt-every 0`, `STRATA_SUFFIX_CACHE=0`,
+    `STRATA_ADAPT_PREFILL=0`, `STRATA_ADAPT_BETWEEN_REQUESTS=0`, no `--expert-profile-save`), check **256-token greedy
+    parity** (`BASE == CAND`), and inspect `CPU ms/w` and `acc` alongside tok/s (note that `DraftPolicy` can shift
+    window size `T` when latency crosses a threshold, and `NativeArithmetic::Default` is not window-size invariant).
+  - **NemoChonk kernel A/B:** run with `--promote 0` on both fixed `T=1` (`--mtp-depth 0 --lookup 0`, zero speculation
+    variance) and production `MTP-3 + Lookup-3` across short, 16K, and 64K+ contexts; verify kernel-level exactness in
+    `nc_unit_test` (note GPU MoE W2 `atomicAdd` can introduce 1-ULP tie jitter across repeated runs even on identical
+    baseline binaries).
+- **Keep only proven winners — revert regressions immediately:** if a change is neutral or slower on `sm_75` (or hurts
+  end-to-end tok/s due to GPU/PCIe/RAM contention, or reduces VRAM headroom / fails startup), revert the code or leave
+  the flag opt-in and undeployed.
+
+### 5. Deployment & Documentation
+
+- Deploy **only** verified winning flags to the rig Runner JSONs (`strata-qwen.json`, `strata-qwen4-35b.json`,
+  `strata-nemochonk.json`) and mirror Qwen3.8 changes to sanitized [profiles/strata-qwen.json](profiles/strata-qwen.json).
+- Update **[TO_TEST.md](TO_TEST.md)** with a dated entry containing hardware/flags, exact measured numbers for **both**
+  kept wins and rejected/reverted experiments, parity results, cleanroom verification, and explicitly list backends not
+  built/tested (HIP, SYCL, Metal).
+- Update **[README.md](README.md)** in plain, human-readable language backed strictly by measured numbers.
