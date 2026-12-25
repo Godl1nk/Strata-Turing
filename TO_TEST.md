@@ -1841,7 +1841,7 @@ Tested 4 code patches + 1 existing upstream flag (`STRATA_PEER_HEAD_SPLIT=1`) on
 - **Problem:** after an unload the engine was gone (0 locked RAM, both cards at 1 MiB), but NemoChonk's saved chat stayed in `/dev/shm` (`3.9 GiB`) and about `60 GiB` of its model files stayed in the Linux file cache.
 - **Fix 1 (`server.py`, `cache_drop.py`):** `STRATA_DROP_CACHE_ON_EXIT=1` only ran when the server was force-quit, ignored the config's `env`, and knew only the first file of a split GGUF. It now runs after every stop and covers all shards, the drafter, PLE and vision files. Off when unset. Upstream has the same bug (`8c80a3ba1` added the switch).
 - **Fix 2 (`nc_engine.cu`):** a save that was cut off left `state.bin.tmp.<pid>` in RAM until a reboot. The next start with saving on now removes such files when their process has ended. Seen in the code only, never on the rig.
-- **Live configs:** the switch is on for all three. NemoChonk `STRATA_NC_SPILL_ON_SHUTDOWN=0`; its small thinking file (`165 KiB`) is kept through `STRATA_REASONING_SPILL_FILE`. Qwen3.8 without `--conversation-spill-persist`.
+- **Live configs:** the switch is on for all three. NemoChonk `STRATA_NC_SPILL_ON_SHUTDOWN=0`; its small thinking file was kept through `STRATA_REASONING_SPILL_FILE` until 2026-12-25, when it was turned off too (`0`). Qwen3.8 without `--conversation-spill-persist`.
 - **Setup:** 2× RTX 2080 Ti 22 GB, Xeon E5-2696 v3, 125.7 GiB RAM, live engines and flags, copies of the profiles, one short question per start.
 
 | Model | Ready in | Stopped in | File cache loaded → after | Left in `/dev/shm` by the test |
@@ -1882,3 +1882,58 @@ Tested 4 code patches + 1 existing upstream flag (`STRATA_PEER_HEAD_SPLIT=1`) on
 - **Python tests, merged vs pure upstream on the same PC (Python 3.14):** `serve` 3,568 pass, 1 fails and 2 hang, the same on upstream. `tools` 13 fail, the same 13 on upstream. Terminal tests that failed in the first run: 23 vs 21 fail. The 2 extra ones are older fork differences, not from this merge: the `READY` line carries extra words, and `serve/video.py` is not on the test's list of files that may use the network.
 - **Not run:** HIP, SYCL and Metal builds, `tools/check` as a whole, the app's own tests, a load through `llama-swap`.
 - **Deployed:** all 3 live Runner configs and start scripts point at the new build since 2026-12-25; flags unchanged. Checked: only the 9 path lines differ, every path exists, no missing libraries on the host, all 3 engines report `0.1.94`. The first real load is still open.
+
+## 2026-12-25 — Higher Cache Hit Rates: `STRATA_NC_EXPERT_PLAN=1` (NemoChonk), `STRATA_EXACT_REPLY_IDS=1` (all models), More Chat Slots (Qwen) (opt-in, DEPLOYED)
+
+- **Setup:** 2× RTX 2080 Ti 22 GB (`sm_75`, NVLink), Xeon E5-2696 v3, base = live `0.1.94` build, live Runner flags, copies of the learned profiles.
+
+**1. NemoChonk expert cache (`STRATA_NC_EXPERT_PLAN=1`)**
+
+- **Cause:** a growing chat borrows expert VRAM from the end of a pool laid out layer after layer, so whole layers lost all their GPU 0 experts. Every layer also had the same slot count, and the memory of a long chat was not given back when a short chat resumed from a live checkpoint.
+- **Change (`nc_engine.cu`, `nc_engine.hpp`, `nc_unit_test.cpp`):** slots per layer follow the learned profile (same total bytes), the pool ends with the least used experts of all layers, a more used expert moves over a less used one before its slot is lent, and a parked long chat gives its memory back and refills the slots.
+- **Production drafts (`MTP-3 + Lookup-3`, `--promote 3`), one growing chat, greedy, order cand 1 / base 1 / cand 2 / base 2 (290K only in the first pair, so its short chat follows 290K, in the second pair 150K):**
+
+| Turn | Expert hit, base 1 / 2 | Expert hit, cand 1 / 2 | Read tok/s, base | Read tok/s, cand | Write tok/s, base | Write tok/s, cand |
+| --- | --- | --- | --- | --- | --- | --- |
+| 12K | 97.71 / 97.63% | 99.17 / 99.12% | 1,654 / 1,656 | 1,720 / 1,734 | 95.3 / 105.4 | 88.5 / 87.7 |
+| 12K, +700 tokens | 98.48 / 98.46% | 99.46 / 99.56% | 1,300 / 1,308 | 1,327 / 1,337 | 88.1 / 83.0 | 93.0 / 92.1 |
+| 150K | 95.87 / 95.86% | 98.82 / 98.77% | 1,425 / 1,436 | 1,489 / 1,496 | 83.0 / 86.7 | 85.8 / 75.3 |
+| 150K, +700 tokens | 96.59 / 96.32% | 99.22 / 98.82% | 1,008 / 1,001 | 1,056 / 1,069 | 77.8 / 76.9 | 83.1 / 80.7 |
+| 290K | 93.48% | 98.11% | 1,129 | 1,159 | 73.4 | 74.6 |
+| 290K, +700 tokens | 93.94% | 98.99% | 817 | 850 | 82.3 | 91.5 |
+| Short chat after it, turn 1 | 93.04 / 95.57% | 97.76 / 98.51% | - | - | 87.4 / 90.9 | 96.7 / 87.7 |
+| Short chat after it, turn 2 | 93.71 / 95.87% | 99.19 / 99.16% | - | - | 80.3 / 89.2 | 93.0 / 89.1 |
+
+  - Reading is 2–7% faster in every pair. Writing speed follows how many drafts the text accepts, and the texts differ, so no writing gain is claimed. Time per step: 12K `18.0 / 15.1 ms` base, `16.2 / 17.8 ms` cand.
+- **Fixed `T=1`, `--promote 0`, 12K chat (base / new build with the switch off / switch on / base again):** write `70.4 / 72.2 / 72.5 / 72.0 tok/s`, read `1,543 / 1,650 / 1,719 / 1,649 tok/s`, expert hit 12K `97.44 / 96.83 / 98.75 / 97.27%`. In a short chat after it the switch did not help without promotion: turn 1 `87.65 / 89.79 / 87.69 / 89.49%`, turn 2 `93.34 / 95.55 / 88.51 / 92.23%`.
+- **Text parity:** cannot be shown. The two base runs left each other after `45 / 16 / 180 / 32 / 5` tokens, the switch-on run after `45 / 16 / 80 / 26 / 5` (against base 1). Experts move between CPU and GPU, as before.
+
+**2. Exact reply tokens (`STRATA_EXACT_REPLY_IDS=1`, server only, all models)**
+
+- **Cause:** a model sometimes writes a text with other tokens than the tokenizer picks. The next prompt then no longer matches and the whole reply is read again.
+- **Change (`strata_tokenizer.py`, `server.py`):** the server keeps the ids the model wrote and uses them while the text is the same. A changed reply, or a special token quoted as text, falls back to the normal encoding.
+- **Qwen4-35B, tool-using chat, `temperature` 1.0:** live build: a 746-token reply with other tokens was read again (761 tokens read). With the switch: a 1,080-token reply of the same kind was reused (13 tokens read). 3 of 59 replies were of this kind.
+- **Qwen3.8:** the same test with the switch: 2 of 27 replies were of this kind (1,636 and 1,391 tokens). Both were reused, the next turns read 17 tokens each. No run without the switch for this test.
+- **Pictures (4-turn chat, right answers in every turn):** follow-up turns read 9–12 new tokens on NemoChonk and 18–21 on Qwen3.8.
+
+**3. More parked chats on both Qwen models (existing upstream flags, no code): `--conversation-cache-slots 16 --prompt-cache 12 --prompt-cache-spread`**
+
+- **Cause:** the default keeps 4 parked chats, whatever RAM is free. Eight chats taking turns push each other out, so every turn was read from the start.
+- **Eight chats of 5K–8K tokens, one run per arm:**
+
+| Phase | Qwen4 tokens read, default → flags | Time | Qwen3.8 tokens read, default → flags | Time |
+| --- | --- | --- | --- | --- |
+| Taking turns | 120,496 → 9,644 | 38.9 → 14.7 s | 96,808 → 9,648 | 102.9 → 28.9 s |
+| One growing | 26,550 → 15,611 | 14.2 → 12.1 s | 24,883 → 15,611 | 35.4 → 22.0 s |
+| History changed 3 steps back | 3,955 → 4,005 | 2.3 → 2.3 s | 3,999 → 3,814 | 6.1 → 6.3 s |
+| History changed 7 steps back | 10,351 → 8,368 | 3.4 → 3.2 s | 15,257 → 8,013 | 10.6 → 7.4 s |
+
+  - Evictions `15 → 0` on both. Mean GPU 0 expert hit on Qwen3.8 `62.4 → 69.6%` (fewer long prompts pushing experts out), Qwen4 `99.6%` in both. Write tok/s: Qwen4 `137.2 → 148.7`, Qwen3.8 `48.5 → 48.1`.
+  - RAM: Qwen3.8 parked `2.5 → 5.1 GiB`, with 14.5 GiB still available at the lowest point seen. It only helps when more than 4 chats take turns on one loaded model.
+
+**4. What is left**
+
+- **Qwen3.8 experts:** no change made. 6,952 of 24,576 experts fit on the two cards, and the replay above found the learned placement within about 2% of the best static one. Only more VRAM would raise it much.
+- **First message after a load:** in the live `llama-swap` log, 1.22 of 2.43 million newly read NemoChonk tokens (912 of 1,958 s). Chats are not kept over an unload on purpose, so this stays.
+- **Validation:** `nc_unit_test` ALL PASS with the new `test_expert_plan`; `check_no_ggml.py --sources` 0 problems; `check_no_mmq.py` CLEAN on `strata-nemochonk`; new tests in `test_prompt_encoder.py` and `test_server.py` pass. All `serve` tests, and the 85 `tools` and terminal test files that use the server or the tokenizer, were run on Windows (Python 3.12): every failure is also on the last commit or a Windows file lock that passed on a second run. The docs check fails on 2 items (capabilities page, fork switches missing in the settings register), both older than this change. Config snapshot, 80 tests in parts: 67 pass, 2 need the `textual` package (the same on the last commit), 11 drafter-setup tests did not finish in 9 minutes each.
+- **Not run:** a load through `llama-swap`, the switches together with `--prompt-cache-spread`, `tools/check` as a whole, HIP, SYCL and Metal builds.

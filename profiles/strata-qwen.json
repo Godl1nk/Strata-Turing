@@ -30,6 +30,9 @@
     "--draft", "mtp",
     "--aux-cpus", "auto",
     "--vision",
+    "--conversation-cache-slots", "16",
+    "--prompt-cache", "12",
+    "--prompt-cache-spread",
     "--conversation-cache-min-tokens", "4096",
     "--conversation-spill-dir", "/dev/shm/strata-spill-qwen38",
     "--conversation-spill-mib", "4096",
@@ -37,6 +40,7 @@
     "--pcie-frac", "0"
   ],
   "env": {
+    "STRATA_EXACT_REPLY_IDS": "1",
     "STRATA_GPU_FLIP": "1",
     "STRATA_DROP_CACHE_ON_EXIT": "1",
     "STRATA_UNBUFFERED_LOAD": "1",
