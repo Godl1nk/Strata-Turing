@@ -732,6 +732,8 @@ inline void nc_assign_vram_peer_slots(const std::vector<int>& ordered,
 
 // Self-test NCSPIL04 live/parked split-checksum codec & corruption isolation (used by nc_unit_test).
 bool nc_test_spill_v4_codec(std::string& err);
+// Removes the "<path>.tmp.<pid>" files of saves that were cut off (their process has ended); returns how many.
+int nc_remove_stale_spill_tmp(const std::string& path);
 
 // Decode a `--serve` `image=` path value (`%20` -> space, `%25` -> `%`, single-pass inverse of encode_path).
 inline std::string nc_decode_serve_path(const std::string& in) {

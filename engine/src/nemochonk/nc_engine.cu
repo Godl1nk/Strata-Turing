@@ -20,6 +20,8 @@
 #include <unordered_map>
 #include <unordered_set>
 #ifdef __linux__
+#include <cerrno>
+#include <csignal>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -6059,9 +6061,32 @@ bool NcEngine::save_spill_state(const std::string& path, std::string& err) {
     return true;
 }
 
+int nc_remove_stale_spill_tmp(const std::string& path) {
+    int removed = 0;
+#ifdef __linux__
+    const std::filesystem::path target(path);
+    const std::string prefix = target.filename().string() + ".tmp.";
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(target.parent_path(), ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string name = it->path().filename().string();
+        if (name.compare(0, prefix.size(), prefix) != 0) continue;
+        const std::string pid = name.substr(prefix.size());
+        if (pid.empty() || pid.size() > 9 || pid.find_first_not_of("0123456789") != std::string::npos) continue;
+        if (::kill((pid_t)std::stol(pid), 0) == 0 || errno != ESRCH) continue;   // that engine may still be saving
+        if (::unlink(it->path().c_str()) == 0) ++removed;
+    }
+#else
+    (void)path;
+#endif
+    return removed;
+}
+
 bool NcEngine::load_spill_state(const std::string& path, std::string& err) {
     if (path.empty()) return false;
     impl_->wait_spill_restore();
+    if (const int n = nc_remove_stale_spill_tmp(path); n > 0 && !opts_.quiet) {
+        std::fprintf(stderr, "[nc] spill-load: removed %d half-written save(s) of an ended process\n", n);
+    }
     std::error_code ec;
 
     auto t0 = std::chrono::steady_clock::now();

@@ -34,6 +34,21 @@ class CacheDrop(unittest.TestCase):
             self.assertEqual(cache_drop.drop_after_exit(gone, {}, run), 0)
             self.assertEqual(calls, [])
 
+    def test_every_shard_and_only_this_model(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name in ("m-00001-of-00002.gguf", "m-00002-of-00002.gguf", "other-00002-of-00002.gguf", "mtp.gguf", "v.gguf"):
+                Path(d, name).write_bytes(b"x")
+            first = os.path.join(d, "m-00001-of-00002.gguf")
+            self.assertEqual([Path(f).name for f in cache_drop.model_files([first, first])],
+                             ["m-00001-of-00002.gguf", "m-00002-of-00002.gguf"])
+            gone = SimpleNamespace(proc=SimpleNamespace(poll=lambda: 0), model_path=first,
+                                   spawn=("e", ["--model", first, "--mtp-gguf", os.path.join(d, "mtp.gguf")]))
+            calls = []
+            if os.name != "nt":
+                n = cache_drop.drop_after_exit(gone, {"STRATA_DROP_CACHE_ON_EXIT": "1"}, lambda *a: calls.append(1),
+                                               extra=[os.path.join(d, "v.gguf"), None])
+                self.assertEqual((n, len(calls)), (4, 4))
+
 
 if __name__ == "__main__":
     unittest.main()

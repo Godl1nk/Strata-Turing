@@ -8,6 +8,7 @@ model files are advised, and only after the engine process has ended (its mappin
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 
@@ -24,13 +25,17 @@ def model_files(paths) -> list[str]:
             continue
         q = Path(p)
         try:
-            if q.is_file():
+            shard = re.fullmatch(r"(.+)-\d{5}-of-(\d{5})\.gguf", q.name)
+            if shard:                                    # the engine opens every shard, its arguments name only one
+                out.extend(str(f) for f in sorted(q.parent.iterdir()) if f.is_file() and
+                           re.fullmatch(re.escape(shard[1]) + r"-\d{5}-of-" + shard[2] + r"\.gguf", f.name))
+            elif q.is_file():
                 out.append(str(q))
             elif q.is_dir():
                 out.extend(str(f) for f in sorted(q.rglob("*")) if f.is_file())
         except OSError:
             continue
-    return out
+    return list(dict.fromkeys(out))
 
 
 def drop(paths, advise=None) -> int:
@@ -54,8 +59,9 @@ def drop(paths, advise=None) -> int:
     return n
 
 
-def drop_after_exit(engine, env=None, advise=None) -> int:
-    """Called once the engine has been closed.  0 when not opted in or the engine still runs."""
+def drop_after_exit(engine, env=None, advise=None, extra=()) -> int:
+    """Called once the engine has been closed.  0 when not opted in or the engine still runs.
+    `env`: the engine's environment (a config's "env" is in it); `extra`: model files that are not engine arguments."""
     if not enabled(env):
         return 0
     proc = getattr(engine, "proc", None)
@@ -63,8 +69,8 @@ def drop_after_exit(engine, env=None, advise=None) -> int:
         return 0
     spawn = getattr(engine, "spawn", None)
     args = list(spawn[1]) if spawn else []
-    wanted = {"--native", "--pack", "--mmproj", "--model"}
+    wanted = {"--native", "--native-dense-gguf", "--ple-gguf", "--pack", "--mtp", "--mtp-gguf", "--mmproj", "--model"}
     paths = [v for k, v in zip(args, args[1:]) if k in wanted]
-    n = drop(paths or [getattr(engine, "model_path", None)], advise)
+    n = drop([*(paths or [getattr(engine, "model_path", None)]), *extra], advise)
     print(f"[strata] STRATA_DROP_CACHE_ON_EXIT: released the page cache of {n} model files", flush=True)
     return n

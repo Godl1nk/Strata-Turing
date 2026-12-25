@@ -13162,11 +13162,12 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                 except KeyboardInterrupt:               # a second Ctrl+C: don't wait for the engine to free its memory
                     if getattr(engine, "proc", None):
                         engine.proc.kill()
-                        try:
-                            from serve import cache_drop
-                            cache_drop.drop_after_exit(engine)       # opt-in (STRATA_DROP_CACHE_ON_EXIT=1), default unchanged
-                        except Exception as e:  # noqa: BLE001 - never block the exit
-                            print(f"[strata] could not release the model files' cache: {e}", flush=True)
+            try:                                        # after every closer, so an ordinary stop releases it too
+                from serve import cache_drop
+                cache_drop.drop_after_exit(engine, env if a.engine == "strata" else None,   # opt-in, default unchanged
+                                           extra=[(cfg.get("vision") or {}).get("mmproj")] if a.engine == "strata" else ())
+            except Exception as e:  # noqa: BLE001 - never block the exit
+                print(f"[strata] could not release the model files' cache: {e}", flush=True)
         finally:
             if ready_path is not None:
                 ready_file.remove_if_owned(ready_path, svc.instance_id)

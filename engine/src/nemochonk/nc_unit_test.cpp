@@ -23,6 +23,9 @@
 #include <random>
 #include <set>
 #include <vector>
+#ifdef __linux__
+#include <unistd.h>
+#endif
 
 using namespace strata::nemochonk;
 
@@ -4138,6 +4141,26 @@ static bool test_iq1s_codec_parity() {
     return ok;
 }
 
+static bool test_stale_spill_tmp_cleanup() {
+#ifdef __linux__
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("nc-stale-spill-" + std::to_string((long long)::getpid()));
+    fs::create_directories(dir);
+    const std::string state = (dir / "state.bin").string();
+    const std::string dead = state + ".tmp.999999999", live = state + ".tmp." + std::to_string((long long)::getpid());
+    const std::string other = state + ".tmp.x1";
+    for (const auto& f : {state, dead, live, other}) std::ofstream(f) << "x";
+    const int n = nc_remove_stale_spill_tmp(state);
+    const bool ok = n == 1 && !fs::exists(dead) && fs::exists(state) && fs::exists(live) && fs::exists(other) &&
+                    nc_remove_stale_spill_tmp((dir / "missing" / "state.bin").string()) == 0;
+    fs::remove_all(dir);
+    std::printf("[%s] half-written spill cleanup: removes only the files of ended processes\n", ok ? "PASS/CHECK" : "FAIL");
+    return ok;
+#else
+    return true;
+#endif
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -4192,6 +4215,7 @@ int main() {
     ok &= test_smart_checkpoint_eviction_and_collection();
     ok &= test_bf16_to_f16_nan_and_http_cors();
     ok &= test_mmproj_token_probe_and_spill_v4();
+    ok &= test_stale_spill_tmp_cleanup();
     ok &= test_peer_direct_signal_mxfp4();
     ok &= test_serve_hold_bounds();
     ok &= test_random_default_seed();
