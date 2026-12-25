@@ -1454,6 +1454,17 @@ turns it off). It is not measured on sm_75 yet; [MULTI_GPU.md](MULTI_GPU.md#pipe
 sm_86 where it measured +1-4%) and `STRATA_CPU_IQ_ALL_EXACT1=1` (AVX2 CPUs without AVX-512). All are bitwise; the speed on Turing
 is unmeasured, so it is opt-in.
 
+### Q3_K and Q2_K prompt experts on NVIDIA and AMD
+
+In a CUDA or HIP `q4_lite` build, set `STRATA_EXPERT_I8_KQUANTS=1` to let the tiled int8 prompt kernels handle
+Q3_K gate/up or down weights at 2,048 hidden and 512 expert features, or `STRATA_EXPERT_I8_KQUANTS=2` to enable
+both Q3_K and Q2_K. This can change answers. Leave the variable unset or set it to `0` to keep the previous path.
+Other values also leave it off.
+
+Both projections must be supported. The usual prompt routing and Q4_K down restrictions still apply.
+`STRATA_EXPERT_I8=0`, `STRATA_Q4_OPT=0` and exact modes disable this path. Q3_K and Q2_K use tiles 2 to 4 as
+shared memory allows, even when you request tile 5 or 8.
+
 ### Adaptive split top-k on Ada and 68-SM Ampere (opt-in)
 
 On a single-stage Qwen4 CUDA verifier (`q4_lite`), set `STRATA_TOPK_SPLIT_AT` to try split top-k when a decode
