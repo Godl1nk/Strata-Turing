@@ -602,6 +602,9 @@ class PromptEncoder:
     entry), so a second client does not evict the first.  `encode(..., store=False)` reads the kept prompts without
     writing one (a token count is not a conversation's turn).  The tokenizer needs `encode_marked` and
     `max_special_len`.
+
+    `add_reply` (STRATA_EXACT_REPLY_IDS) is the one exception to "the ids of a full encode": the text of a reply comes
+    back as the ids the model wrote it with, where a full encode may split the same text into other tokens.
     """
 
     def __init__(self, tok, keep: int = 4):
@@ -620,6 +623,8 @@ class PromptEncoder:
         for e in entries:
             same = plain_agree_until(e[1], plain, common_prefix_len(e[0], text))
             k = bisect.bisect_right(e[3], same - margin) - 1   # the last boundary c with c <= same - margin
+            if len(e) > 5 and same == len(e[0]):
+                k = self._reply_end(e, text, plain, k)
             if k >= 0 and (src is None or e[3][k] > src[3][cut_k]):
                 src, cut_k = e, k
         if src is None:
@@ -642,6 +647,58 @@ class PromptEncoder:
         with self.lock:
             self.entries = [(text, plain, ids, ends, counts)] + [e for e in self.entries if e is not old][:self.keep - 1]
         return list(ids)
+
+    def _reply_end(self, e, text: str, plain, k: int) -> int:
+        """`text` starts with the whole of `e`, a prompt with its reply: the reply's end is a boundary too when the scan
+        of `text` has a special token ending or starting right there (the margin's question, answered by looking)."""
+        end, c = len(e[0]), e[3][k] if k >= 0 else 0
+        reach = end + self.tok.max_special_len
+        rest = tuple((max(x - c, 0), min(y, reach) - c) for x, y in plain if y > c and x < reach)
+        ids, marks = self.tok.encode_marked(text[c:reach], parse_special=True, plain=rest)
+        for stop, n in marks:
+            if end in (c + stop, c + stop - len(self.tok.decode(ids[n - 1:n]))):
+                return len(e[3]) - 1
+        return k
+
+    def add_reply(self, ids: list[int], reply: list[int]) -> bool:
+        """The reply the model wrote to the kept prompt `ids`: the next prompt that carries its text takes these ids.
+
+        A model does not always write a text with the tokens the tokenizer would choose (two tokens where one exists),
+        and one such place makes the engine's cache of the whole reply useless on the next turn.  Only the text decides:
+        a client that changed the reply gets the ids up to the last special token before the change."""
+        with self.lock:
+            e = max((e for e in self.entries if ids[:len(e[2])] == e[2]), key=lambda e: len(e[2]), default=None)
+        if e is None or not reply:
+            return False
+        reply = ids[len(e[2]):] + list(reply)               # a forced opening is part of the reply
+        base, ends, counts, spans = len(e[0]), [], [], []
+        try:
+            text = self.tok.decode(reply, "strict")
+            found, marks = self.tok.encode_marked(text, parse_special=True)
+            special = {found[n - 1]: self.tok.decode(found[n - 1:n]) for _, n in marks}
+            at = seg = 0
+            for i, t in enumerate(reply):
+                if t in special:
+                    at += len(self.tok.decode(reply[seg:i], "strict")) + len(special[t])
+                    seg = i + 1
+                    ends.append(base + at)
+                    counts.append(len(e[2]) + seg)
+        except (UnicodeDecodeError, IndexError, KeyError):  # cut inside a character, or not a text token
+            return False
+        # a special's text that the reply spelled with ordinary tokens is text, as the next prompt marks it
+        written = set(ends)
+        for stop, n in marks:
+            if base + stop not in written:
+                spans.append((base + stop - len(special[found[n - 1]]), base + stop))
+        if not ends or ends[-1] != base + len(text):        # the reply's end: a boundary only where _reply_end says so
+            ends.append(base + len(text))
+            counts.append(len(e[2]) + len(reply))
+        new = (e[0] + text, tuple(sorted(e[1] + tuple(spans))), e[2] + reply, e[3] + ends, e[4] + counts, True)
+        with self.lock:
+            if not any(x is e for x in self.entries):
+                return False
+            self.entries = [new] + [x for x in self.entries if x is not e]
+        return True
 
     def forget(self, ids: list[int]) -> None:
         """The prompt with these ids was refused: it is not kept."""

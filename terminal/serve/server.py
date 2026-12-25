@@ -5831,6 +5831,7 @@ class Service:
         # (_restore_reasoning)
         self.recent_reasoning: collections.OrderedDict[str, list[tuple[str, str]]] = collections.OrderedDict()
         self.reasoning_spill_path: Path | None = None
+        self.exact_reply_ids = False                    # STRATA_EXACT_REPLY_IDS (main): see _keep_reply_ids
         self._empty_reasoning_noted: bool = False
         self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
@@ -7597,6 +7598,16 @@ class Service:
                     content[n] = {"type": "text", "text": f"[image omitted: {why}]"}
         return fetched
 
+    def _keep_reply_ids(self, ids, reply) -> None:
+        """STRATA_EXACT_REPLY_IDS=1 (off by default): the next turn sends this reply back as the ids the model wrote, so
+        the engine's cache of it still matches where the tokenizer would split the same text differently."""
+        if self.prompts is None or not self.exact_reply_ids:
+            return
+        pad = self.tok.encode(IMAGE_PAD, parse_special=True)
+        if len(pad) == 1 and pad[0] in ids:                 # the kept prompt holds a picture as one id
+            ids = [t for i, t in enumerate(ids) if t != pad[0] or i == 0 or ids[i - 1] != t]
+        self.prompts.add_reply(ids, reply)
+
     def forget_prompt(self, ids):
         if self.prompts is not None:
             self.prompts.forget(ids)
@@ -9040,6 +9051,8 @@ class Service:
                     finish = "disconnect"
                     raise
                 finally:
+                    if raw_ids and not raw:
+                        self._keep_reply_ids(ids, raw_ids)
                     # #266: settle this request's status, history and totals while still holding the fifo: once
                     # it is released the next request sets its own status, which this must not record or clear
                     with self.status_lock:
@@ -13060,6 +13073,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if svc.shared:
             print("[strata] other apps use the Chat settings: " +
                   ", ".join(f"{k}={v}" for k, v in svc.shared.items()), flush=True)
+    svc.exact_reply_ids = str((env if a.engine == "strata" else os.environ).get("STRATA_EXACT_REPLY_IDS", "")).strip().lower() \
+        in ("1", "true", "yes", "on")
     svc.reasoning_spill_path = reasoning_spill_path(cfg, env if a.engine == "strata" else None, svc.model,
                                                     list(cfg.get("args") or []))
     if svc.reasoning_spill_path is not None:

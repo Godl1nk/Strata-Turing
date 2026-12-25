@@ -2942,6 +2942,25 @@ class IncrementalPrompts(unittest.TestCase):
                 entry["reasoning_content"] = msg["reasoning_content"]
             msgs.append(entry)
 
+    def test_exact_reply_ids(self):
+        """STRATA_EXACT_REPLY_IDS: the next turn starts with the prompt and the reply as the engine has them, a picture
+        (one id in the kept prompt, many in the engine's) included; off, nothing is kept."""
+        tok, pad = self.svc.tok, self.svc.tok.encode("<|image_pad|>", True)
+        for on in (False, True):
+            svc = self.service()
+            svc.exact_reply_ids = on
+            msgs = self.conversation(0)
+            list(svc.run(svc.encode_prompt(msgs, None, {}), False, None, 64, {}, threading.Event()))
+            text, ids = svc.prompts.entries[0][0], svc.prompts.entries[0][2]
+            self.assertEqual(len(svc.prompts.entries), 1)
+            self.assertEqual("The answer." in text, on)
+            self.assertEqual(ids, tok.encode(text, True))
+        head = "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>x<|im_end|>\n<|im_start|>assistant\n"
+        ids = svc.prompts.encode(head)
+        at = ids.index(pad[0])
+        svc._keep_reply_ids(ids[:at] + pad * 9 + ids[at + 1:], tok.encode("seen<|im_end|>", True))
+        self.assertEqual(svc.prompts.entries[0][0], head + "seen<|im_end|>")
+
     def conversation(self, n):
         """Messages of the n-th conversation: distinct from every other one from the number on."""
         return [{"role": "user", "content": f"conversation {n} says: " + f"topic {n} sentence {n} " * 20}]
