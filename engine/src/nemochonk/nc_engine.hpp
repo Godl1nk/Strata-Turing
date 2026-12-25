@@ -682,7 +682,8 @@ inline std::vector<NcCheckpointPoint> nc_collect_checkpoint_points(
 // alternate 1:1 between GPU 0 and Peer GPU 1 while both have free slots, then fill remaining
 // slots on whichever GPU has more capacity. This balances parallel MoE prefill compute ~50/50
 // across both GPUs while keeping hottest experts at low slot indices (coldest at tail for
-// --elastic VMM shrinking).
+// --elastic VMM shrinking). The last `gpu_tail` GPU 0 slots take the coldest assigned experts instead of
+// alternating (STRATA_NC_EXPERT_PLAN: the part of the pool that a long chat's KV can borrow).
 inline void nc_assign_vram_peer_slots(const std::vector<int>& ordered,
                                       int vram_slots,
                                       int peer_vram_slots,
@@ -693,13 +694,14 @@ inline void nc_assign_vram_peer_slots(const std::vector<int>& ordered,
                                       std::vector<int>& peer_expert_to_slot,
                                       std::vector<int>& peer_slot_to_expert,
                                       std::vector<bool>& in_vram,
-                                      std::vector<bool>& in_peer) {
+                                      std::vector<bool>& in_peer,
+                                      int gpu_tail = 0) {
     if (interleave_peer && vram_slots > 0 && peer_vram_slots > 0) {
         int gs = 0, ps = 0;
         const int tot = vram_slots + peer_vram_slots;
         for (int idx = 0; idx < tot; ++idx) {
             const int e = ordered[(size_t)idx];
-            const bool to_gpu0 = (ps >= peer_vram_slots) || (gs < vram_slots && (idx & 1) == 0);
+            const bool to_gpu0 = (ps >= peer_vram_slots) || (gs < vram_slots - gpu_tail && (idx & 1) == 0);
             if (to_gpu0) {
                 in_vram[(size_t)e] = true;
                 expert_to_slot[(size_t)e] = gs;
@@ -728,6 +730,136 @@ inline void nc_assign_vram_peer_slots(const std::vector<int>& ordered,
             peer_slot_to_expert[(size_t)s] = e;
         }
     }
+}
+
+// STRATA_NC_EXPERT_PLAN: how many experts of each MoE layer each GPU holds. The same bytes as the uniform split, but a
+// layer whose use is spread over many experts gets more slots than one that lives on a few.
+struct NcExpertPlan {
+    std::vector<int> gpu_slots;
+    std::vector<int> peer_slots;
+};
+
+// `use[i]`: the learned use counts of layer i's experts (null: none, that layer keeps the uniform share).
+// `eb[i]`: bytes of one of its experts. No layer goes below half the uniform share, so an old profile cannot starve one.
+inline NcExpertPlan nc_plan_expert_slots(const std::vector<const uint64_t*>& use, const std::vector<size_t>& eb,
+                                         int num_experts, size_t gpu_bytes, size_t peer_bytes) {
+    const size_t n = eb.size();
+    NcExpertPlan plan;
+    size_t sum_eb = 0;
+    for (size_t b : eb) sum_eb += b;
+    if (n == 0 || sum_eb == 0) return plan;
+    const int g_uni = (int)std::min<size_t>((size_t)num_experts, gpu_bytes / sum_eb);
+    const int p_uni = std::min(num_experts - g_uni, (int)std::min<size_t>((size_t)num_experts, peer_bytes / sum_eb));
+    const int uni = g_uni + p_uni;
+    plan.gpu_slots.assign(n, g_uni);
+    plan.peer_slots.assign(n, p_uni);
+
+    std::vector<std::vector<double>> share(n);   // per layer, hottest first: part of the layer's lookups per byte
+    bool any = false;
+    for (size_t i = 0; i < n; ++i) {
+        if (use.size() != n || !use[i]) continue;
+        double tot = 0.0;
+        for (int e = 0; e < num_experts; ++e) tot += (double)use[i][e];
+        if (tot <= 0.0) continue;
+        share[i].resize((size_t)num_experts);
+        for (int e = 0; e < num_experts; ++e) share[i][(size_t)e] = (double)use[i][e] / tot / (double)eb[i];
+        std::sort(share[i].begin(), share[i].end(), [](double a, double b) { return a > b; });
+        any = true;
+    }
+    if (!any || uni <= 0) return plan;
+
+    std::vector<int> tot_slots(n, uni);
+    size_t budget = gpu_bytes + peer_bytes;
+    std::vector<std::pair<double, int>> cand;    // (share, layer) of every expert above the floor
+    for (size_t i = 0; i < n; ++i) {
+        if (!share[i].empty()) {
+            tot_slots[i] = uni / 2;
+            for (int r = uni / 2; r < num_experts; ++r) cand.push_back({share[i][(size_t)r], (int)i});
+        }
+        const size_t held = (size_t)tot_slots[i] * eb[i];
+        budget = budget > held ? budget - held : 0;
+    }
+    std::stable_sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (const auto& c : cand) {
+        const size_t i = (size_t)c.second;
+        if (c.first <= 0.0 || eb[i] > budget) break;
+        budget -= eb[i];
+        tot_slots[i]++;
+    }
+
+    // Split each layer over the two GPUs in the ratio of their pools, inside both budgets.
+    const double gf = (double)gpu_bytes / (double)(gpu_bytes + peer_bytes);
+    size_t g_left = gpu_bytes, p_left = peer_bytes;
+    for (size_t i = 0; i < n; ++i) {
+        int g = std::min(tot_slots[i], (int)((double)tot_slots[i] * gf));
+        g = (int)std::min<size_t>((size_t)g, g_left / eb[i]);
+        const int p = (int)std::min<size_t>((size_t)(tot_slots[i] - g), p_left / eb[i]);
+        plan.gpu_slots[i] = g;
+        plan.peer_slots[i] = p;
+        g_left -= (size_t)g * eb[i];
+        p_left -= (size_t)p * eb[i];
+    }
+    for (bool grew = true; grew;) {              // rounding leftovers: one more expert per short layer while one fits
+        grew = false;
+        for (size_t i = 0; i < n; ++i) {
+            const int have = plan.gpu_slots[i] + plan.peer_slots[i];
+            if (have >= tot_slots[i]) continue;
+            if (g_left >= eb[i]) { plan.gpu_slots[i]++; g_left -= eb[i]; grew = true; }
+            else if (p_left >= eb[i]) { plan.peer_slots[i]++; p_left -= eb[i]; grew = true; }
+        }
+    }
+    return plan;
+}
+
+// How much each GPU 0 slot of a layer is used (its expert's part of the layer's lookups), in slot order, as
+// nc_assign_vram_peer_slots fills them. Without counts: a falling order, so layers still share the pool's end evenly.
+inline std::vector<double> nc_gpu_slot_use(const uint64_t* use, int num_experts, int gpu_slots, int peer_slots, int gpu_tail) {
+    std::vector<double> ranked((size_t)num_experts);
+    double tot = 0.0;
+    if (use) for (int e = 0; e < num_experts; ++e) tot += (double)use[e];
+    for (int e = 0; e < num_experts; ++e) {
+        ranked[(size_t)e] = tot > 0.0 ? (double)use[e] / tot
+                                      : 2.0 * (num_experts - e) / ((double)num_experts * (num_experts + 1));
+    }
+    std::sort(ranked.begin(), ranked.end(), [](double a, double b) { return a > b; });
+    std::vector<int> rank_order((size_t)num_experts), e2s((size_t)num_experts, -1), s2e((size_t)gpu_slots, -1),
+                     pe2s((size_t)num_experts, -1), ps2e((size_t)peer_slots, -1);
+    for (int e = 0; e < num_experts; ++e) rank_order[(size_t)e] = e;
+    std::vector<uint64_t> last((size_t)gpu_slots, 0);
+    std::vector<bool> in_g((size_t)num_experts, false), in_p((size_t)num_experts, false);
+    nc_assign_vram_peer_slots(rank_order, gpu_slots, peer_slots, use != nullptr, e2s, s2e, last, pe2s, ps2e, in_g, in_p, gpu_tail);
+    std::vector<double> out((size_t)gpu_slots);
+    for (int s = 0; s < gpu_slots; ++s) out[(size_t)s] = ranked[(size_t)s2e[(size_t)s]];
+    return out;
+}
+
+// Byte offsets of every layer's GPU 0 slots in one elastic pool, laid out by use across ALL layers, so the end of the
+// pool (what a growing KV borrows) is the least used expert of any layer instead of one whole layer after another.
+// Slots of a layer stay in ascending order: a shorter pool always leaves each layer a prefix of its slots.
+inline std::vector<std::vector<size_t>> nc_layout_elastic_slots(const std::vector<std::vector<double>>& slot_use,
+                                                                const std::vector<size_t>& eb) {
+    struct Item { double use; int slot, layer; };
+    std::vector<Item> items;
+    std::vector<std::vector<size_t>> off(slot_use.size());
+    for (size_t i = 0; i < slot_use.size(); ++i) {
+        off[i].resize(slot_use[i].size());
+        double cap = slot_use[i].empty() ? 0.0 : slot_use[i][0];
+        for (size_t s = 0; s < slot_use[i].size(); ++s) {
+            cap = std::min(cap, slot_use[i][s]); // never above the slot before it
+            items.push_back({cap, (int)s, (int)i});
+        }
+    }
+    std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
+        if (a.use != b.use) return a.use > b.use;
+        if (a.slot != b.slot) return a.slot < b.slot;
+        return a.layer < b.layer;
+    });
+    size_t at = 0;
+    for (const auto& it : items) {
+        off[(size_t)it.layer][(size_t)it.slot] = at;
+        at += eb[(size_t)it.layer];
+    }
+    return off;
 }
 
 // Self-test NCSPIL04 live/parked split-checksum codec & corruption isolation (used by nc_unit_test).

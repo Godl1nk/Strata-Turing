@@ -3832,6 +3832,98 @@ static bool test_dsa_tile64_vs_tile32() {
     return ok;
 }
 
+// STRATA_NC_EXPERT_PLAN: slots per layer by learned use, and a pool whose end is the least used expert of any layer.
+static bool test_expert_plan() {
+    const int E = 64;
+    const size_t EB = 100;
+    // Layer 0 lives on a few experts, layer 1 is flat, layer 2 is in between.
+    std::vector<std::vector<uint64_t>> use(3, std::vector<uint64_t>((size_t)E));
+    for (int e = 0; e < E; ++e) {
+        use[0][(size_t)((e * 7) % E)] = (uint64_t)(100000.0 * std::pow(0.6, e)) + 1;
+        use[1][(size_t)((e * 5) % E)] = 1000 - e;
+        use[2][(size_t)((e * 3) % E)] = (uint64_t)(10000.0 * std::pow(0.93, e)) + 1;
+    }
+    const std::vector<const uint64_t*> up = {use[0].data(), use[1].data(), use[2].data()};
+    const std::vector<size_t> eb = {EB, EB, EB};
+    const size_t gpu_b = 3 * 16 * EB + 50, peer_b = 3 * 24 * EB + 50;   // uniform: 16 + 24 of 64 per layer
+    auto covered = [&](int layer, int slots) {                          // part of the layer's lookups its hottest slots serve
+        std::vector<uint64_t> v = use[(size_t)layer];
+        std::sort(v.rbegin(), v.rend());
+        double a = 0, t = 0;
+        for (int i = 0; i < E; ++i) { t += (double)v[(size_t)i]; if (i < slots) a += (double)v[(size_t)i]; }
+        return a / t;
+    };
+    const NcExpertPlan p = nc_plan_expert_slots(up, eb, E, gpu_b, peer_b);
+    bool ok = p.gpu_slots.size() == 3 && p.peer_slots.size() == 3;
+    size_t g = 0, q = 0;
+    double planned = 0, uniform = 0;
+    for (int i = 0; ok && i < 3; ++i) {
+        const int n = p.gpu_slots[(size_t)i] + p.peer_slots[(size_t)i];
+        ok &= p.gpu_slots[(size_t)i] >= 0 && p.peer_slots[(size_t)i] >= 0 && n >= 19 && n <= E;
+        g += (size_t)p.gpu_slots[(size_t)i] * EB;
+        q += (size_t)p.peer_slots[(size_t)i] * EB;
+        planned += covered(i, n);
+        uniform += covered(i, 40);
+    }
+    ok &= g <= gpu_b && q <= peer_b && g + q >= 118 * EB;               // both budgets kept, and used
+    ok &= planned > uniform + 0.05 && p.gpu_slots[0] + p.peer_slots[0] < p.gpu_slots[1] + p.peer_slots[1];
+
+    // Nothing learned yet: exactly the uniform split.
+    const NcExpertPlan u = nc_plan_expert_slots({nullptr, nullptr, nullptr}, eb, E, gpu_b, peer_b);
+    ok &= u.gpu_slots == std::vector<int>(3, 16) && u.peer_slots == std::vector<int>(3, 24);
+    // Room for everything: every expert is placed once.
+    const NcExpertPlan all = nc_plan_expert_slots(up, eb, E, 3 * E * EB, 3 * E * EB);
+    for (int i = 0; ok && i < 3; ++i) ok &= all.gpu_slots[(size_t)i] + all.peer_slots[(size_t)i] == E;
+
+    // The layout: every slot once, no overlap, ascending in each layer, and the pool's end is the least used.
+    const int tail = 5;
+    std::vector<std::vector<double>> su;
+    for (int i = 0; i < 3; ++i) {
+        su.push_back(nc_gpu_slot_use(use[(size_t)i].data(), E, p.gpu_slots[(size_t)i], p.peer_slots[(size_t)i],
+                                     std::min(tail, p.gpu_slots[(size_t)i])));
+    }
+    const auto off = nc_layout_elastic_slots(su, eb);
+    std::vector<int> seen(g / EB, 0);
+    for (size_t i = 0; ok && i < 3; ++i) {
+        for (size_t s = 0; s < off[i].size(); ++s) {
+            ok &= off[i][s] % EB == 0 && off[i][s] < g && (s == 0 || off[i][s] > off[i][s - 1]);
+            if (ok) seen[off[i][s] / EB]++;
+        }
+    }
+    for (int n : seen) ok &= n == 1;
+    // Lend a quarter of the pool: what is left serves more than when whole layers were lent from the end.
+    const size_t keep_b = g * 3 / 4;
+    double spread = 0, by_layer = 0;
+    size_t at = 0;
+    for (size_t i = 0; ok && i < 3; ++i) {
+        for (size_t s = 0; s < off[i].size(); ++s, at += EB) {
+            if (off[i][s] + EB <= keep_b) spread += su[i][s];
+            if (at + EB <= keep_b) by_layer += su[i][s];
+        }
+    }
+    ok &= spread > by_layer;
+
+    // The tail holds the layer's coldest placed experts; without a tail the placement is the one from before.
+    std::vector<int> order((size_t)E);
+    for (int e = 0; e < E; ++e) order[(size_t)e] = e;
+    auto place = [&](int gpu_tail) {
+        std::vector<int> e2s((size_t)E, -1), s2e(16, -1), pe2s((size_t)E, -1), ps2e(24, -1);
+        std::vector<uint64_t> last(16, 0);
+        std::vector<bool> a((size_t)E, false), b((size_t)E, false);
+        nc_assign_vram_peer_slots(order, 16, 24, true, e2s, s2e, last, pe2s, ps2e, a, b, gpu_tail);
+        for (int e = 0; e < 40; ++e) ok &= a[(size_t)e] != b[(size_t)e];
+        return s2e;
+    };
+    const std::vector<int> plain = place(0), tailed = place(4);
+    for (int s = 0; s < 16; ++s) ok &= plain[(size_t)s] == 2 * s;
+    for (int s = 0; s < 12; ++s) ok &= tailed[(size_t)s] == 2 * s;
+    for (int s = 12; s < 16; ++s) ok &= tailed[(size_t)s] == 24 + s;    // ranks 36..39 of the 40 placed
+    std::printf("test_expert_plan: slots %d+%d / %d+%d / %d+%d, served %.3f (uniform %.3f), after lending %.3f (by layer %.3f): %s\n",
+                p.gpu_slots[0], p.peer_slots[0], p.gpu_slots[1], p.peer_slots[1], p.gpu_slots[2], p.peer_slots[2],
+                planned / 3, uniform / 3, spread / 3, by_layer / 3, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 static bool test_smart_checkpoint_eviction_and_collection() {
     bool ok = true;
     struct MockCp {
@@ -4212,6 +4304,7 @@ int main() {
     ok &= test_wave3_cpu_blocked_and_wmma32_parity();
     ok &= test_dsa_topk_fast_and_tc64_parity();
     ok &= test_dsa_tile64_vs_tile32();
+    ok &= test_expert_plan();
     ok &= test_smart_checkpoint_eviction_and_collection();
     ok &= test_bf16_to_f16_nan_and_http_cors();
     ok &= test_mmproj_token_probe_and_spill_v4();
