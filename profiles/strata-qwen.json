@@ -33,12 +33,12 @@
     "--conversation-cache-min-tokens", "4096",
     "--conversation-spill-dir", "/dev/shm/strata-spill-qwen38",
     "--conversation-spill-mib", "4096",
-    "--conversation-spill-persist",
     "--ple-row-cache", "8388608",
     "--pcie-frac", "0"
   ],
   "env": {
     "STRATA_GPU_FLIP": "1",
+    "STRATA_DROP_CACHE_ON_EXIT": "1",
     "STRATA_UNBUFFERED_LOAD": "1",
     "STRATA_IO_URING": "1",
     "STRATA_PLE_CACHE_OPT": "1",

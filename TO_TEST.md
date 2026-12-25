@@ -1835,3 +1835,50 @@ Tested 4 code patches + 1 existing upstream flag (`STRATA_PEER_HEAD_SPLIT=1`) on
 - **Log line added after the A/B:** a prompt of 1,024+ tokens with nothing saved to compare against prints `[nc] prefix-miss: prompt=... reused=0 | no saved chat to compare with`, so a lost saved chat and a changed prompt look different in the log. No effect on the math; unit tests and cleanroom check repeated on the rebuilt engine.
 - **Live server check (deployed engine and flags, temporary profile and spill folder):** text and picture question answered; a 4,232-token chat printed the new line once, kept `4,230 / 4,249` tokens on the next turn and `4,247 / 4,259` after a stop and start; changing the system prompt printed `closest=live len=4263 first_diff=8`.
 - **Not run:** a load through `llama-swap`, a context above 281K, HIP, SYCL and Metal builds.
+
+## 2026-12-24 — RAM Given Back at Unload: `STRATA_DROP_CACHE_ON_EXIT=1` Fixed, Saved Chats Off (DEPLOYED to all 3 rig Runner configs)
+
+- **Problem:** after an unload the engine was gone (0 locked RAM, both cards at 1 MiB), but NemoChonk's saved chat stayed in `/dev/shm` (`3.9 GiB`) and about `60 GiB` of its model files stayed in the Linux file cache.
+- **Fix 1 (`server.py`, `cache_drop.py`):** `STRATA_DROP_CACHE_ON_EXIT=1` only ran when the server was force-quit, ignored the config's `env`, and knew only the first file of a split GGUF. It now runs after every stop and covers all shards, the drafter, PLE and vision files. Off when unset. Upstream has the same bug (`8c80a3ba1` added the switch).
+- **Fix 2 (`nc_engine.cu`):** a save that was cut off left `state.bin.tmp.<pid>` in RAM until a reboot. The next start with saving on now removes such files when their process has ended. Seen in the code only, never on the rig.
+- **Live configs:** the switch is on for all three. NemoChonk `STRATA_NC_SPILL_ON_SHUTDOWN=0`; its small thinking file (`165 KiB`) is kept through `STRATA_REASONING_SPILL_FILE`. Qwen3.8 without `--conversation-spill-persist`.
+- **Setup:** 2× RTX 2080 Ti 22 GB, Xeon E5-2696 v3, 125.7 GiB RAM, live engines and flags, copies of the profiles, one short question per start.
+
+| Model | Ready in | Stopped in | File cache loaded → after | Left in `/dev/shm` by the test |
+| --- | --- | --- | --- | --- |
+| NemoChonk, files still cached | 26 s | 6.1 s | 61.6 → 2.7 GiB | nothing |
+| NemoChonk, cache dropped before | **60 s** | 7.4 s | 58.7 → 2.7 GiB | nothing |
+| Qwen4-35B, two starts | 52 / 52 s | 1.6 / 1.6 s | 7.7 → 2.4 GiB | nothing |
+| Qwen3.8-Flash | 130 s | 9.2 s | 7.5 → 1.7 GiB | nothing |
+
+- **Cost:** a NemoChonk reload takes about `34 s` longer, and a long chat is read again after every unload. The Qwen files were hardly cached before the first Qwen4 start, so its two starts do not show a before/after.
+- **Validation:** `nc_unit_test` ALL PASS with a new cleanup test, `serve.test_cache_drop` 5 pass, `check_no_ggml.py --sources` 0 problems, `check_no_mmq.py` CLEAN on `strata-nemochonk`. The Qwen engines were not rebuilt.
+- **Not run:** an unload through `llama-swap`, `tools/check`, HIP, SYCL and Metal builds.
+
+## 2026-12-25 — Upstream `v0.2.42` Merge (`64056e7d7`, engine `0.1.94`): Old vs New on the Rig
+
+- **Setup:** 2× RTX 2080 Ti 22 GB (`sm_75`, NVLink), Xeon E5-2696 v3. Old = the live `0.1.93` binaries, new = the merged tree plus the uncommitted RAM-at-unload work, built in its own folder with the same CMake options. Live Runner flags, adaptation frozen (`--adapt-every 0`, `STRATA_SUFFIX_CACHE=0`, `STRATA_ADAPT_PREFILL=0`, `STRATA_ADAPT_BETWEEN_REQUESTS=0`, NemoChonk `--promote 0`), no profile or chat written. Order old 1 / new 1 / new 2 / old 2.
+- **Conflicts:** 20 spots in 7 files. NemoChonk drafting keeps the fork's stop-token and length limits and gains upstream's draft limit for the new thinking stop (`hold=N:ID`). Upstream's `nc_random_seed()` replaces the fork's two copies. The end-of-reply checkpoint still covers pictures and stopped replies, but is skipped at a thinking stop. All 89 fork-only switches are still read.
+- **1. Qwen3.8-Flash Q8_0: token parity `True` on all 5 prompts across all 4 runs** (3 greedy, seeds `101`/`102`, up to 16K).
+  - Write tok/s: `greedy_code 38.4 / 38.2 / 37.9 / 38.0`, `samp_reason 32.8 / 32.6 / 32.6 / 32.5`, `samp_code 35.1 / 35.0 / 34.7 / 34.8`, 16K `44.2 / 44.1 / 43.9 / 43.8`. 16K read: `1,316 / 1,322 / 1,308 / 1,322 tok/s`. Ready in `129 / 129 / 122 / 122 s`.
+- **2. Qwen4-35B Q8_0 (`--layer-split 21`): parity `True` on 4 of 5 prompts across all runs.** New 1 left the common text on the first request after a start, at token `115/256` with `165/241` drafts. The `0.1.93` build did exactly the same in one run of the last merge test; new 2 matched both old runs in full.
+  - Write tok/s: `greedy_code 148.5 / 139.9 / 147.6 / 150.0`, `samp_reason 167.4 / 167.3 / 167.3 / 166.4`, `samp_code 147.3 / 147.2 / 147.4 / 146.7`, 16K `123.8 / 123.5 / 123.3 / 122.5`. 16K read: `4,389 / 4,394 / 4,328 / 4,400 tok/s`.
+- **3. NemoChonk-Nano-95B:** text differs between runs of the same build, so parity rests on `nc_unit_test`.
+  - Fixed `T=1`, write tok/s: `greedy_code 75.2 / 75.2 / 74.9 / 75.1`, `greedy_prose 73.9 / 73.8 / 73.7 / 73.5`, 16K `72.2 / 71.9 / 71.9 / 71.8`, 67K `70.8 / 70.5 / 70.5 / 70.3`. Read: 16K `1,709 / 1,699 / 1,689 / 1,698`, 67K `1,619 / 1,600 / 1,594 / 1,592 tok/s`.
+  - `MTP-3 + Lookup-3`, 4 runs each (old 1 / 2 / 3 / 4 vs new 1 / 2 / 3 / 4), write tok/s:
+
+| Prompt | Old | New |
+| --- | --- | --- |
+| `greedy_code` | 72.7 / 98.6 / 95.3 / 67.0 | 93.2 / 102.8 / 100.2 / 95.2 |
+| `greedy_prose` | 63.5 / 97.3 / 96.4 / 64.4 | 97.7 / 96.3 / 98.5 / 96.5 |
+| 16K | 79.5 / 85.8 / 85.8 / 79.3 | 85.9 / 80.5 / 86.3 / 84.7 |
+| 67K | 70.8 / 88.4 / 76.2 / 66.4 | 73.2 / 76.7 / 88.1 / 71.8 |
+| 16K read | 1,583 / 1,692 / 1,691 / 1,582 | 1,697 / 1,575 / 1,702 / 1,695 |
+| 67K read | 1,521 / 1,593 / 1,602 / 1,522 | 1,596 / 1,515 / 1,607 / 1,599 |
+
+  - The slow spells seen before showed up again: old 1 and old 4 in all tests, new 2 only at 16K and 67K. The cause is still not known. At 67K the speed also follows how many drafts the text accepts.
+- **Live-settings check on the new build (all 3 models, `STRATA_GPU_FLIP=1`):** chat, 16K prompt with a follow-up that reused it, a picture, a 4-frame video, a tool call, and a 60-token thinking limit at `temperature` 0 and 1.0 (thinking ended at `75`–`77` tokens with the closing words) all worked.
+- **Validation:** `nc_unit_test` (ALL PASS), `suffix_drafter_test`, `nv_defaults_test`, `adapt_shift_test`, `gr_parity`, `native_multi_parity` pass; `check_no_ggml.py --sources` 0 problems; `check_no_mmq.py` CLEAN on all 3 binaries.
+- **Python tests, merged vs pure upstream on the same PC (Python 3.14):** `serve` 3,568 pass, 1 fails and 2 hang, the same on upstream. `tools` 13 fail, the same 13 on upstream. Terminal tests that failed in the first run: 23 vs 21 fail. The 2 extra ones are older fork differences, not from this merge: the `READY` line carries extra words, and `serve/video.py` is not on the test's list of files that may use the network.
+- **Not run:** HIP, SYCL and Metal builds, `tools/check` as a whole, the app's own tests, a load through `llama-swap`.
+- **Deployed:** all 3 live Runner configs and start scripts point at the new build since 2026-12-25; flags unchanged. Checked: only the 9 path lines differ, every path exists, no missing libraries on the host, all 3 engines report `0.1.94`. The first real load is still open.
