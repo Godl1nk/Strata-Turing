@@ -1,8 +1,8 @@
-> **Strata Turing Fork — Dual RTX 2080 Ti 22 GB (`sm_75`) · Based on Strata v0.2.42 (engine `0.1.94`)**
+> **Strata Turing Fork — Dual RTX 2080 Ti 22 GB (`sm_75`) · Based on Strata v0.2.44 (engine `0.1.96`)**
 >
 > **Credits:** All credit for Strata goes to the original author ([Niko1221/Strata](https://github.com/Niko1221/Strata)) and upstream contributors. The Turing and dual-2080 Ti optimizations in this fork were built with AI coding assistants (**Astra**, **Neon**, and **Opus**) — I set the direction and goals, ran the tests, and validated everything on my own hardware.
 >
-> **Opt-in by design:** Qwen engine additions sit behind environment variables or flags (leave them unset for upstream `v0.2.42` behavior). NemoChonk additions include native Turing (`sm_75`) kernels, prefix-cache improvements, and loopback hardening.
+> **Opt-in by design:** Qwen engine additions sit behind environment variables or flags (leave them unset for upstream `v0.2.44` behavior). NemoChonk additions include native Turing (`sm_75`) kernels, prefix-cache improvements, and loopback hardening.
 >
 > Full benchmarks, config, and flag guide: **[docs/DUAL_2080TI_Q8_BENCHMARKS.md](docs/DUAL_2080TI_Q8_BENCHMARKS.md)** · Experiment log (including rejected ideas): **[TO_TEST.md](TO_TEST.md)**
 
